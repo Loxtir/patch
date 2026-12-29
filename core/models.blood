@@ -280,6 +280,7 @@ pub struct Run {
     pub title: str
     pub workflow: str
     pub workflow_id: u64
+    /// Its workflow's file, from the root of the repository.
     pub file: str
     pub event: str
     pub check: Check

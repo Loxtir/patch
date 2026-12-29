@@ -408,7 +408,7 @@ priv fn read_run(v: std.json.Value) -> Run {
     let pulls = each(v, "pull_requests") { p => count(p, "number") }
     Run {
         id: count(v, "id"), number: count(v, "run_number"), attempt: count(v, "run_attempt"), title: either(text(v, "display_title"), text(v, "name")),
-        workflow: text(v, "name"), workflow_id: count(v, "workflow_id"), file: base_name(text(v, "path")), event: text(v, "event"),
+        workflow: text(v, "name"), workflow_id: count(v, "workflow_id"), file: text(v, "path").split("@")[0].clone(), event: text(v, "event"),
         check: Check.read(text(v, "status"), text(v, "conclusion")), branch: text(v, "head_branch"), sha: text(v, "head_sha"),
         actor: read_actor(v, "actor"), created: epoch(text(v, "created_at")), started: epoch(text(v, "run_started_at")),
         updated: epoch(text(v, "updated_at")), pull: if pulls.len() > 0 { pulls[0] } else { 0 },

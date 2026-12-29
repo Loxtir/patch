@@ -86,6 +86,30 @@ pub fn Page.follow(from: Page, href: str) -> Option<Page> {
     }
 }
 
+/// The whole address of a link on page `from`, for the browser. Empty when it has none: a path in a
+/// comment, which isn't in any folder.
+pub fn Page.resolve_url(from: Page, href: str) -> str {
+    if href.is_empty() || href.contains("://") || href.starts_with("mailto:") { return href.clone() }
+    if href.starts_with("//") { return "https:$href" }
+    if is_section(href) { return "${from.url()}$href" }
+    if from.follow(href) is .Some(page) {
+        // A page's own address has no section, so the link's goes back on.
+        let at: u64 = 0
+        while at < href.len() && href.byte(at) != '#' { at += 1 }
+        return if at == 0 { page.url() } else { "${page.url()}${href[at..href.len()]}" }
+    }
+    if href.starts_with("/") { "https://github.com$href" } else { "" }
+}
+
+/// Where a workflow's runs are on github.com. `path` is its file, or `dynamic/…` for one that
+/// GitHub made itself; without it, every run.
+pub fn workflow_url(repo: RepoId, path: str) -> str {
+    let all = Page.Actions { repo: repo.clone(), workflow: 0, page: 1 }.url()
+    if path.is_empty() { return all }
+    let name = if path.starts_with("dynamic/") { path[8..path.len()].clone() } else { base_name(path) }
+    "$all/workflows/${encoded(name)}"
+}
+
 /// Whether a link only scrolls the page it is on.
 pub fn is_section(href: str) -> bool { href.starts_with("#") && (href.len() == 1 || href.byte(1) < '0' || href.byte(1) > '9') }
 
