@@ -1,50 +1,180 @@
 /// Keeps an installed copy up to date: asks the website for the newest version, and runs the same
-/// installer that put this copy here. The new version opens the next time.
+/// installer that put this copy here. The new version opens the next time, or at once with `relaunch`.
 namespace patch
 
 /// Where the installers and the releases are.
 pub const SITE: str = "https://patch.smr.gg"
 
 /// Six hours.
-priv const UPDATE_EVERY_S: i64 = 21_600
+priv const UPDATE_EVERY_S: u64 = 21_600
 
-/// One worker: looks for a new version now and every few hours, and sends its number once it is
-/// installed. Ends when `news` closes. `site` is empty for the usual one.
-pub fn keep_updated(site: str, news: std.sync.Channel<str>) needs { std.sys.Process, std.tasks.Tasks } {
-    if VERSION == "dev" { return }
-    let from = if site.is_empty() { SITE } else { site.clone() }
-    let have: str = VERSION.clone()
-    while !news.is_closed() {
-        if newest(from) is .Some(v) && is_newer(v, have) && install(from) {
-            have = v.clone()
-            let _ = news.try_send(v)
-        }
-        let .Ok(_) = try std.tasks.sleep(std.time.seconds(UPDATE_EVERY_S)) else { return }
-    }
+/// How updating stands.
+@derive(Eq, Show)
+pub enum UpdateStatus {
+    Idle
+    /// `manual` when a person asked for it.
+    Checking { manual: bool }
+    UpToDate { latest: str }
+    /// A build of one's own, which never updates itself. `latest` is empty when it couldn't be read.
+    Dev { latest: str }
+    Installing { version: str }
+    /// It is installed, and opens the next time.
+    Ready { version: str }
+    Failed { why: str }
 }
 
-/// The number of the newest version. `curl` comes with macOS, Windows and most of Linux, and its
+pub fn UpdateStatus.is_busy(u: UpdateStatus) -> bool { u is .Checking { .. } | .Installing { .. } }
+
+/// The version that opens next time, or nothing.
+pub fn UpdateStatus.ready_version(u: UpdateStatus) -> str { if u is .Ready { version } { version.clone() } else { "" } }
+
+/// Where new versions come from.
+pub shareable service Releases {
+    /// The number of the newest version, unless it can't be read.
+    fn newest() -> Option<str>
+    /// Puts the newest version in place of the installed one.
+    fn install() -> bool
+}
+
+/// The website at an address. `curl` comes with macOS, Windows and most of Linux, and its
 /// certificates are the system's.
-priv fn newest(site: str) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("curl")
-    for a in ["-fsSL", "--max-time", "20", "$site/releases/version.txt"] { std.sys.arg(mut cmd, a) }
-    cmd.timeout_ns = 30_000_000_000
-    let .Ok(out) = try std.sys.run_bytes(cmd, 0) else { return .None }
-    if !(out.status is .Code(0)) || out.stdout.len() > 40 { return .None }
-    let v = std.text.from_utf8_lossy(out.stdout).trim()
-    if read_version(v) is .None { return .None }
-    .Some(v)
+pub layer Releases.Website(move site: str): Releases needs { std.sys.Process } {
+    fn newest() -> Option<str> {
+        if !is_valid_site(site) { return .None }
+        let cmd = std.sys.command("curl")
+        for a in ["-fsSL", "--max-time", "20", "$site/releases/version.txt"] { std.sys.arg(mut cmd, a) }
+        cmd.timeout_ns = 30_000_000_000
+        let .Ok(out) = try std.sys.run_bytes(cmd, 0) else { return .None }
+        if !(out.status is .Code(0)) || out.stdout.len() > 40 { return .None }
+        let v = std.text.from_utf8_lossy(out.stdout).trim()
+        if read_version(v) is .None { return .None }
+        .Some(v)
+    }
+    fn install() -> bool {
+        if !is_valid_site(site) { return false }
+        let cmd = if std.os.windows() { std.sys.command("powershell") } else { std.sys.command("sh") }
+        if std.os.windows() {
+            for a in ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "& ([scriptblock]::Create((irm '$site/install.ps1'))) -Update"] { std.sys.arg(mut cmd, a) }
+        } else {
+            for a in ["-c", "set -eu; f=\"$$(mktemp)\"; trap 'rm -f \"$$f\"' EXIT; curl -fsSL --max-time 60 \"$$0/install.sh\" -o \"$$f\" && sh \"$$f\" --update", site.clone()] { std.sys.arg(mut cmd, a) }
+        }
+        cmd.timeout_ns = 600_000_000_000
+        (try std.sys.run_bytes(cmd, 0)) is .Ok(out) && out.status is .Code(0)
+    }
 }
 
-priv fn install(site: str) -> bool needs { std.sys.Process } {
-    let cmd = if std.os.windows() { std.sys.command("powershell") } else { std.sys.command("sh") }
-    if std.os.windows() {
-        for a in ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "& ([scriptblock]::Create((irm '$site/install.ps1'))) -Update"] { std.sys.arg(mut cmd, a) }
-    } else {
-        for a in ["-c", "curl -fsSL \"$$0/install.sh\" | sh -s -- --update", site.clone()] { std.sys.arg(mut cmd, a) }
+/// Whether `site` is a plain `http://` or `https://` base URL safe to pass to `curl` / PowerShell.
+pub fn is_valid_site(site: str) -> bool {
+    if !site.starts_with("https://") && !site.starts_with("http://") { return false }
+    let start: u64 = if site.starts_with("https://") { 8 } else { 7 }
+    if site.len() <= start { return false }
+    for i in start..site.len() {
+        let b = site.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '-' || b == '_' || b == ':' || b == '/'
+        if !ok { return false }
     }
-    cmd.timeout_ns = 600_000_000_000
-    (try std.sys.run_bytes(cmd, 0)) is .Ok(out) && out.status is .Code(0)
+    true
+}
+
+/// One worker: looks for a new version now, every few hours, and whenever something comes in on
+/// `ask`, and says on `news` how that goes. Ends when both close. `site` is empty for the usual one.
+pub fn keep_updated(site: str, ask: std.sync.Channel<()>, news: std.sync.Channel<UpdateStatus>) needs { std.sys.Process } {
+    let from = if site.is_empty() { SITE } else { site.clone() }
+    provide { Releases.Website(move from) } { watch_releases(VERSION, ask, news) }
+}
+
+/// The same for a copy that is at `version`.
+pub fn watch_releases(version: str, ask: std.sync.Channel<()>, news: std.sync.Channel<UpdateStatus>) needs { Releases } {
+    let is_dev = version == "dev"
+    let have = version.clone()
+    let manual = false
+    let due = !is_dev
+    while !news.is_closed() {
+        if due {
+            let _ = news.send(.Checking { manual })
+            let end = check(version, mut have, news)
+            // Whoever asked in the meantime has this answer too. After `end` is sent it would be too
+            // late: the next click could be among what is dropped.
+            while ask.try_recv() is .Ok(_) { manual = true }
+            let out: UpdateStatus = match move end {
+                .Idle => if manual { .Failed { why: "Couldn't check for updates" } } else { .Idle }
+                .Failed { why } => if manual { .Failed { why } } else { .Idle }
+                other => move other
+            }
+            let _ = news.send(move out)
+        }
+        match ask.recv_timeout(UPDATE_EVERY_S * 1_000_000_000) {
+            .Ok(_) => { manual = true; due = true }
+            .Err(.Timeout) => { manual = false; due = !is_dev }
+            .Err(.Closed) => return
+        }
+    }
+}
+
+/// Looks once, and installs what is newer than `have`, the version that opens next time. `.Idle`
+/// says that nothing could be learned.
+priv fn check(version: str, mut have: str, news: std.sync.Channel<UpdateStatus>) -> UpdateStatus needs { Releases } {
+    let found = Releases.newest()
+    if version == "dev" { return .Dev { latest: found ?? "" } }
+    let ready = have != version
+    let .Some(v) = found else { return if ready { .Ready { version: have.clone() } } else { .Idle } }
+    if !is_newer(v, have) { return if ready { .Ready { version: have.clone() } } else { .UpToDate { latest: v } } }
+    let _ = news.send(.Installing { version: v.clone() })
+    if Releases.install() {
+        have = v.clone()
+        return .Ready { version: v }
+    }
+    if ready { .Ready { version: have.clone() } } else { .Failed { why: "Update couldn't be installed" } }
+}
+
+/// Opens the installed desktop app at a page, beside this one. False when it didn't start.
+pub fn relaunch(page_url: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let words = relaunch_words(std.os.target(), page_url)
+    if words.len() == 0 { return false }
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
+    if words[0] == "open" {
+        // It hands the app to the system and is done, so whether that worked is known.
+        cmd.timeout_ns = 10_000_000_000
+        return (try std.sys.run_bytes(cmd, 0)) is .Ok(out) && out.status is .Code(0)
+    }
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, how) catch { _ => return false }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => true
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+            false
+        }
+    }
+}
+
+/// The program that `relaunch` starts, and its arguments. Nothing when there is none.
+pub fn relaunch_words(os: std.os.Os, page_url: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    // An update puts a new file in the place of this program's, so its own path may lead nowhere.
+    let at = match os {
+        .MacOs => if std.sys.Env.var_non_empty("HOME") is .Some(home) { "$home/Applications/Patch.app" } else { "" }
+        .Windows => if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(data) { "$data\\Programs\\Patch\\patch-gui.exe" } else { "" }
+        _ => if std.sys.Env.var_non_empty("HOME") is .Some(home) { "$home/.local/bin/patch-gui" } else { "" }
+    }
+    let is_there = !at.is_empty() && (std.sys.Fs.exists(at) catch { _ => false })
+    let is_bundle = is_there && os == .MacOs
+    let words: Vec<str> = if is_bundle { ["open", "-n", at] } else if is_there { [at] } else { [std.sys.Process.self_path() catch { _ => return [] }] }
+    if is_page_url(page_url) {
+        if is_bundle { words.push("--args") }
+        words.push(page_url.clone())
+    }
+    words
+}
+
+/// Whether an address is of something on github.com.
+priv fn is_page_url(url: str) -> bool {
+    let site = "https://github.com/"
+    if !url.starts_with(site) || url.len() == site.len() { return false }
+    for i in 0..url.len() { if url.byte(i) <= 0x20 || url.byte(i) == 0x7F { return false } }
+    true
 }
 
 /// `1.2.3` as numbers.

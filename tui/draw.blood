@@ -57,7 +57,7 @@ priv fn top_bar(s: State, l: Look, w: u64, mut v: tui.View<Do>) {
         }
     }
     let me = if s.store.look(.Me) is .Some(.Me { me }) { "${me.login} " } else { "" }
-    let news = if s.update.is_empty() { "" } else { "Restart to use version ${s.update}   " }
+    let news = if s.update is .Ready { version } { "Restart to use version $version   " } else { "" }
     x.end_with(w, "$news${if s.store.flying > 0 { "Loading…  " } else { "" }}$me", l.muted)
     x.fill = l.raised
     put_line(mut v, x, w, .None, l)

@@ -15,7 +15,7 @@ priv fn read_flags(args: Vec<str>, was_dark: bool) -> Flags {
             "--light" => f.dark = false
             "--dark" => f.dark = true
             "--split" => f.split = true
-            "--menu" => { f.menu = if next == "clone" { .Clone } else { .Refs }; i += 1 }
+            "--menu" => { f.menu = if next == "clone" { .Clone } else if next == "app" { .App } else { .Refs }; i += 1 }
             "--shot" => { f.shot = next; i += 1 }
             "--down" => { f.down = (std.num.parse_u64(next) ?? 0).to_f32(); i += 1 }
             "--flip" => { f.flips.push(next); i += 1 }
@@ -81,8 +81,10 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
     defer std.sync.Channel.release(move wanted)
     let art = std.sync.Channel.new<Art>(0)
     defer std.sync.Channel.release(move art)
-    let news = std.sync.Channel.new<str>(0)
+    let news = std.sync.Channel.new<patch.UpdateStatus>(8)
     defer std.sync.Channel.release(move news)
+    let ask_update = std.sync.Channel.new<()>(4)
+    defer std.sync.Channel.release(move ask_update)
     let status: u8 = 0
     // Another place to update from, for trying a release out.
     let site = std.sys.Env.var("PATCH_SITE") ?? ""
@@ -93,14 +95,15 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
         for _ in 0..WORKERS { let t = fork { patch.work(jobs, landed) { => {} } }; tasks.push_linear(move t) }
         for _ in 0..PAINTERS { let t = fork { paint_worker(avatars, wanted, art) }; tasks.push_linear(move t) }
         if flags.shot.is_empty() {
-            let t = fork { patch.keep_updated(site, news) }
+            let t = fork { patch.keep_updated(site, ask_update, news) }
             tasks.push_linear(move t)
         }
-        status = window(flags.clone(), icons, jobs, landed, wishes, wanted, art, news)
+        status = window(flags.clone(), icons, jobs, landed, wishes, wanted, art, ask_update, news)
         // A cancelled task still waits for its `gh`, and nobody is waiting for the answer.
         std.os.exit(status)
         jobs.close()
         wanted.close()
+        ask_update.close()
         news.close()
         Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.cancel<(), std.tasks.NoError>(move t) }
     }
@@ -124,7 +127,7 @@ pub fn window_spec(macos: bool, w: f32, h: f32, dark: bool) -> ui.app.WindowSpec
 
 /// The window's own thread: draw, take what has arrived, ask for what is missing.
 priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query>, landed: std.sync.Channel<patch.Landed>, wishes: std.sync.Channel<str>,
-    wanted: std.sync.Channel<str>, art: std.sync.Channel<Art>, news: std.sync.Channel<str>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    wanted: std.sync.Channel<str>, art: std.sync.Channel<Art>, ask_update: std.sync.Channel<()>, news: std.sync.Channel<patch.UpdateStatus>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let a = App.new(flags.page.clone(), flags.dark, now())
     a.w = flags.w
     a.h = flags.h
@@ -149,7 +152,7 @@ priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query
                 sh.window_with(ui.app.MAIN, if named { s.title() } else { "Patch GUI" }, window_spec(std.os.macos(), flags.w, flags.h, s.dark))
                 sh.on_change { info => .Sized { w: info.w, h: info.h } }
                 // Answers come from other threads, so while any are due the window looks for them.
-                if s.store.flying > 0 || painting > 0 || !flags.shot.is_empty() { sh.every("net", std.time.millis(40), .Tick) }
+                if s.store.flying > 0 || painting > 0 || s.update.is_busy() || !flags.shot.is_empty() { sh.every("net", std.time.millis(40), .Tick) }
                 if s.is_live() { sh.every("live", std.time.seconds(5), .Poll) }
             },
             { _, s, mut v => provide { Pictures.Loaded(s.pictures, wishes) } { draw(s, mut v) } },
@@ -157,7 +160,7 @@ priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query
         point(mut r)
         let changed = !named
         named = true
-        while move (news.try_recv()) is .Ok(v) { a.update = v; changed = true }
+        while move (news.try_recv()) is .Ok(u) { a.hear(move u); changed = true }
         while move (landed.try_recv()) is .Ok(x) { a.land(move x); changed = true }
         for q in move a.store.take_jobs() { let _ = jobs.try_send(move q) }
         while move (wishes.try_recv()) is .Ok(url) {
@@ -190,6 +193,11 @@ priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query
                     let at = theme_file()
                     let _ = try std.sys.Fs.make_dir_all(std.path.parent(at) ?? "")
                     let _ = try std.sys.write_text(at, if dark { "dark" } else { "light" })
+                }
+                .CheckUpdate => { let _ = ask_update.try_send(()) }
+                // A second click may be waiting too, and one new copy is enough.
+                .Restart => if going {
+                    if patch.relaunch(a.page.url()) { going = false } else { a.restart_failed = true; changed = true }
                 }
                 .Top { offset } => { scroll_to(mut r, a.visit, offset); changed = true }
             }

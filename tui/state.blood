@@ -178,8 +178,7 @@ pub struct State {
     pub stale: bool
     /// Addresses for the main loop to open in the browser.
     pub browse: Vec<str>
-    /// The version that opens next time, once an update is installed.
-    pub update: str
+    pub update: patch.UpdateStatus
 }
 
 /// A page and how far down it the person was.
@@ -188,7 +187,7 @@ pub struct Spot { pub page: patch.Page, pub top: u64, pub at: Option<(u64, u64)>
 pub fn State.new(page: patch.Page, dark: bool, now: i64) -> State {
     let s = State {
         store: patch.Store.new(), page: page.clone(), back: [], forward: [], now, dark, open: Set.new(), split: false, raw: false, ask: .None,
-        words: tui.TextInputState.single_line(), pick: 0, tags: false, main: Pane.new(), side: Pane.new(), in_side: false, w: 80, h: 24, main_w: 78, side_w: 0, stale: true, browse: [], update: "",
+        words: tui.TextInputState.single_line(), pick: 0, tags: false, main: Pane.new(), side: Pane.new(), in_side: false, w: 80, h: 24, main_w: 78, side_w: 0, stale: true, browse: [], update: .Idle,
     }
     s.wants()
     s
