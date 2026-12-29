@@ -68,9 +68,30 @@ priv fn top_bar(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
         if a.store.flying > 0 { say(mut v, "Loading…", regular(12.0), l.muted) }
         search_field(mut v, l, "goto", "Search or jump to…", a.go_words, 300.0, .GoTo)
         round_button(mut v, l, "Refresh", .Sync, true, .Plain { act: .Refresh })
-        round_button(mut v, l, "Open on github.com", .LinkExternal, true, .Link { to: .Web { url: a.page.url() } })
+        round_button(mut v, l, "Open on github.com", .LinkExternal, true, .Link { to: .Web { url: page_url(a) } })
         round_button(mut v, l, "Theme", if a.dark { .Sun } else { .Moon }, true, .Plain { act: .Theme })
         if a.store.look(.Me) is .Some(.Me { me }) { avatar(mut v, l, "me", me, 32.0) }
+    }
+}
+
+priv fn page_url(a: App) -> str {
+    match a.page {
+        .Actions { repo, workflow, page } => {
+            let path = ""
+            if workflow != 0 && a.store.look(.Workflows { repo: repo.clone() }) is .Some(.Workflows { workflows }) {
+                for w in workflows { if w.id == workflow { path = w.path.clone() } }
+            }
+            let base = patch.workflow_url(repo, path)
+            if page > 1 { "$base?page=$page" } else { base }
+        }
+        .Commits { repo, rev, path, page } => {
+            match commits_link(a, repo, rev, path, page) {
+                .Both { url, .. } => url
+                .Page { page: p } => p.url()
+                .Web { url } => url
+            }
+        }
+        _ => a.page.url()
     }
 }
 

@@ -87,18 +87,29 @@ pub fn Page.follow(from: Page, href: str) -> Option<Page> {
 }
 
 /// The whole address of a link on page `from`, for the browser. Empty when it has none: a path in a
-/// comment, which isn't in any folder.
+/// comment, which isn't in any folder, or an address scheme the browser shouldn't open.
 pub fn Page.resolve_url(from: Page, href: str) -> str {
-    if href.is_empty() || href.contains("://") || href.starts_with("mailto:") { return href.clone() }
+    if href.is_empty() { return "" }
+    if href.starts_with("https://") || href.starts_with("http://") || href.starts_with("mailto:") { return href.clone() }
     if href.starts_with("//") { return "https:$href" }
-    if is_section(href) { return "${from.url()}$href" }
+    if has_scheme(href) { return "" }
+    if is_section(href) || href.starts_with("?") { return "${from.url()}$href" }
     if from.follow(href) is .Some(page) {
-        // A page's own address has no section, so the link's goes back on.
+        // A page's own address drops query and section, so put them back on.
         let at: u64 = 0
-        while at < href.len() && href.byte(at) != '#' { at += 1 }
+        while at < href.len() && href.byte(at) != '?' && href.byte(at) != '#' { at += 1 }
         return if at == 0 { page.url() } else { "${page.url()}${href[at..href.len()]}" }
     }
     if href.starts_with("/") { "https://github.com$href" } else { "" }
+}
+
+priv fn has_scheme(href: str) -> bool {
+    for i in 0..href.len() {
+        let b = href.byte(i)
+        if b == ':' { return i > 0 }
+        if b == '/' || b == '?' || b == '#' { return false }
+    }
+    false
 }
 
 /// Where a workflow's runs are on github.com. `path` is its file, or `dynamic/…` for one that
@@ -110,8 +121,16 @@ pub fn workflow_url(repo: RepoId, path: str) -> str {
     "$all/workflows/${encoded(name)}"
 }
 
-/// Whether a link only scrolls the page it is on.
-pub fn is_section(href: str) -> bool { href.starts_with("#") && (href.len() == 1 || href.byte(1) < '0' || href.byte(1) > '9') }
+/// Whether a link only scrolls the page it is on. `#12` is an issue; `#2026-roadmap` is a heading.
+pub fn is_section(href: str) -> bool {
+    if !href.starts_with("#") { return false }
+    if href.len() == 1 { return true }
+    for i in 1..href.len() {
+        let b = href.byte(i)
+        if b < '0' || b > '9' { return true }
+    }
+    false
+}
 
 pub fn dir_name(path: str) -> str {
     let end = path.len()
