@@ -103,11 +103,12 @@ pub fn Page.resolve_url(from: Page, href: str) -> str {
     if href.starts_with("/") { "https://github.com$href" } else { "" }
 }
 
-priv fn has_scheme(href: str) -> bool {
+fn has_scheme(href: str) -> bool {
     for i in 0..href.len() {
-        let b = href.byte(i)
-        if b == ':' { return i > 0 }
-        if b == '/' || b == '?' || b == '#' { return false }
+        let c = href.byte(i)
+        if c == ':' { return i > 0 }
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if !letter && (i == 0 || !(c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.')) { return false }
     }
     false
 }
@@ -138,20 +139,28 @@ pub fn dir_name(path: str) -> str {
     if end == 0 { "" } else { path[0..(end - 1)].clone() }
 }
 
-priv fn in_repo(repo: RepoId, rev: str, dir: str, href: str) -> Option<Page> {
+/// The path in the repository that a link in a document in `dir` leads to. One that starts with a
+/// slash is from the repository's top.
+pub fn path_from(dir: str, href: str) -> str {
     let bare = without_query(href)
     let start = if bare.starts_with("/") || dir.is_empty() { "" } else { dir.clone() }
     let parts: Vec<str> = [p.clone() for p in start.split("/") if !p.is_empty()]
-    for p in bare.split("/") {
-        match p {
-            "" | "." => {}
-            ".." => { if parts.len() > 0 { parts.truncate(parts.len() - 1) } }
-            _ => parts.push(decoded(p))
+    for raw in bare.split("/") {
+        for p in decoded(raw).split("/") {
+            match p {
+                "" | "." => {}
+                ".." => { if parts.len() > 0 { parts.truncate(parts.len() - 1) } }
+                _ => parts.push(p.clone())
+            }
         }
     }
-    let path = std.text.join(parts, "/")
+    std.text.join(parts, "/")
+}
+
+priv fn in_repo(repo: RepoId, rev: str, dir: str, href: str) -> Option<Page> {
+    let path = path_from(dir, href)
     if path.is_empty() { return .Some(.Code { repo: repo.clone(), rev: rev.clone(), path }) }
-    let is_dir = bare.ends_with("/") || !looks_like_file(base_name(path))
+    let is_dir = without_query(href).ends_with("/") || !looks_like_file(base_name(path))
     if is_dir { .Some(.Code { repo: repo.clone(), rev: rev.clone(), path }) } else { .Some(.File { repo: repo.clone(), rev: rev.clone(), path }) }
 }
 
@@ -172,7 +181,7 @@ priv fn without_query(s: str) -> str {
     s[0..end].clone()
 }
 
-priv fn decoded(s: str) -> str {
+pub fn decoded(s: str) -> str {
     let out = ""
     std.url.decode_component(s, mut out) catch { _ => return s.clone() }
     out

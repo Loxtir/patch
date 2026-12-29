@@ -7,8 +7,18 @@ pub service Pictures {
     fn find(url: str) -> Option<Picture>
 }
 
-@derive(Copy)
-pub struct Picture { pub id: ui.ImageId, pub w: f32, pub h: f32 }
+/// `w` and `h` are its own size on a page. The rest is the text of an SVG, and the part of the
+/// drawing's own coordinates that the picture shows.
+pub struct Picture {
+    pub id: ui.ImageId
+    pub w: f32
+    pub h: f32
+    pub texts: Vec<SvgText> = []
+    pub vb_x: f32 = 0.0
+    pub vb_y: f32 = 0.0
+    pub vb_w: f32 = 1.0
+    pub vb_h: f32 = 1.0
+}
 
 pub fn Icon.text(i: Icon) -> str {
     // Every icon is in the private use area, which takes three bytes.

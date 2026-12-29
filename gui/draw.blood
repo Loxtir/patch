@@ -216,8 +216,7 @@ pub fn paper(a: App, l: Look, mut v: ui.View<Do>, key: str) needs { Pictures } {
                 .Image { x, y, w, h, url, alt, .. } => {
                     place(mut v, i * 2, x, y) { mut v =>
                         if Pictures.find(url) is .Some(p) {
-                            v.image("p", ui.Size { w, h }, p.id)
-                            v.describe_image(alt)
+                            picture(mut v, p, w, h, alt)
                         } else if !alt.is_empty() && !url.starts_with(EMOJI) { line(mut v, "alt", alt, regular(12.0), l.muted, .Fixed(w)) }
                     }
                 }
