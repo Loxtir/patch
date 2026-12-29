@@ -4,11 +4,15 @@ namespace patch_gui
 pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.ThreadTab, mut v: ui.View<Do>) needs { Pictures } {
     let q = patch.Query.Thread { repo: repo.clone(), number }
     // A diff takes the whole width; everything else is read more easily in a column.
-    let full = if tab == .Files { a.w - 48.0 } else { a.full() }
-    v.col("thread", ui.Box { w: .Fixed(full), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
-        let .Some(t) = a.store.thread(repo, number) else { waiting(a, l, mut v, q, 10); return }
-        thread_title(l, full - 200.0, repo, t, mut v)
-        if t.pull is .Some(p) { thread_tabs(a, l, repo, t, p, tab, mut v) } else { rule(mut v, "r", l.border) }
+    let (full, align): (f32, ui.Align) = if tab == .Files { (a.w - 48.0, .Center) } else { (a.full(), .Start) }
+    v.col("thread", ui.Box { w: .Fixed(full), gap: 16.0, align, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+        // The title and tabs keep to the column on every tab, so they stay put from one to the next.
+        v.col("top", ui.Box { w: .Fixed(a.full()), gap: 16.0 }) { mut v =>
+            let .Some(t) = a.store.thread(repo, number) else { waiting(a, l, mut v, q, 10); return }
+            thread_title(l, a.full() - 200.0, repo, t, mut v)
+            if t.pull is .Some(p) { thread_tabs(a, l, repo, t, p, tab, mut v) } else { rule(mut v, "r", l.border) }
+        }
+        let .Some(t) = a.store.thread(repo, number) else { return }
         match tab {
             .Talk => {
                 v.row("cols", ui.Box { gap: 24.0, align: .Start }) { mut v =>
