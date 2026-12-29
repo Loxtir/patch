@@ -12,7 +12,7 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures } {
     v.key(.Right, ui.Mods { opt: true }, .Forward)
     v.key(.Escape, ui.Mods {}, .Shut)
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
-        top_bar(a, l, mut v)
+        top_bar(a, l, std.os.macos(), mut v)
         if a.page.repo() is .Some(repo) { tabs(a, l, repo, mut v) } else { rule(mut v, "edge", l.border) }
         v.scroll("page${a.visit}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.col("in", ui.Box { w: .Fill, align: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 48.0, specified: true } }) { mut v =>
@@ -47,10 +47,22 @@ priv fn page(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
     }
 }
 
+/// How tall the top bar is, and where its first button starts. On macOS the bar is the window's
+/// title bar too: as tall as a unified toolbar, which centres the traffic lights in it, and clear
+/// of them on the left.
+pub fn top_bar_chrome(macos: bool) -> (f32, f32) { if macos { (52.0, 84.0) } else { (56.0, 16.0) } }
+
+/// How wide the top bar's search field is when the bar has `room` from its first button to the
+/// window's edge. It gives way on narrow windows, so that the buttons after it stay inside.
+pub fn goto_w(room: f32) -> f32 { std.num.clamp(room - 436.0, 120.0, 300.0) }
+
 /// Moves around, takes you somewhere by name, and holds what is about the app and not the page.
-priv fn top_bar(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Pictures } {
+    let (h, left) = top_bar_chrome(macos)
+    let room = v.width() - left
     let bg = v.style(ui.Style { bg: .Some(l.inset) })
-    v.row("top", ui.Box { h: .Fixed(56.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: bg }) { mut v =>
+    let pad = ui.Insets { left, right: 16.0, top: 0.0, bottom: 0.0, specified: true }
+    v.row("top", ui.Box { h: .Fixed(h), gap: 8.0, align: .Center, pad, style: bg }) { mut v =>
         round_button(mut v, l, "Back", .ArrowLeft, a.back.len() > 0, .Plain { act: .Back })
         round_button(mut v, l, "Forward", .ArrowRight, a.forward.len() > 0, .Plain { act: .Forward })
         let logo = v.style(ui.Style { font: ui.Font.sized(28.0, ICONS), color: .Some(l.fg) })
@@ -64,9 +76,12 @@ priv fn top_bar(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
             link(mut v, "name", repo.name, bold(14.0), l.fg, l.accent, .Hug, .Page { page: .Code { repo: repo.clone(), rev: "", path: "" } })
         } else { say(mut v, "Dashboard", bold(14.0), l.fg) }
         v.space()
-        if !a.update.is_empty() { say(mut v, "Restart to use version ${a.update}", regular(12.0), l.success) }
-        if a.store.flying > 0 { say(mut v, "Loading…", regular(12.0), l.muted) }
-        search_field(mut v, l, "goto", "Search or jump to…", a.go_words, 300.0, .GoTo)
+        // Narrower than this, they would squeeze out the page's name.
+        if room >= 800.0 {
+            if !a.update.is_empty() { line(mut v, "update", "Restart to use version ${a.update}", regular(12.0), l.success, .Hug) }
+            if a.store.flying > 0 { line(mut v, "loading", "Loading…", regular(12.0), l.muted, .Hug) }
+        }
+        search_field(mut v, l, "goto", "Search or jump to…", a.go_words, goto_w(room), .GoTo)
         round_button(mut v, l, "Refresh", .Sync, true, .Plain { act: .Refresh })
         round_button(mut v, l, "Open on github.com", .LinkExternal, true, .Link { to: .Web { url: page_url(a) } })
         round_button(mut v, l, "Theme", if a.dark { .Sun } else { .Moon }, true, .Plain { act: .Theme })
