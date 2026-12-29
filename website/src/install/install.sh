@@ -59,7 +59,7 @@ main() {
   trap 'rm -rf "$tmp"' EXIT
   file="patch-$kind.tar.gz"
   version="$(curl -fsSL "$site/releases/version.txt")" || fail "can't reach $site."
-  say "Getting Patch $version…"
+  say "Getting Patch $version..."
   curl -fsSL "$site/releases/$file" -o "$tmp/$file" || fail "the download didn't finish. Try again."
   curl -fsSL "$site/releases/SHA256SUMS" -o "$tmp/sums" || fail "the download didn't finish. Try again."
   want="$(awk -v f="$file" '$2 == f { print $1 }' "$tmp/sums")"
