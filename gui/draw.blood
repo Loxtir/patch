@@ -1,0 +1,227 @@
+/// The window: the bar on top, the repository's tabs, and the page below.
+namespace patch_gui
+
+pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures } {
+    let l = a.look()
+    let root = v.style(ui.Style { bg: .Some(l.canvas), color: .Some(l.fg) })
+    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Pop { menu: .None })
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
+    v.key(.Char { ch: '[' }, ui.Mods { cmd: true }, .Back)
+    v.key(.Char { ch: ']' }, ui.Mods { cmd: true }, .Forward)
+    v.key(.Left, ui.Mods { opt: true }, .Back)
+    v.key(.Right, ui.Mods { opt: true }, .Forward)
+    v.key(.Escape, ui.Mods {}, .Shut)
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        top_bar(a, l, mut v)
+        if a.page.repo() is .Some(repo) { tabs(a, l, repo, mut v) } else { rule(mut v, "edge", l.border) }
+        v.scroll("page${a.visit}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("in", ui.Box { w: .Fill, align: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 48.0, specified: true } }) { mut v =>
+                page(a, l, mut v)
+            }
+        }
+    }
+}
+
+priv fn page(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+    // Without an account nothing can load, so that comes before anything else.
+    if a.store.error(.Me) is .Some(e) && e is .NoCli | .SignedOut {
+        v.col("signin", ui.Box { max_w: 720.0, pad: ui.Insets.xy(0.0, 64.0) }) { mut v =>
+            blank(mut v, l, "b", .MarkGithub, if e is .NoCli { "Get the GitHub CLI" } else { "Sign in with the GitHub CLI" }, e.message())
+            v.row("again", ui.Box { justify: .Center, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+                button(mut v, l, "Try again", .Some(.Sync), "Try again", .None, .Plain, .Refresh)
+            }
+        }
+        return
+    }
+    match a.page {
+        .Home { search } => home(a, l, search, mut v)
+        .Code { repo, rev, path } => if path.is_empty() { front(a, l, repo, rev, mut v) } else { folder(a, l, repo, rev, path, mut v) }
+        .File { repo, rev, path } => file(a, l, repo, rev, path, mut v)
+        .Commits { repo, rev, path, page } => commits(a, l, repo, rev, path, page, mut v)
+        .Commit { repo, sha } => commit(a, l, repo, sha, mut v)
+        .Releases { repo, page } => releases(a, l, repo, page, mut v)
+        .Tickets { repo, pulls, search, page } => tickets(a, l, repo, pulls, search, page, mut v)
+        .Thread { repo, number, tab } => thread(a, l, repo, number, tab, mut v)
+        .Actions { repo, workflow, page } => actions(a, l, repo, workflow, page, mut v)
+        .Run { repo, id, job } => run_page(a, l, repo, id, job, mut v)
+    }
+}
+
+/// Moves around, takes you somewhere by name, and holds what is about the app and not the page.
+priv fn top_bar(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+    let bg = v.style(ui.Style { bg: .Some(l.inset) })
+    v.row("top", ui.Box { h: .Fixed(56.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: bg }) { mut v =>
+        round_button(mut v, l, "Back", .ArrowLeft, a.back.len() > 0, .Back)
+        round_button(mut v, l, "Forward", .ArrowRight, a.forward.len() > 0, .Forward)
+        let logo = v.style(ui.Style { font: ui.Font.sized(28.0, ICONS), color: .Some(l.fg) })
+        v.text("home", Icon.MarkGithub.text(), logo)
+        v.on_click(.Go { page: .Home { search: "" } })
+        v.describe_click_label("Home")
+        v.spacer("s1", .Fixed(4.0), .Hug)
+        if a.page.repo() is .Some(repo) {
+            link(mut v, "owner", repo.owner, regular(14.0), l.fg, l.accent, .Hug, .Go { page: .Home { search: "user:${repo.owner}" } })
+            say(mut v, "/", regular(14.0), l.muted)
+            link(mut v, "name", repo.name, bold(14.0), l.fg, l.accent, .Hug, .Go { page: .Code { repo: repo.clone(), rev: "", path: "" } })
+        } else { say(mut v, "Dashboard", bold(14.0), l.fg) }
+        v.space()
+        if !a.update.is_empty() { say(mut v, "Restart to use version ${a.update}", regular(12.0), l.success) }
+        if a.store.flying > 0 { say(mut v, "Loading…", regular(12.0), l.muted) }
+        search_field(mut v, l, "goto", "Search or jump to…", a.go_words, 300.0, .GoTo)
+        round_button(mut v, l, "Refresh", .Sync, true, .Refresh)
+        round_button(mut v, l, "Open on github.com", .LinkExternal, true, .Browse { url: a.page.url() })
+        round_button(mut v, l, "Theme", if a.dark { .Sun } else { .Moon }, true, .Theme)
+        if a.store.look(.Me) is .Some(.Me { me }) { avatar(mut v, l, "me", me, 32.0) }
+    }
+}
+
+pub fn round_button(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, on: bool, move act: Do) needs { Pictures } {
+    let st = v.style(ui.Style { hover_bg: if on { .Some(l.hover) } else { .None }, bg: .Some(ui.Color.clear()), radius: 6.0, opacity: if on { 1.0 } else { 0.4 } })
+    v.row(name, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, sign, 16.0, l.muted) }
+    if on {
+        v.on_click(move act)
+        v.describe_click_label(name)
+    }
+}
+
+/// A box to type in, with a magnifier. Enter sends it.
+pub fn search_field(mut v: ui.View<Do>, l: Look, key: str, hint: str, words: str, w: f32, field: Field) needs { Pictures } {
+    let st = v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true })
+    v.row(key, ui.Box { w: if w > 0.0 { .Fixed(w) } else { .Fill }, h: .Fixed(32.0), align: .Center, pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true }, style: st }) { mut v =>
+        icon(mut v, .Search, 16.0, l.muted)
+        let ink = v.style(ui.Style { font: regular(14.0), color: if words.is_empty() { .Some(l.muted) } else { .Some(l.fg) }, bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(8.0, 0.0) })
+        v.field("f", hint, words, ui.FieldSpec { h: .Fixed(30.0), style: ink }) { move text => .Type { field, text } }
+        v.on_key(.Enter, ui.Mods {}, .Submit { field })
+    }
+}
+
+/// Code, Issues, Pull requests, Actions: the repository's tabs.
+priv fn tabs(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures } {
+    let info = a.store.repo(repo)
+    let issues: u64 = if info is .Some(i) { i.issues } else { 0 }
+    let pulls: u64 = if info is .Some(i) { i.pulls } else { 0 }
+    let at: u64 = match a.page {
+        .Tickets { pulls: p, .. } => if p { 2 } else { 1 }
+        .Thread { number, .. } => if a.store.thread(repo, number) is .Some(t) && t.pull is .Some(_) { 2 } else { 1 }
+        .Actions { .. } | .Run { .. } => 3
+        _ => 0
+    }
+    let bg = v.style(ui.Style { bg: .Some(l.inset) })
+    v.row("tabs", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Start, pad: ui.Insets.xy(16.0, 0.0), style: bg }) { mut v =>
+        tab(mut v, l, "Code", .Code, 0, at == 0, .Go { page: .Code { repo: repo.clone(), rev: "", path: "" } })
+        tab(mut v, l, "Issues", .IssueOpened, issues, at == 1, .Go { page: .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 } })
+        tab(mut v, l, "Pull requests", .GitPullRequest, pulls, at == 2, .Go { page: .Tickets { repo: repo.clone(), pulls: true, search: patch.OPEN, page: 1 } })
+        tab(mut v, l, "Actions", .Play, 0, at == 3, .Go { page: .Actions { repo: repo.clone(), workflow: 0, page: 1 } })
+    }
+    rule(mut v, "edge", l.border)
+}
+
+/// One tab. The chosen one has GitHub's orange line under it.
+pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, n: u64, chosen: bool, move act: Do) needs { Pictures } {
+    let line_ = v.style(ui.Style { bg: .Some(if chosen { l.tab_line } else { ui.Color.clear() }), radius: 1.0 })
+    let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    v.col(name, ui.Box { w: .Hug, h: .Fill, justify: .End }) { mut v =>
+        v.row("b", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: hover }) { mut v =>
+            icon(mut v, sign, 16.0, if chosen { l.fg } else { l.muted })
+            say(mut v, name, if chosen { bold(14.0) } else { regular(14.0) }, l.fg)
+            if n > 0 { counter(mut v, l, "n", if n >= 5000 { "${patch.short_count(n)}" } else { patch.commas(n) }) }
+        }
+        v.on_click(move act)
+        v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+        v.rect("line", ui.Box { w: .Fill, h: .Fixed(2.0), style: line_ })
+    }
+}
+
+/// Why a question has no answer, or bones while it is on its way.
+pub fn waiting(a: App, l: Look, mut v: ui.View<Do>, q: patch.Query, lines: u64) needs { Pictures } {
+    if a.store.error(q) is .Some(e) {
+        let sign: Icon = if e is .NotFound { .NoEntry } else { .Alert }
+        blank(mut v, l, "failed", sign, if e is .NotFound { "Not found" } else { "Couldn't load this" }, e.message())
+    } else { bones(mut v, l, "bones", lines) }
+}
+
+priv fn ink_color(l: Look, i: Ink) -> ui.Color {
+    match i {
+        .Fg => l.fg
+        .Muted => l.muted
+        .Accent => l.accent
+        .Tone { tone } => l.tone(tone)
+        .Code => l.code
+        .Subtle => l.subtle
+        .Canvas => l.canvas
+        .Border => l.border
+        .Soft => l.soft
+        .Alert { kind } => match kind {
+            .Note => l.accent
+            .Tip => l.success
+            .Important => l.done
+            .Warning => l.warn
+            .Caution => l.danger
+        }
+        .Clear => ui.Color.clear()
+        .Hex { hex } => rgb(hex)
+    }
+}
+
+/// Draws a document that has been laid out, or bones until it is.
+pub fn paper(a: App, l: Look, mut v: ui.View<Do>, key: str) needs { Pictures } {
+    let .Some(d) = a.laid.get_view(key) else { bones(mut v, l, key, 6); return }
+    v.stack(key, ui.Box { w: .Fixed(d.w), h: .Fixed(d.h) }) { mut v =>
+        for m in d.marks {
+            match m {
+                .Slab { x, y, w, h, fill, edge, radius } => {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x, y, w, h }, fill: ink_color(l, fill), radius, border_w: if edge == .Clear { 0.0 } else { 1.0 }, border_color: ink_color(l, edge),
+                    })
+                }
+                .Chip { x, y, w, color, .. } => {
+                    let (fill, _, edge) = label_colors(l, color)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h: 20.0 }, fill, radius: 10.0, border_w: 1.0, border_color: edge })
+                }
+                _ => {}
+            }
+        }
+        for m in d.marks {
+            match m {
+                .Words { x, y, w, text, font, ink } => { let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y, w: w + 4.0, h: font.size_pt * 1.5 }, color: ink_color(l, ink), font }) }
+                .Chip { x, y, w, name, color } => {
+                    let (_, ink, _) = label_colors(l, color)
+                    let _ = v.paint_text(name, ui.PaintText { at: ui.Rect { x: x + 8.0, y: y + 2.0, w, h: 18.0 }, color: ink, font: medium(12.0) })
+                }
+                _ => {}
+            }
+        }
+        for i in 0..d.marks.len() {
+            match d.marks[i] {
+                .Image { x, y, w, h, url, alt, .. } => {
+                    place(mut v, i * 2, x, y) { mut v =>
+                        if Pictures.find(url) is .Some(p) {
+                            v.image("p", ui.Size { w, h }, p.id)
+                            v.describe_image(alt)
+                        } else if !alt.is_empty() && !url.starts_with(EMOJI) { line(mut v, "alt", alt, regular(12.0), l.muted, .Fixed(w)) }
+                    }
+                }
+                .Link { x, y, w, h, to } => {
+                    place(mut v, i * 2, x, y) { mut v =>
+                        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.accent.with_alpha(0.1)), radius: 3.0 })
+                        v.rect("a", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                        v.on_click(.Follow { href: to.clone() })
+                    }
+                }
+                .Fold { x, y, w, h, key: fold } => {
+                    place(mut v, i * 2, x, y) { mut v =>
+                        v.rect("f", ui.Box { w: .Fixed(w), h: .Fixed(h) })
+                        v.on_click(.Flip { key: fold.clone() })
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Puts something at a point of the stack it is in.
+pub fn place(mut v: ui.View<Do>, ix: u64, x: f32, y: f32, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+    let g = v.open_col_ix(ix, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } })
+    defer v.end(move g)
+    body(mut v)
+}

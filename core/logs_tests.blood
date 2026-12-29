@@ -1,0 +1,26 @@
+namespace patch.logs_tests
+
+const LOG: str = "2026-01-02T03:04:05.1234567Z Current runner version: '2'\n2026-01-02T03:04:06.1Z ##[group]Run actions/checkout@v4\n2026-01-02T03:04:06.2Z with:\n2026-01-02T03:04:06.3Z ##[endgroup]\n2026-01-02T03:04:07.1Z ##[group]Run make test\n2026-01-02T03:04:07.2Z \u{1B}[31mbad\u{1B}[0m\n2026-01-02T03:04:07.3Z ##[endgroup]\n2026-01-02T03:04:07.4Z ##[error]Process completed with exit code 1.\n2026-01-02T03:04:07.5Z Post job cleanup.\n2026-01-02T03:04:08.5Z Cleaning up orphan processes"
+
+fn step(name: str, at: str) -> patch.Step { patch.Step { number: 0, name: name.clone(), check: .Passed, started: patch.epoch(at), ended: 0 } }
+
+test "a log keeps its groups and drops its colours" {
+    let l = patch.read_log(LOG)
+    assert l.len() == 8
+    assert l[1].tone == .Group && l[1].text == "Run actions/checkout@v4"
+    assert l[2].group == 2 && l[2].text == "with:"
+    assert l[4].text == "bad"
+    assert l[5].tone == .Error && l[5].group == 0
+}
+
+test "steps find their lines, even within one second" {
+    let l = patch.read_log(LOG)
+    let steps: Vec<patch.Step> = [step("Set up job", "2026-01-02T03:04:04Z"), step("Run actions/checkout@v4", "2026-01-02T03:04:06Z"), step("Test", "2026-01-02T03:04:07Z"),
+        step("Post Run actions/checkout@v4", "2026-01-02T03:04:07Z"), step("Complete job", "2026-01-02T03:04:07Z")]
+    assert patch.step_lines(l, steps) == [(0, 1), (1, 3), (3, 6), (6, 7), (7, 8)]
+}
+
+test "the last page comes from the Link header" {
+    assert patch.last_page("Link: <https://api.github.com/x?per_page=1&page=2>; rel=\"next\", <https://api.github.com/x?per_page=1&page=583>; rel=\"last\"") == 583
+    assert patch.last_page("Content-Type: text/plain") == 1
+}

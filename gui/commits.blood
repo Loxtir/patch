@@ -1,0 +1,192 @@
+/// The history, one commit, and the releases.
+namespace patch_gui
+
+pub fn commits(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, page: u64, mut v: ui.View<Do>) needs { Pictures } {
+    v.col("commits", ui.Box { w: .Fixed(a.full()), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+        say(mut v, "Commits", bold(24.0), l.fg)
+        rule(mut v, "r", l.border)
+        v.row("which", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let shown = if rev.is_empty() { if a.store.repo(repo) is .Some(i) { i.branch.clone() } else { "HEAD" } } else { rev.clone() }
+            ref_button(a, l, repo, shown, mut v)
+            if !path.is_empty() {
+                say(mut v, "History for", regular(14.0), l.muted)
+                link(mut v, "p", path, bold(14.0), l.accent, l.accent, .Hug, .Go { page: .File { repo: repo.clone(), rev: rev.clone(), path: path.clone() } })
+            }
+        }
+        let q = patch.Query.Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page }
+        let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 12); return }
+        let .Commits { commits: list, more } = answer else { return }
+        commit_list(a, l, repo, list, mut v)
+        pager(mut v, l, page, more, "Newer", "Older", { n => .Go { page: .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: n } } })
+    }
+}
+
+/// The two buttons under a list that goes on.
+pub fn pager(mut v: ui.View<Do>, l: Look, page: u64, more: bool, back: str, on: str, to: u64 -> Do from { to }) needs { Pictures } {
+    if page <= 1 && !more { return }
+    v.row("pager", ui.Box { gap: 8.0, justify: .Center, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+        if page > 1 { button(mut v, l, "back", .Some(.ChevronLeft), back, .None, .Ghost, to(page - 1)) }
+        say(mut v, "Page $page", regular(14.0), l.muted)
+        if more { button(mut v, l, "on", .None, on, .Some(.ChevronRight), .Ghost, to(page + 1)) }
+    }
+}
+
+/// Commits under the day they were made.
+pub fn commit_list(a: App, l: Look, repo: patch.RepoId, list: Vec<patch.Commit>, mut v: ui.View<Do>) needs { Pictures } {
+    let i: u64 = 0
+    while i < list.len() {
+        let day = patch.full_day(list[i].at)
+        let end = i
+        while end < list.len() && patch.full_day(list[end].at) == day { end += 1 }
+        v.row("day$i", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            icon(mut v, .GitCommit, 16.0, l.muted)
+            say(mut v, "Commits on $day", regular(14.0), l.muted)
+        }
+        v.col("list$i", ui.Box { style: frame(mut v, l) }) { mut v =>
+            for k in i..end {
+                if k > i { rule(mut v, "r$k", l.border) }
+                commit_row(l, repo, k, list[k], mut v)
+            }
+        }
+        i = end
+    }
+}
+
+priv fn commit_row(l: Look, repo: patch.RepoId, k: u64, c: patch.Commit, mut v: ui.View<Do>) needs { Pictures } {
+    let to = patch.Page.Commit { repo: repo.clone(), sha: c.sha.clone() }
+    v.row_ix(k, ui.Box { h: .Fixed(64.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { hover_bg: .Some(l.subtle), bg: .Some(ui.Color.clear()) }) }) { mut v =>
+        v.col("t", ui.Box { gap: 4.0 }) { mut v =>
+            link(mut v, "title", c.title, bold(14.0), l.fg, l.accent, .Fill, .Go { page: to.clone() })
+            v.row("by", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                avatar(mut v, l, "p", c.author, 16.0)
+                say(mut v, c.author.login, bold(12.0), l.fg)
+                say(mut v, "committed ${patch.when(c.at, l.now)}", regular(12.0), l.muted)
+                if c.check != .None {
+                    let (sign, ink) = check_sign(l, c.check)
+                    icon(mut v, sign, 14.0, ink)
+                }
+            }
+        }
+        link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.muted, l.accent, .Hug, .Go { page: to })
+        round_button(mut v, l, "Copy full SHA", .Copy, true, .Copy { text: c.sha.clone() })
+        round_button(mut v, l, "Browse the files at this commit", .Code, true, .Go { page: .Code { repo: repo.clone(), rev: c.sha.clone(), path: "" } })
+    }
+}
+
+pub fn commit(a: App, l: Look, repo: patch.RepoId, sha: str, mut v: ui.View<Do>) needs { Pictures } {
+    v.col("commit", ui.Box { w: .Fixed(a.full()), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+        let q = patch.Query.Commit { repo: repo.clone(), sha: sha.clone() }
+        let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 12); return }
+        let .Commit { commit: c, files, additions, deletions } = answer else { return }
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            say(mut v, "Commit ${patch.short_sha(c.sha)}", bold(20.0), l.fg)
+            v.space()
+            button(mut v, l, "browse", .None, "Browse files", .None, .Plain, .Go { page: .Code { repo: repo.clone(), rev: c.sha.clone(), path: "" } })
+        }
+        v.col("about", ui.Box { style: frame(mut v, l) }) { mut v =>
+            v.col("words", ui.Box { gap: 8.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+                prose_in(mut v, "title", c.title, bold(18.0), l.fg, a.full() - 34.0)
+                if !c.body.is_empty() { prose(mut v, "body", c.body, mono(12.0), l.muted) }
+            }
+            rule(mut v, "r", l.border)
+            v.row("by", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                avatar(mut v, l, "p", c.author, 24.0)
+                say(mut v, c.author.login, bold(14.0), l.fg)
+                say(mut v, "committed ${patch.when(c.at, l.now)}", regular(14.0), l.muted)
+                v.space()
+                if c.parents.len() > 0 { say(mut v, if c.parents.len() == 1 { "1 parent" } else { "${c.parents.len()} parents" }, regular(12.0), l.muted) }
+                for i in 0..c.parents.len() {
+                    link(mut v, "p$i", patch.short_sha(c.parents[i]), mono(12.0), l.accent, l.accent, .Hug, .Go { page: .Commit { repo: repo.clone(), sha: c.parents[i].clone() } })
+                }
+                say(mut v, "commit", regular(12.0), l.muted)
+                link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.fg, l.accent, .Hug, .Copy { text: c.sha.clone() })
+            }
+        }
+        changed_bar(a, l, files.len(), additions, deletions, mut v)
+        diffs(a, l, mut v)
+    }
+}
+
+/// `3 files changed`, and one column or two.
+pub fn changed_bar(a: App, l: Look, n: u64, added: u64, removed: u64, mut v: ui.View<Do>) needs { Pictures } {
+    v.row("changed", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+        say(mut v, "${patch.plural(n, "file", "files")} changed", bold(14.0), l.fg)
+        stat(l, added, removed, false, mut v)
+        v.space()
+        button(mut v, l, "Unified", .None, "Unified", .None, if a.split { .Ghost } else { .Small }, .Split { on: false })
+        button(mut v, l, "Split", .None, "Split", .None, if a.split { .Small } else { .Ghost }, .Split { on: true })
+    }
+}
+
+pub fn releases(a: App, l: Look, repo: patch.RepoId, page: u64, mut v: ui.View<Do>) needs { Pictures } {
+    v.col("releases", ui.Box { w: .Fixed(a.full()), gap: 24.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+        say(mut v, "Releases", bold(24.0), l.fg)
+        let q = patch.Query.Releases { repo: repo.clone(), page }
+        let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 12); return }
+        let .Releases { releases: list, more } = answer else { return }
+        if list.len() == 0 { blank(mut v, l, "none", .Tag, "There aren’t any releases here", ""); return }
+        let latest = if a.store.repo(repo) is .Some(info) && info.latest is .Some(r) { r.tag.clone() } else { "" }
+        for i in 0..list.len() { release(a, l, repo, i, list[i], list[i].tag == latest, mut v) }
+        pager(mut v, l, page, more, "Previous", "Next", { n => .Go { page: .Releases { repo: repo.clone(), page: n } } })
+    }
+}
+
+priv fn release(a: App, l: Look, repo: patch.RepoId, i: u64, r: patch.Release, is_latest: bool, mut v: ui.View<Do>) needs { Pictures } {
+    v.row_ix(i, ui.Box { gap: 0.0, align: .Start }) { mut v =>
+        if a.is_wide() {
+            v.col("side", ui.Box { w: .Fixed(200.0), gap: 8.0, pad: ui.Insets { left: 0.0, right: 16.0, top: 16.0, bottom: 0.0, specified: true } }) { mut v => release_facts(l, repo, r, mut v) }
+        }
+        v.col("box", ui.Box { w: .Fixed(a.release_w()), style: frame(mut v, l) }) { mut v =>
+            v.col("in", ui.Box { gap: 12.0, pad: ui.Insets.all(24.0) }) { mut v =>
+                v.row("name", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    link(mut v, "n", r.name, bold(24.0), l.fg, l.accent, .Hug, .Browse { url: "https://github.com/${repo.slug()}/releases/tag/${patch.encoded(r.tag)}" })
+                    if is_latest { outline_pill(mut v, "latest", "Latest", l.success, l.success) }
+                    if r.is_pre { outline_pill(mut v, "pre", "Pre-release", l.warn, l.warn) }
+                    if r.is_draft { outline_pill(mut v, "draft", "Draft", l.muted, l.border) }
+                }
+                if !a.is_wide() { v.row("facts", ui.Box { gap: 12.0 }) { mut v => release_facts(l, repo, r, mut v) } }
+                if !r.body.is_empty() { paper(a, l, mut v, "release$i") }
+            }
+            if r.assets.len() > 0 { assets(a, l, i, r.assets, mut v) }
+        }
+    }
+}
+
+priv fn release_facts(l: Look, repo: patch.RepoId, r: patch.Release, mut v: ui.View<Do>) needs { Pictures } {
+    say(mut v, patch.when(r.at, l.now), regular(14.0), l.muted)
+    v.row("by", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        avatar(mut v, l, "p", r.author, 20.0)
+        say(mut v, r.author.login, regular(14.0), l.muted)
+    }
+    v.row("tag", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        icon(mut v, .Tag, 16.0, l.muted)
+        link(mut v, "t", r.tag, regular(14.0), l.muted, l.accent, .Hug, .Go { page: .Code { repo: repo.clone(), rev: r.tag.clone(), path: "" } })
+    }
+}
+
+/// The files of a release. A long list starts folded, as on GitHub.
+priv fn assets(a: App, l: Look, i: u64, list: Vec<patch.Asset>, mut v: ui.View<Do>) needs { Pictures } {
+    let most: u64 = 10
+    let all = list.len() <= most || a.open.contains("assets/$i")
+    v.col("assets", ui.Box { gap: 12.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0, specified: true } }) { mut v =>
+        v.row("h", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            say(mut v, "Assets", bold(16.0), l.fg)
+            counter(mut v, l, "n", "${list.len()}")
+        }
+        v.col("list", ui.Box { style: frame(mut v, l) }) { mut v =>
+            for k in 0..list.len() {
+                if k >= most && !all { break }
+                let x = list[k]
+                if k > 0 { rule(mut v, "r$k", l.border) }
+                v.row_ix(k, ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                    icon(mut v, if x.name.starts_with("Source code") { .FileZip } else { .Package }, 16.0, l.muted)
+                    link(mut v, "n", x.name, medium(14.0), l.accent, l.accent, .Fill, .Browse { url: x.url.clone() })
+                    if x.downloads > 0 { small_fact(mut v, l, "d", .Download, patch.commas(x.downloads)) }
+                    if x.size > 0 { say(mut v, patch.file_size(x.size), regular(12.0), l.muted) }
+                    if x.at > 0 { say(mut v, patch.when(x.at, l.now), regular(12.0), l.muted) }
+                }
+            }
+        }
+        if !all { button(mut v, l, "all", .None, "Show all ${list.len()} assets", .None, .Ghost, .Flip { key: "assets/$i" }) }
+    }
+}

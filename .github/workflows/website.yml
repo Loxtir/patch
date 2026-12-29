@@ -1,7 +1,7 @@
 # Puts website/ on https://patch.smr.gg from main, and on https://<alias>-patch.smr.gg from any
 # other branch, for as long as the branch is there. Merging a PR or deleting the branch removes its
 # preview. website/scripts/branch.mjs works out the alias. The two Cloudflare secrets are what SST
-# reads.
+# reads. The apps on it are those of the branch's release, which apps.yml makes; it then runs this.
 name: Website
 
 on:
@@ -52,6 +52,16 @@ jobs:
         env:
           BRANCH: ${{ github.ref_name }}
         run: node scripts/branch.mjs "$BRANCH" | tee -a "$GITHUB_OUTPUT"
+      - name: Get the apps to install
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.place.outputs.release }}
+        run: |
+          # Without a release of its own, a branch has main's. The page says so when there is none.
+          mkdir -p public/releases
+          for release in $RELEASE "$(gh release view --json tagName --jq .tagName || true)"; do
+            if [ -n "$release" ] && gh release download "$release" --dir public/releases; then echo "$release"; break; fi
+          done
       - name: Deploy
         env:
           SITE_HOST: ${{ steps.place.outputs.host }}
@@ -78,6 +88,8 @@ jobs:
       (github.event_name == 'pull_request' && github.event.pull_request.merged && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: write # for the preview's release
     concurrency:
       # Shared with deploy so deploys and removals never run SST concurrently.
       group: website-sst
@@ -98,8 +110,11 @@ jobs:
       - run: npm ci
       - name: Take it away
         env:
+          GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ inputs.remove || (github.event_name == 'pull_request' && github.event.pull_request.head.ref) || github.event.ref }}
         run: |
           stage="$(node scripts/branch.mjs "$BRANCH" | sed -n 's/^stage=//p')"
           if [ "$stage" = production ]; then echo "That is the site itself."; exit 1; fi
           npx sst remove --stage "$stage"
+          release="$(node scripts/branch.mjs "$BRANCH" | sed -n 's/^release=//p')"
+          gh release delete "$release" --yes --cleanup-tag || echo "It had no release."

@@ -1,0 +1,325 @@
+/// What GitHub's answers hold, in the shapes the screens want. Times are seconds since 1970, and 0
+/// means there is none. Colours are 0xRRGGBB.
+namespace patch
+
+@derive(Eq, Hash, Show)
+pub struct RepoId { pub owner: str, pub name: str }
+
+pub fn RepoId.slug(r: RepoId) -> str { "${r.owner}/${r.name}" }
+
+/// Reads `owner/name`.
+pub fn RepoId.parse(s: str) -> Option<RepoId> {
+    let parts = s.trim().split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+    .Some(RepoId { owner: parts[0].clone(), name: parts[1].clone() })
+}
+
+/// A person, a bot, or a commit's author who has no account (then `avatar` is empty).
+@derive(Eq, Show)
+pub struct Actor { pub login: str, pub avatar: str }
+
+pub fn Actor.nobody() -> Actor { Actor { login: "ghost", avatar: "" } }
+
+pub struct Label { pub name: str, pub color: u32 }
+pub struct Language { pub name: str, pub color: u32, pub size: u64 }
+
+pub struct RepoCard {
+    pub id: RepoId
+    pub about: str
+    pub language: str
+    pub language_color: u32
+    pub stars: u64
+    pub forks: u64
+    pub is_private: bool
+    pub is_fork: bool
+    pub is_archived: bool
+    pub pushed: i64
+}
+
+pub struct RepoInfo {
+    pub id: RepoId
+    pub owner_avatar: str
+    pub about: str
+    pub homepage: str
+    pub is_private: bool
+    pub is_archived: bool
+    pub is_fork: bool
+    pub is_template: bool
+    pub parent: str
+    pub stars: u64
+    pub forks: u64
+    pub watchers: u64
+    pub issues: u64
+    pub pulls: u64
+    pub license: str
+    pub branch: str
+    pub topics: Vec<str>
+    pub languages: Vec<Language>
+    pub releases: u64
+    pub latest: Option<ReleaseBrief>
+    pub branches: u64
+    pub tags: u64
+    pub packages: u64
+    pub deployments: u64
+    pub conduct: str
+    pub security: str
+    pub contributing: str
+    pub starred: bool
+    pub watching: bool
+}
+
+pub struct ReleaseBrief { pub name: str, pub tag: str, pub at: i64 }
+
+pub struct Release {
+    pub name: str
+    pub tag: str
+    pub at: i64
+    pub author: Actor
+    pub body: Doc
+    pub assets: Vec<Asset>
+    pub is_pre: bool
+    pub is_draft: bool
+}
+
+pub struct Asset { pub name: str, pub size: u64, pub downloads: u64, pub url: str, pub at: i64 }
+
+@derive(Copy, Eq, Show)
+pub enum EntryKind { Dir, File, Link, Submodule }
+
+pub struct TreeEntry { pub name: str, pub path: str, pub kind: EntryKind, pub size: u64 }
+
+/// How a check, a run, a job or a step stands.
+@derive(Copy, Eq, Show)
+pub enum Check { None, Queued, Running, Passed, Failed, Neutral, Skipped, Cancelled, Waiting }
+
+/// Reads the REST pair of status and conclusion, or GraphQL's one word.
+pub fn Check.read(status: str, conclusion: str) -> Check {
+    let s = std.text.ascii_lower_str(status)
+    let c = std.text.ascii_lower_str(conclusion)
+    match c {
+        "success" => return .Passed
+        "failure" | "timed_out" | "startup_failure" | "error" => return .Failed
+        "neutral" | "stale" => return .Neutral
+        "skipped" => return .Skipped
+        "cancelled" => return .Cancelled
+        "action_required" => return .Waiting
+        _ => {}
+    }
+    match s {
+        "success" => .Passed
+        "failure" | "error" => .Failed
+        "in_progress" => .Running
+        "queued" | "requested" | "pending" | "expected" => .Queued
+        "waiting" => .Waiting
+        _ => .None
+    }
+}
+
+pub fn Check.word(c: Check) -> str {
+    match c {
+        .None => "No status"
+        .Queued => "Queued"
+        .Running => "In progress"
+        .Passed => "Success"
+        .Failed => "Failure"
+        .Neutral => "Neutral"
+        .Skipped => "Skipped"
+        .Cancelled => "Cancelled"
+        .Waiting => "Waiting"
+    }
+}
+
+/// Whether it can still change.
+pub fn Check.is_live(c: Check) -> bool { c is .Queued | .Running | .Waiting }
+
+pub struct Commit {
+    pub sha: str
+    pub title: str
+    pub body: str
+    pub author: Actor
+    pub at: i64
+    pub check: Check
+    pub parents: Vec<str>
+}
+
+/// An issue or a pull request in a list.
+pub struct Ticket {
+    pub number: u64
+    pub title: str
+    pub is_pull: bool
+    pub state: TicketState
+    pub author: Actor
+    pub created: i64
+    /// When it closed or merged.
+    pub closed: i64
+    pub labels: Vec<Label>
+    pub assignees: Vec<Actor>
+    pub comments: u64
+    pub milestone: str
+    pub check: Check
+    pub review: str
+    /// Pull requests that would close this issue.
+    pub linked: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum TicketState { Open, Draft, Merged, Closed, NotPlanned }
+
+pub fn TicketState.word(s: TicketState) -> str {
+    match s {
+        .Open => "Open"
+        .Draft => "Draft"
+        .Merged => "Merged"
+        .Closed => "Closed"
+        .NotPlanned => "Closed"
+    }
+}
+
+pub struct Reaction { pub emoji: str, pub count: u64 }
+
+pub struct Comment {
+    pub by: Actor
+    /// Their part in the repository, such as `Member`. Empty for everyone else.
+    pub role: str
+    pub at: i64
+    pub body: Doc
+    pub reactions: Vec<Reaction>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReviewState { Commented, Approved, ChangesRequested, Dismissed, Pending }
+
+/// The sign beside a one-line event.
+@derive(Copy, Eq, Show)
+pub enum Sign { Closed, NotPlanned, Reopened, Merged, Tag, Person, Link, Pencil, Milestone, Push, Branch, Eye, Draft, Lock, Pin, Dot }
+
+pub enum Event {
+    Comment { comment: Comment }
+    Review { id: u64, state: ReviewState, comment: Comment }
+    Commit { commit: Commit }
+    Note { sign: Sign, by: Actor, at: i64, text: Vec<Inline> }
+}
+
+/// An issue or a pull request, opened.
+pub struct Thread {
+    pub number: u64
+    pub title: str
+    pub state: TicketState
+    pub opening: Comment
+    pub labels: Vec<Label>
+    pub assignees: Vec<Actor>
+    pub milestone: str
+    pub milestone_done: u64
+    pub participants: Vec<Actor>
+    pub participant_count: u64
+    pub comments: u64
+    /// Issues this closes, or pull requests that would close this.
+    pub linked: Vec<Linked>
+    pub pull: Option<Pull>
+    pub events: Vec<Event>
+    /// Where the next page of events starts; empty at the end.
+    pub more: str
+}
+
+pub struct Linked { pub number: u64, pub title: str, pub state: TicketState, pub is_pull: bool }
+
+/// What only a pull request has.
+pub struct Pull {
+    pub head: str
+    pub base: str
+    pub head_owner: str
+    pub additions: u64
+    pub deletions: u64
+    pub files: u64
+    pub commits: u64
+    pub check: Check
+    pub merged_by: str
+    pub merged_at: i64
+    pub decision: str
+    pub mergeable: str
+    pub reviewers: Vec<Reviewer>
+}
+
+/// `state` is none while the review is only requested.
+pub struct Reviewer { pub who: Actor, pub state: Option<ReviewState> }
+
+/// A conversation on a line of a diff.
+pub struct ReviewThread {
+    /// The review that started it.
+    pub review: u64
+    pub path: str
+    pub line: u64
+    /// Whether the line is in the old file.
+    pub is_old: bool
+    pub is_resolved: bool
+    pub is_outdated: bool
+    /// The lines of the diff that lead up to it.
+    pub hunk: Vec<DiffRow>
+    pub comments: Vec<Comment>
+}
+
+pub struct CheckRun {
+    pub name: str
+    pub group: str
+    pub check: Check
+    pub about: str
+    pub started: i64
+    pub ended: i64
+    /// The run and job in Actions, or 0 for a check from elsewhere.
+    pub run: u64
+    pub job: u64
+    pub url: str
+}
+
+pub struct Workflow { pub id: u64, pub name: str, pub path: str, pub is_on: bool }
+
+pub struct Run {
+    pub id: u64
+    pub number: u64
+    pub attempt: u64
+    pub title: str
+    pub workflow: str
+    pub workflow_id: u64
+    pub file: str
+    pub event: str
+    pub check: Check
+    pub branch: str
+    pub sha: str
+    pub actor: Actor
+    pub created: i64
+    pub started: i64
+    pub updated: i64
+    pub pull: u64
+}
+
+pub struct Job {
+    pub id: u64
+    pub name: str
+    pub check: Check
+    pub started: i64
+    pub ended: i64
+    pub steps: Vec<Step>
+    pub runner: str
+}
+
+pub struct Step { pub number: u64, pub name: str, pub check: Check, pub started: i64, pub ended: i64 }
+
+pub struct Artifact { pub name: str, pub size: u64, pub expired: bool }
+
+pub struct RunDetail { pub run: Run, pub jobs: Vec<Job>, pub artifacts: Vec<Artifact> }
+
+pub struct Annotation { pub is_error: bool, pub is_warning: bool, pub title: str, pub text: str, pub path: str, pub line: u64, pub job: str }
+
+/// A file as text, or why it can't be shown as text.
+pub struct Blob { pub size: u64, pub lines: Vec<CodeLine>, pub is_binary: bool }
+
+/// Reads `d73a4a`, with or without its `#`.
+pub fn color_of(hex: str) -> u32 {
+    let n: u32 = 0
+    for i in 0..hex.len() {
+        let c = hex.byte(i)
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { continue }
+        n = (n << 4) | d.to_u32()
+    }
+    n & 0xFFFFFF
+}

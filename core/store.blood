@@ -1,0 +1,196 @@
+/// Everything GitHub has answered so far, and what is still on its way.
+///
+/// A screen says what it wants (`want`) and draws what is there (`look`). The questions wait in
+/// `take_jobs` until the app hands them to its workers, and `land` files each answer.
+namespace patch
+
+pub struct Store {
+    priv answers: Map<str, Answer>
+    /// Why the last request for a question failed. An older answer stays.
+    priv errors: Map<str, ApiError>
+    priv asked: Map<str, Asked>
+    priv jobs: Vec<Query>
+    priv turn: u64
+    /// How many questions are waiting for an answer.
+    pub flying: u64
+}
+
+/// `used` is when it was last wanted, for making room.
+@derive(Copy)
+priv struct Asked { loading: bool, used: u64 }
+
+/// An answer on its way back from a worker.
+pub struct Landed { pub key: str, pub result: Result<Answer, ApiError> }
+
+/// More than this and the least recently wanted answers go.
+priv const ROOM: u64 = 240
+
+pub fn Store.new() -> Store {
+    Store { answers: Map.new(), errors: Map.new(), asked: Map.new(), jobs: [], turn: 0, flying: 0 }
+}
+
+/// Asks for whatever of these isn't here yet.
+pub fn Store.want(mut s: Store, move qs: Vec<Query>) {
+    s.turn += 1
+    for q in move qs {
+        let key = q.key()
+        let old = s.asked.lookup(key)
+        s.asked.insert(key, Asked { loading: if old is .Some(a) { a.loading } else { true }, used: s.turn })
+        if old is .Some(_) { continue }
+        s.flying += 1
+        s.jobs.push(move q)
+    }
+    s.make_room()
+}
+
+/// Asks again, keeping the old answer on screen until the new one is here.
+pub fn Store.refresh(mut s: Store, move qs: Vec<Query>) {
+    for q in move qs {
+        let key = q.key()
+        if s.asked.lookup(key) is .Some(a) && a.loading { continue }
+        s.asked.insert(key, Asked { loading: true, used: s.turn })
+        s.flying += 1
+        s.jobs.push(move q)
+    }
+}
+
+/// The questions to hand to the workers.
+pub fn Store.take_jobs(mut s: Store) -> Vec<Query> { std.mem.take(mut s.jobs) }
+
+pub fn Store.land(mut s: Store, move l: Landed) {
+    if s.flying > 0 { s.flying -= 1 }
+    let Landed { key, result } = move l
+    let used = if s.asked.lookup(key) is .Some(a) { a.used } else { s.turn }
+    s.asked.insert(key.clone(), Asked { loading: false, used })
+    match move result {
+        .Ok(answer) => {
+            let _ = s.errors.remove(key)
+            s.answers.insert(key, move answer)
+        }
+        .Err(why) => s.errors.insert(key, move why)
+    }
+}
+
+priv fn Store.make_room(mut s: Store) {
+    if s.answers.len() <= ROOM { return }
+    let turn = s.turn
+    let old: Vec<(u64, str)> = []
+    s.asked.for_each { key, a => if !a.loading && a.used < turn { old.push((a.used, key.clone())) } }
+    old.sort_by { a, b => a.0.cmp(b.0) }
+    for o in old {
+        if s.answers.len() <= ROOM * 3 / 4 { break }
+        let _ = s.answers.remove(o.1)
+        let _ = s.errors.remove(o.1)
+        let _ = s.asked.remove(o.1)
+    }
+}
+
+pub fn Store.look(s: Store, q: Query) -> Option<view Answer> { s.answers.get_view(q.key()) }
+
+/// Whether there is an answer already to the question a landing one is for.
+pub fn Store.holds(s: Store, key: str) -> bool { s.answers.contains(key) }
+
+pub fn Store.is_loading(s: Store, q: Query) -> bool { s.asked.lookup(q.key()) is .Some(a) && a.loading }
+
+/// Why a question has no answer.
+pub fn Store.error(s: Store, q: Query) -> Option<view ApiError> {
+    let key = q.key()
+    if s.answers.contains(key) { return .None }
+    s.errors.get_view(key)
+}
+
+pub fn Store.repo(s: Store, id: RepoId) -> Option<view RepoInfo> {
+    let .Some(a) = s.look(.Repo { repo: id.clone() }) else { return .None }
+    if a is .Repo { info } { .Some(info) } else { .None }
+}
+
+pub fn Store.dir(s: Store, repo: RepoId, rev: str, path: str) -> Option<view Vec<TreeEntry>> {
+    let .Some(a) = s.look(.Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) else { return .None }
+    if a is .Dir { entries } { .Some(entries) } else { .None }
+}
+
+pub fn Store.thread(s: Store, repo: RepoId, number: u64) -> Option<view Thread> {
+    let .Some(a) = s.look(.Thread { repo: repo.clone(), number }) else { return .None }
+    if a is .Thread { thread } { .Some(thread) } else { .None }
+}
+
+pub fn Store.run(s: Store, repo: RepoId, id: u64) -> Option<view RunDetail> {
+    let .Some(a) = s.look(.Run { repo: repo.clone(), id }) else { return .None }
+    if a is .Run { detail } { .Some(detail) } else { .None }
+}
+
+/// One worker: answers questions until `jobs` closes.
+pub fn work(jobs: std.sync.Channel<Query>, out: std.sync.Channel<Landed>, done: () -> ()) needs { GitHub } {
+    while (try jobs.recv()).ok() is .Some(q) {
+        let key = q.key()
+        let result: Result<Answer, ApiError> = try q.run()
+        let _ = out.send(Landed { key, result: move result })
+        done()
+    }
+}
+
+/// Files whose path has every typed word in it, best first: the name beats the folder, and short beats long.
+pub fn Store.find_files(s: Store, repo: RepoId, rev: str, typed: str, most: u64) -> Vec<str> {
+    let words = [w.clone() for w in std.text.ascii_lower_str(typed).split(" ") if !w.is_empty()]
+    if words.len() == 0 { return [] }
+    let .Some(answer) = s.look(.Paths { repo: repo.clone(), rev: rev.clone() }) else { return [] }
+    let .Paths { paths, .. } = answer else { return [] }
+    let hits: Vec<(u64, str)> = []
+    for p in paths {
+        if p.ends_with("/") { continue }
+        let low = std.text.ascii_lower_str(p.clone())
+        let name = base_name(low)
+        let score = p.len()
+        let ok = true
+        for w in words {
+            if !low.contains(w) { ok = false; break }
+            if name == w { score = score / 8 } else if name.starts_with(w) { score = score / 4 } else if !name.contains(w) { score += 400 }
+        }
+        if ok { hits.push((score, p.clone())) }
+    }
+    hits.sort_by { x, y => x.0.cmp(y.0) }
+    let out: Vec<str> = []
+    for h in hits { if out.len() < most { out.push(h.1.clone()) } }
+    out
+}
+
+/// Visits a thread's events in order, however many answers they came in.
+pub fn Store.each_event(s: Store, repo: RepoId, number: u64, f: (u64, Event) -> () from { f }) {
+    let .Some(t) = s.thread(repo, number) else { return }
+    let i: u64 = 0
+    for e in t.events { f(i, e); i += 1 }
+    let after = t.more.clone()
+    while !after.is_empty() {
+        let .Some(answer) = s.look(.Events { repo: repo.clone(), number, after: after.clone() }) else { return }
+        let .Events { events, more } = answer else { return }
+        for e in events { f(i, e); i += 1 }
+        after = more.clone()
+    }
+}
+
+/// Every changed file of a commit or a pull request, in GitHub's order. A pull request's come in
+/// pages of 100.
+pub fn Store.each_file(s: Store, page: Page, f: FileDiff -> () from { f }) {
+    match page {
+        .Commit { repo, sha } => { if s.look(.Commit { repo: repo.clone(), sha: sha.clone() }) is .Some(.Commit { files, .. }) { for x in files { f(x) } } }
+        .Thread { repo, number, .. } => {
+            for n in 1..=30 {
+                let .Some(answer) = s.look(.PullFiles { repo: repo.clone(), number, page: n }) else { return }
+                if answer is .Files { files } { for x in files { f(x) } }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether something on the page is still running, so its answer goes stale.
+pub fn Store.is_live(s: Store, p: Page) -> bool {
+    let .Some(q) = p.live() else { return false }
+    let .Some(answer) = s.look(q) else { return false }
+    match answer {
+        .Run { detail } => detail.run.check.is_live()
+        .Runs { runs, .. } => { for r in runs { if r.check.is_live() { return true } }; false }
+        .Checks { checks } => { for c in checks { if c.check.is_live() { return true } }; false }
+        _ => false
+    }
+}

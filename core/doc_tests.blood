@@ -1,0 +1,103 @@
+namespace patch.doc_tests
+
+/// A document's shape in one line, for asserting on.
+fn shape(blocks: Vec<patch.Block>) -> str {
+    let out = ""
+    for b in blocks {
+        if out.len() > 0 { out.push(" ") }
+        match b {
+            .Heading { level, text, .. } => out.push("h$level(${inline(text)})")
+            .Para { side, text } => out.push(if side == .Center { "center(${inline(text)})" } else { "p(${inline(text)})" })
+            .Code { lines } => {
+                out.push("code(")
+                for i in 0..lines.len() {
+                    if i > 0 { out.push("|") }
+                    out.push(lines[i].text)
+                }
+                out.push(")")
+            }
+            .List { ordered, items, start } => {
+                out.push(if ordered { "ol$start[" } else { "ul[" })
+                for i in items {
+                    match i.task {
+                        .Some(true) => out.push("x:")
+                        .Some(false) => out.push("o:")
+                        .None => {}
+                    }
+                    out.push(shape(i.blocks))
+                    out.push(";")
+                }
+                out.push("]")
+            }
+            .Quote { blocks: inner } => out.push("quote(${shape(inner)})")
+            .Alert { kind, blocks: inner } => out.push("$kind(${shape(inner)})")
+            .Table { rows } => {
+                out.push("table(")
+                for r in rows { for c in r { out.push("${inline(c.text)},") }; out.push("/") }
+                out.push(")")
+            }
+            .Rule => out.push("rule")
+            .Details { summary, blocks: inner } => out.push("details(${inline(summary)}: ${shape(inner)})")
+        }
+    }
+    out
+}
+
+fn inline(text: Vec<patch.Inline>) -> str {
+    let out = ""
+    for t in text {
+        match t {
+            .Text { text: s, marks, link } => {
+                if marks & patch.BOLD != 0 { out.push("*") }
+                if marks & patch.CODE != 0 { out.push("`") }
+                out.push(s)
+                if !link.is_empty() { out.push("<$link>") }
+            }
+            .Image { url, .. } => out.push("!$url")
+            .Chip { name, .. } => out.push("[$name]")
+            .Break => out.push("\\")
+        }
+    }
+    out
+}
+
+fn read(html: str) -> str { shape(patch.Doc.from_html(html).blocks) }
+
+test "headings, paragraphs and marks" {
+    assert read("<h1 class=\"x\">Hi  there<a class=\"anchor\" href=\"#hi\"><svg><path d=\"M\"/></svg></a></h1><p>One <strong>two</strong> <code>a &lt; b</code>\nthree</p>") == "h1(Hi there) p(One *two `a < b three)"
+    assert read("<p><a href=\"https://x.dev/?a=1&amp;b=2\">go</a>.</p>") == "p(go<https://x.dev/?a=1&b=2>.)"
+    assert read("<p>one<br>two</p>") == "p(one\\two)"
+    assert read("loose <em>words</em><p>then</p>") == "p(loose words) p(then)"
+}
+
+test "code keeps its lines and its spaces" {
+    assert read("<div class=\"highlight\"><pre>a <span class=\"pl-k\">b</span>\n\n  c\n</pre></div>") == "code(a b||  c)"
+    let d = patch.Doc.from_html("<pre><span class=\"pl-k\">let</span> x</pre>")
+    let .Code { lines } = d.blocks[0] else { assert false; return }
+    assert lines[0].tones[0].tone == .Keyword
+    assert lines[0].tones[0].end == 3
+}
+
+test "lists nest, and tasks keep their ticks" {
+    assert read("<ul><li>a</li><li><p>b</p><ul><li>c</li></ul></li></ul>") == "ul[p(a);p(b) ul[p(c);];]"
+    assert read("<ol start=\"3\"><li>a</li></ol>") == "ol3[p(a);]"
+    assert read("<ul class=\"contains-task-list\"><li class=\"task-list-item\"><input type=\"checkbox\" checked=\"\"> done</li><li class=\"task-list-item\"><input type=\"checkbox\"> todo</li></ul>") == "ul[x:p(done);o:p(todo);]"
+}
+
+test "quotes, alerts, tables and folds" {
+    assert read("<blockquote><p>q</p></blockquote><hr>") == "quote(p(q)) rule"
+    assert read("<div class=\"markdown-alert markdown-alert-tip\"><p class=\"markdown-alert-title\"><svg></svg>Tip</p><p>do</p></div>") == "AlertKind.Tip(p(do))"
+    assert read("<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td><code>2</code></td></tr></tbody></table>") == "table(A,B,/1,`2,/)"
+    assert read("<details><summary>More</summary><p>in</p></details><p>out</p>") == "details(More: p(in)) p(out)"
+}
+
+test "centred images and their links" {
+    assert read("<div align=\"center\"><a href=\"/x\"><img src=\"https://i/a.png\" width=\"200\"></a></div>") == "center(!https://i/a.png)"
+    assert patch.Doc.from_html("<p><img src=\"a\"><img src=\"a\"><img src=\"b\"></p>").images().len() == 2
+}
+
+test "broken HTML ends" {
+    for bad in ["<", "<p", "<p>x", "</p>", "<ul><li>", "<table><tr><td>x", "<details>", "<a href=\"", "<!-- x", "<h1></div>x", "<b></i></b>"] {
+        let _ = read(bad)
+    }
+}

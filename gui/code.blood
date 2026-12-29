@@ -1,0 +1,465 @@
+/// The Code tab: a repository's front page, its folders and its files.
+namespace patch_gui
+
+/// The front page: the name and its buttons, the files and README, and everything at the side.
+pub fn front(a: App, l: Look, repo: patch.RepoId, rev: str, mut v: ui.View<Do>) needs { Pictures } {
+    let q = patch.Query.Repo { repo: repo.clone() }
+    let .Some(info) = a.store.repo(repo) else {
+        v.col("wait", ui.Box { w: .Fixed(a.full()), pad: ui.Insets.xy(0.0, 24.0) }) { mut v => waiting(a, l, mut v, q, 8) }
+        return
+    }
+    v.col("front", ui.Box { w: .Fixed(a.full()) }) { mut v =>
+        title_row(a, l, info, mut v)
+        rule(mut v, "r", l.border)
+        v.row("cols", ui.Box { gap: 24.0, align: .Start, pad: ui.Insets { left: 0.0, right: 0.0, top: 24.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.col("main", ui.Box { w: .Fixed(a.main_w()), gap: 16.0 }) { mut v =>
+                tool_row(a, l, info, rev, mut v)
+                files_box(a, l, repo, rev, "", mut v)
+                readme_box(a, l, info, rev, mut v)
+                if !a.is_wide() { v.col("side", ui.Box {}) { mut v => sidebar(a, l, info, mut v) } }
+            }
+            if a.is_wide() { v.col("side", ui.Box { w: .Fixed(SIDE) }) { mut v => sidebar(a, l, info, mut v) } }
+        }
+    }
+}
+
+priv fn title_row(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) needs { Pictures } {
+    v.row("title", ui.Box { h: .Fixed(72.0), gap: 8.0, align: .Center }) { mut v =>
+        square_or_round(mut v, l, "pic", info.id.owner, info.owner_avatar, 24.0, 6.0)
+        link(mut v, "name", info.id.name, bold(20.0), l.fg, l.accent, .Hug, .Go { page: .Code { repo: info.id.clone(), rev: "", path: "" } })
+        let word = if info.is_archived { "Public archive" } else if info.is_private { "Private" } else if info.is_template { "Public template" } else { "Public" }
+        outline_pill(mut v, "vis", word, if info.is_archived { l.warn } else { l.muted }, if info.is_archived { l.warn } else { l.border })
+        if info.is_fork && !info.parent.is_empty() {
+            say(mut v, "forked from", regular(12.0), l.muted)
+            if patch.RepoId.parse(info.parent) is .Some(p) {
+                link(mut v, "parent", info.parent, regular(12.0), l.accent, l.accent, .Hug, .Go { page: .Code { repo: p, rev: "", path: "" } })
+            }
+        }
+        v.space()
+        // These change things on GitHub, so for now they open there.
+        let url = "https://github.com/${info.id.slug()}"
+        tally(mut v, l, "Watch", .Eye, l.muted, if info.watching { "Unwatch" } else { "Watch" }, info.watchers, .Browse { url: "$url/watchers" })
+        tally(mut v, l, "Fork", .RepoForked, l.muted, "Fork", info.forks, .Browse { url: "$url/fork" })
+        tally(mut v, l, "Star", if info.starred { .StarFill } else { .Star }, if info.starred { rgb(0xE3B341) } else { l.muted }, if info.starred { "Starred" } else { "Star" }, info.stars, .Browse { url: "$url/stargazers" })
+    }
+}
+
+/// `Star 45.3k`: a button with its count.
+priv fn tally(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, sign_ink: ui.Color, word: str, n: u64, move act: Do) needs { Pictures } {
+    let st = v.style(ui.Style { bg: .Some(l.button), hover_bg: .Some(l.button_hover), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+        icon(mut v, sign, 16.0, sign_ink)
+        say(mut v, word, medium(12.0), l.fg)
+        counter(mut v, l, "n", patch.short_count(n))
+    }
+    v.on_click(move act)
+}
+
+/// The branch, the counts, finding a file, and how to clone.
+priv fn tool_row(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.View<Do>) needs { Pictures } {
+    let repo = info.id
+    v.row("tools", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+        ref_button(a, l, repo, if rev.is_empty() { info.branch } else { rev }, mut v)
+        // The counts lose their words before the row gets too tight.
+        let brief = a.main_w() < 700.0
+        count_link(mut v, l, "Branches", .GitBranch, info.branches, if brief { "" } else { "Branch" }, if brief { "" } else { "Branches" }, .Browse { url: "https://github.com/${repo.slug()}/branches" })
+        count_link(mut v, l, "Tags", .Tag, info.tags, if brief { "" } else { "Tag" }, if brief { "" } else { "Tags" }, .Browse { url: "https://github.com/${repo.slug()}/tags" })
+        v.space()
+        v.col("find", ui.Box { w: .Fixed(if a.main_w() > 760.0 { 240.0 } else { 160.0 }), h: .Fixed(32.0) }) { mut v =>
+            search_field(mut v, l, "files", "Go to file", a.file_words, 0.0, .File)
+            found_files(a, l, 420.0, mut v)
+        }
+        v.col("clone", ui.Box { w: .Hug, h: .Fixed(32.0) }) { mut v =>
+            button(mut v, l, "Code", .Some(.Code), "Code", .Some(.TriangleDown), .Primary, .Pop { menu: .Clone })
+            if a.menu == .Clone { clone_menu(a, l, repo, mut v) }
+        }
+    }
+}
+
+priv fn count_link(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: u64, one: str, many: str, move act: Do) needs { Pictures } {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+        icon(mut v, sign, 16.0, l.muted)
+        say(mut v, patch.commas(n), bold(14.0), l.fg)
+        say(mut v, if n == 1 { one } else { many }, medium(14.0), l.muted)
+    }
+    v.on_click(move act)
+}
+
+/// What a menu floats in, under the button that opened it.
+pub fn menu_style(mut v: ui.View<Do>, l: Look) -> ui.StyleId needs { Pictures } {
+    v.style(ui.Style {
+        bg: .Some(if l.dark { rgb(0x151B23) } else { rgb(0xFFFFFF) }), border: .Some(l.border), border_w: 1.0, radius: 12.0, overlay: true,
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if l.dark { 0.6 } else { 0.2 }, clip_children: true,
+    })
+}
+
+/// The files that match what is typed, under the field.
+priv fn found_files(a: App, l: Look, w: f32, mut v: ui.View<Do>) needs { Pictures } {
+    if a.file_words.trim().is_empty() { return }
+    let found = a.find_files(12)
+    let st = menu_style(mut v, l)
+    v.col("found", ui.Box { w: .Fixed(w), pad: ui.Insets.all(8.0), style: st }) { mut v =>
+        if found.len() == 0 { say(mut v, if a.store.flying > 0 { "Loading files…" } else { "No matching files" }, regular(14.0), l.muted) }
+        let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+        for i in 0..found.len() {
+            let page: patch.Page = match a.page {
+                .Code { repo, rev, .. } | .File { repo, rev, .. } => .File { repo: repo.clone(), rev: rev.clone(), path: found[i].clone() }
+                _ => return
+            }
+            v.row_ix(i, ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item }) { mut v =>
+                icon(mut v, .File, 16.0, l.muted)
+                line(mut v, "p", found[i], regular(14.0), l.fg, .Fill)
+            }
+            v.on_click(.Go { page })
+        }
+    }
+}
+
+priv fn clone_menu(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures } {
+    let st = menu_style(mut v, l)
+    v.col("menu", ui.Box { w: .Fixed(380.0), gap: 12.0, pad: ui.Insets.all(16.0), style: st }) { mut v =>
+        for way in [("HTTPS", "https://github.com/${repo.slug()}.git"), ("SSH", "git@github.com:${repo.slug()}.git"), ("GitHub CLI", "gh repo clone ${repo.slug()}")] {
+            v.col(way.0, ui.Box { gap: 4.0 }) { mut v =>
+                say(mut v, way.0, bold(12.0), l.fg)
+                copy_row(a, l, way.1, mut v)
+            }
+        }
+        rule(mut v, "r", l.soft)
+        button(mut v, l, "zip", .Some(.FileZip), "Download ZIP", .None, .Ghost, .Browse { url: "https://github.com/${repo.slug()}/archive/HEAD.zip" })
+    }
+}
+
+/// Text to copy, with the button that does.
+pub fn copy_row(a: App, l: Look, s: str, mut v: ui.View<Do>) needs { Pictures } {
+    let st = v.style(ui.Style { bg: .Some(l.subtle), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
+    v.row(s, ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true }, style: st }) { mut v =>
+        line(mut v, "s", s, mono(12.0), l.fg, .Fill)
+        round_button(mut v, l, "Copy", if a.copied == s { .Check } else { .Copy }, true, .Copy { text: s.clone() })
+    }
+}
+
+/// The branch or tag shown, which opens the list of them.
+pub fn ref_button(a: App, l: Look, repo: patch.RepoId, name: str, mut v: ui.View<Do>) needs { Pictures } {
+    v.col("ref", ui.Box { w: .Hug, h: .Fixed(32.0) }) { mut v =>
+        let shown = if name.len() == 40 { patch.short_sha(name) } else { name.clone() }
+        button(mut v, l, "Switch branches or tags", .Some(.GitBranch), shown, .Some(.TriangleDown), .Plain, .Pop { menu: .Refs })
+        if a.menu != .Refs { return }
+        let st = menu_style(mut v, l)
+        v.col("menu", ui.Box { w: .Fixed(320.0), style: st }) { mut v =>
+            v.col("head", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                say(mut v, "Switch branches/tags", bold(14.0), l.fg)
+                search_field(mut v, l, "q", if a.tags { "Find a tag…" } else { "Find a branch…" }, a.ref_words, 0.0, .Ref)
+                v.row("which", ui.Box { gap: 4.0 }) { mut v =>
+                    button(mut v, l, "Branches", .None, "Branches", .None, if a.tags { .Ghost } else { .Small }, .Tags { on: false })
+                    button(mut v, l, "Tags", .None, "Tags", .None, if a.tags { .Small } else { .Ghost }, .Tags { on: true })
+                }
+            }
+            rule(mut v, "r", l.border)
+            let refs = a.store.look(.Refs { repo: repo.clone(), find: a.ref_find() })
+            v.scroll("list", ui.Box { h: .Fixed(300.0), pad: ui.Insets.all(8.0) }) { mut v =>
+                let .Some(answer) = refs else { say(mut v, "Loading…", regular(14.0), l.muted); return }
+                let .Refs { branches, tags } = answer else { return }
+                let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+                let low = std.text.ascii_lower_str(a.ref_words.trim())
+                // The default branch comes first.
+                let main_ = if a.store.repo(repo) is .Some(info) { info.branch.clone() } else { "" }
+                let list: Vec<str> = if !a.tags && !main_.is_empty() { [main_.clone()] } else { [] }
+                for r in if a.tags { tags.clone() } else { branches.clone() } { if a.tags || r != main_ { list.push(r.clone()) } }
+                let n: u64 = 0
+                for r in list {
+                    if !std.text.ascii_lower_str(r.clone()).contains(low) { continue }
+                    v.row_ix(n, ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item }) { mut v =>
+                        v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if r == name { icon(mut v, .Check, 16.0, l.fg) } }
+                        line(mut v, "n", r, regular(12.0), l.fg, .Fill)
+                    }
+                    v.on_click(.Go { page: a.at_rev(repo, r) })
+                    n += 1
+                }
+                if n == 0 { say(mut v, "Nothing to show", regular(14.0), l.muted) }
+            }
+        }
+    }
+}
+
+/// The same place on another branch.
+priv fn App.at_rev(a: App, repo: patch.RepoId, rev: str) -> patch.Page {
+    match a.page {
+        .File { path, .. } => .File { repo: repo.clone(), rev: rev.clone(), path: path.clone() }
+        .Commits { path, .. } => .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: 1 }
+        .Code { path, .. } => .Code { repo: repo.clone(), rev: rev.clone(), path: path.clone() }
+        _ => .Code { repo: repo.clone(), rev: rev.clone(), path: "" }
+    }
+}
+
+/// The latest commit over the list of files, each with the commit that last changed it.
+pub fn files_box(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures } {
+    let .Some(entries) = a.store.dir(repo, rev, path) else {
+        waiting(a, l, mut v, .Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() }, 10)
+        return
+    }
+    let st = frame(mut v, l)
+    let first = a.store.look(patch.latest_query(repo, rev, path, entries, 0))
+    v.col("files", ui.Box { style: st }) { mut v =>
+        v.row("latest", ui.Box { h: .Fixed(54.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+            if first is .Some(.Latest { newest, all, .. }) {
+                if newest is .Some(c) { commit_line(a, l, repo, c, mut v) }
+                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+                v.row("history", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+                    icon(mut v, .History, 16.0, l.muted)
+                    say(mut v, if path.is_empty() { patch.plural(all, "Commit", "Commits") } else { "History" }, bold(12.0), l.fg)
+                }
+                v.on_click(.Go { page: .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: 1 } })
+            } else { say(mut v, "Loading the latest commit…", regular(14.0), l.muted) }
+        }
+        if !path.is_empty() {
+            rule(mut v, "ru", l.border)
+            entry_row(a, l, repo, rev, "up", "..", patch.dir_name(path), .Dir, .None, false, mut v)
+        }
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let part = i / patch.LATEST_PART
+            let last: Option<view patch.Commit> = if a.store.look(patch.latest_query(repo, rev, path, entries, part)) is .Some(answer) { nth_commit(answer, i % patch.LATEST_PART) } else { .None }
+            rule(mut v, "r$i", l.border)
+            entry_row(a, l, repo, rev, "e$i", e.name, e.path, e.kind, last, true, mut v)
+        }
+    }
+}
+
+priv fn nth_commit(answer: patch.Answer, i: u64) -> Option<view patch.Commit> {
+    match answer {
+        .Latest { each, .. } => {
+            if i >= each.len() { return .None }
+            match each[i] { .Some(c) => .Some(c), .None => .None }
+        }
+        _ => .None
+    }
+}
+
+/// Who, what, whether it passed, which and when.
+pub fn commit_line(a: App, l: Look, repo: patch.RepoId, c: patch.Commit, mut v: ui.View<Do>) needs { Pictures } {
+    let to = patch.Page.Commit { repo: repo.clone(), sha: c.sha.clone() }
+    avatar(mut v, l, "by", c.author, 20.0)
+    say(mut v, c.author.login, bold(14.0), l.fg)
+    link(mut v, "title", c.title, regular(14.0), l.muted, l.accent, .Fill, .Go { page: to.clone() })
+    if c.check != .None {
+        let (sign, ink) = check_sign(l, c.check)
+        icon(mut v, match c.check { .Passed => .Check, .Failed => .X, _ => sign }, 16.0, ink)
+    }
+    link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.muted, l.accent, .Hug, .Go { page: to })
+    say(mut v, "·", regular(12.0), l.muted)
+    say(mut v, patch.ago(c.at, l.now), regular(12.0), l.muted)
+}
+
+priv fn entry_row(a: App, l: Look, repo: patch.RepoId, rev: str, key: str, name: str, path: str, kind: patch.EntryKind, last: Option<view patch.Commit>, wide: bool, mut v: ui.View<Do>) needs { Pictures } {
+    let to: patch.Page = if kind == .File || kind == .Link { .File { repo: repo.clone(), rev: rev.clone(), path: path.clone() } } else { .Code { repo: repo.clone(), rev: rev.clone(), path: path.clone() } }
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) })
+    let folder_ink = if l.dark { rgb(0x9198A1) } else { rgb(0x54AEFF) }
+    v.row(key, ui.Box { h: .Fixed(40.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: st }) { mut v =>
+        let (sign, ink): (Icon, ui.Color) = match kind {
+            .Dir => (.FileDirectoryFill, folder_ink)
+            .Submodule => (.FileSubmodule, l.muted)
+            .Link => (.FileSymlinkFile, l.muted)
+            .File => (.File, l.muted)
+        }
+        icon(mut v, sign, 16.0, ink)
+        let nw = a.main_w() * (if wide { 0.32 } else { 0.8 })
+        if kind == .Submodule { line(mut v, "name", name, regular(14.0), l.accent, .Fixed(nw)) }
+        else { link(mut v, "name", name, regular(14.0), l.fg, l.accent, .Fixed(nw), .Go { page: to }) }
+        if last is .Some(c) {
+            link(mut v, "msg", c.title, regular(14.0), l.muted, l.accent, .Fill, .Go { page: .Commit { repo: repo.clone(), sha: c.sha.clone() } })
+            let right = v.style(ui.Style { font: regular(14.0), color: .Some(l.muted), text_align: .Some(.Right) })
+            v.text_box("when", patch.ago(c.at, l.now), .Fixed(120.0), .Fixed(20.0), right)
+        }
+    }
+}
+
+/// The README under the files, in its own box.
+priv fn readme_box(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.View<Do>) needs { Pictures } {
+    let q = patch.Query.Readme { repo: info.id.clone(), rev: rev.clone(), path: "" }
+    if a.store.error(q) is .Some(_) { return }
+    let st = frame(mut v, l)
+    v.col("readme", ui.Box { style: st }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Start, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            tab(mut v, l, "README", .Book, 0, true, .Shut)
+            if !info.license.is_empty() { tab(mut v, l, info.license, .Law, 0, false, .Browse { url: "https://github.com/${info.id.slug()}#license" }) }
+        }
+        rule(mut v, "r", l.border)
+        v.col("doc", ui.Box { pad: ui.Insets.all(32.0) }) { mut v => paper(a, l, mut v, "page") }
+    }
+}
+
+/// Everything at the side: about, releases, packages, people and languages.
+priv fn sidebar(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) needs { Pictures } {
+    let url = "https://github.com/${info.id.slug()}"
+    v.col("about", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 24.0, specified: true } }) { mut v =>
+        say(mut v, "About", bold(16.0), l.fg)
+        if info.about.is_empty() { say(mut v, "No description, website, or topics provided.", regular(14.0), l.muted) }
+        else { prose_in(mut v, "text", info.about, regular(16.0), l.fg, if a.is_wide() { SIDE } else { a.full() }) }
+        if !info.homepage.is_empty() {
+            v.row("site", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                icon(mut v, .Link, 16.0, l.fg)
+                let bare = info.homepage.replace("https://", "").replace("http://", "")
+                link(mut v, "to", bare, bold(14.0), l.accent, l.accent, .Fill, .Browse { url: info.homepage.clone() })
+            }
+        }
+        if info.topics.len() > 0 { topics(a, l, info.topics, mut v) }
+        fact(mut v, l, "Readme", .Book, "Readme", .Follow { href: "#readme" })
+        if !info.license.is_empty() { fact(mut v, l, "license", .Law, info.license, .Browse { url: "$url#license" }) }
+        if !info.conduct.is_empty() { fact(mut v, l, "conduct", .CodeOfConduct, "Code of conduct", .Browse { url: "$url#coc-ov-file" }) }
+        if !info.contributing.is_empty() { fact(mut v, l, "contributing", .People, "Contributing", .Browse { url: info.contributing.clone() }) }
+        if !info.security.is_empty() { fact(mut v, l, "security", .Shield, "Security policy", .Browse { url: info.security.clone() }) }
+        fact(mut v, l, "activity", .Pulse, "Activity", .Browse { url: "$url/activity" })
+        fact_count(mut v, l, "stars", .Star, info.stars, "star", "stars", "$url/stargazers")
+        fact_count(mut v, l, "watching", .Eye, info.watchers, "watching", "watching", "$url/watchers")
+        fact_count(mut v, l, "forks", .RepoForked, info.forks, "fork", "forks", "$url/forks")
+    }
+    section(mut v, l, "Releases", info.releases, .Go { page: .Releases { repo: info.id.clone(), page: 1 } }) { mut v =>
+        if info.latest is .Some(r) {
+            v.row("latest", ui.Box { gap: 8.0, align: .Start }) { mut v =>
+                icon(mut v, .Tag, 16.0, l.success)
+                v.col("r", ui.Box { gap: 4.0 }) { mut v =>
+                    v.row("n", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        link(mut v, "name", r.name, bold(14.0), l.fg, l.accent, .Hug, .Go { page: .Releases { repo: info.id.clone(), page: 1 } })
+                        outline_pill(mut v, "l", "Latest", l.success, l.success)
+                    }
+                    say(mut v, patch.when(r.at, l.now), regular(12.0), l.muted)
+                }
+            }
+            if info.releases > 1 {
+                link(mut v, "more", "+ ${patch.plural(info.releases - 1, "release", "releases")}", regular(12.0), l.accent, l.accent, .Hug, .Go { page: .Releases { repo: info.id.clone(), page: 1 } })
+            }
+        } else { say(mut v, "No releases published", regular(14.0), l.muted) }
+    }
+    if info.packages > 0 {
+        section(mut v, l, "Packages", info.packages, .Browse { url: "$url/packages" }) { mut v => say(mut v, patch.plural(info.packages, "package", "packages"), regular(14.0), l.muted) }
+    }
+    if a.store.look(.Contributors { repo: info.id.clone() }) is .Some(.People { people, total }) && people.len() > 0 {
+        section(mut v, l, "Contributors", total, .Browse { url: "$url/graphs/contributors" }) { mut v =>
+            // Seven to a row, as many as fit beside each other.
+            for row in 0..((people.len() + 6) / 7) {
+                v.row_ix(row, ui.Box { gap: 8.0 }) { mut v =>
+                    for i in (row * 7)..((row + 1) * 7) {
+                        if i < people.len() {
+                            avatar(mut v, l, "p$i", people[i], 32.0)
+                            v.on_click(.Browse { url: "https://github.com/${people[i].login}" })
+                            v.describe_click_label(people[i].login)
+                        }
+                    }
+                }
+            }
+            if total > people.len() {
+                link(mut v, "more", "+ ${patch.commas(total - people.len())} contributors", regular(12.0), l.accent, l.accent, .Hug, .Browse { url: "$url/graphs/contributors" })
+            }
+        }
+    }
+    if info.deployments > 0 {
+        section(mut v, l, "Deployments", info.deployments, .Browse { url: "$url/deployments" }) { mut v => say(mut v, patch.plural(info.deployments, "deployment", "deployments"), regular(14.0), l.muted) }
+    }
+    if info.languages.len() > 0 { languages(l, info.languages, mut v) }
+}
+
+/// One part of the sidebar, under a line.
+priv fn section(mut v: ui.View<Do>, l: Look, name: str, n: u64, move act: Do, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+    rule(mut v, "$name-r", l.soft)
+    let g = v.open_col(name, ui.Box { gap: 12.0, pad: ui.Insets.xy(0.0, 24.0) })
+    defer v.end(move g)
+    v.row("h", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        let st = v.style(ui.Style { font: bold(16.0), color: .Some(l.fg), hover_color: .Some(l.accent), inherit_hover: true })
+        v.text("t", name, st)
+        if n > 0 { counter(mut v, l, "n", patch.commas(n)) }
+    }
+    v.on_click(move act)
+    body(mut v)
+}
+
+priv fn fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str, move act: Do) needs { Pictures } {
+    v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        icon_in(mut v, sign, 16.0, l.muted, l.accent)
+        let st = v.style(ui.Style { font: regular(14.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true })
+        v.text("t", words, st)
+    }
+    v.on_click(move act)
+}
+
+priv fn fact_count(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: u64, one: str, many: str, url: str) needs { Pictures } {
+    v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        icon_in(mut v, sign, 16.0, l.muted, l.accent)
+        v.row("t", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            say(mut v, patch.short_count(n), bold(14.0), l.muted)
+            say(mut v, if n == 1 { one } else { many }, regular(14.0), l.muted)
+        }
+    }
+    v.on_click(.Browse { url: url.clone() })
+}
+
+/// Topics, in rows as full as they fit. Their widths come from their letters.
+priv fn topics(a: App, l: Look, all: Vec<str>, mut v: ui.View<Do>) needs { Pictures } {
+    let room = if a.is_wide() { SIDE } else { a.full() }
+    let rows: Vec<Vec<str>> = [[]]
+    let used: f32 = 0.0
+    for t in all {
+        let w = v.measure_text(t, medium(12.0)) + 20.0 + 4.0
+        if used + w > room && rows[rows.len() - 1].len() > 0 { rows.push([]); used = 0.0 }
+        let last = rows.len() - 1
+        rows[last].push(t.clone())
+        used += w
+    }
+    let st = v.style(ui.Style { bg: .Some(l.accent_tint), hover_bg: .Some(l.accent_fill), radius: 11.0 })
+    v.col("topics", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { gap: 4.0 }) { mut v =>
+                for t in rows[i] {
+                    v.row(t, ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+                        let ink = v.style(ui.Style { font: medium(12.0), color: .Some(l.accent), hover_color: .Some(rgb(0xFFFFFF)), inherit_hover: true })
+                        v.text("t", t, ink)
+                    }
+                    v.on_click(.Go { page: .Home { search: "topic:$t" } })
+                }
+            }
+        }
+    }
+}
+
+/// The bar of languages and what each part is.
+priv fn languages(l: Look, all: Vec<patch.Language>, mut v: ui.View<Do>) needs { Pictures } {
+    let total: u64 = 0
+    for x in all { total += x.size }
+    if total == 0 { return }
+    rule(mut v, "lang-r", l.soft)
+    v.col("languages", ui.Box { gap: 12.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+        say(mut v, "Languages", bold(16.0), l.fg)
+        v.stack("bar", ui.Box { h: .Fixed(8.0), style: v.style(ui.Style { radius: 4.0, clip_children: true, bg: .Some(l.counter) }) }) { mut v =>
+            let x: f32 = 0.0
+            for p in all {
+                let w = SIDE * p.size.to_f32() / total.to_f32()
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: 0.0, w: std.num.max(w - 2.0, 1.0), h: 8.0 }, fill: rgb(p.color) })
+                x += w
+            }
+        }
+        // GitHub names six, and puts the rest together.
+        let shown = if all.len() > 6 { 6 } else { all.len() }
+        let rest: u64 = 0
+        for i in shown..all.len() { rest += all[i].size }
+        let names: Vec<(str, u32, u64)> = []
+        for i in 0..shown { names.push((all[i].name.clone(), all[i].color, all[i].size)) }
+        if rest > 0 { names.push(("Other", 0xEDEDED, rest)) }
+        for row in 0..((names.len() + 1) / 2) {
+            v.row_ix(row, ui.Box { gap: 8.0 }) { mut v =>
+                for i in (row * 2)..(row * 2 + 2) {
+                    if i >= names.len() { continue }
+                    v.row("n$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(rgb(names[i].1)), radius: 4.0 }) })
+                        say(mut v, names[i].0, bold(12.0), l.fg)
+                        say(mut v, percent(names[i].2, total), regular(12.0), l.muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn percent(n: u64, total: u64) -> str {
+    let tenths = (n * 1000 + total / 2) / total
+    "${tenths / 10}.${tenths % 10}%"
+}

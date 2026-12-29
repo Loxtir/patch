@@ -1,0 +1,4 @@
+namespace patch
+
+/// The release build writes its number here. A build of one's own stays `dev` and never updates itself.
+pub const VERSION: str = "dev"

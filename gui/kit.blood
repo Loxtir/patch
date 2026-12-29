@@ -1,0 +1,256 @@
+/// The pieces every screen is made of, shaped like GitHub's.
+namespace patch_gui
+
+/// The pictures a frame would like to show. A screen asks for one as it draws; what isn't loaded
+/// yet is fetched afterwards, so only pictures that were on screen are ever fetched.
+pub service Pictures {
+    fn find(url: str) -> Option<Picture>
+}
+
+@derive(Copy)
+pub struct Picture { pub id: ui.ImageId, pub w: f32, pub h: f32 }
+
+pub fn Icon.text(i: Icon) -> str {
+    // Every icon is in the private use area, which takes three bytes.
+    let c = i.code()
+    let b: Vec<u8> = [(0xE0 | (c >> 12)).to_u8(), (0x80 | ((c >> 6) & 0x3F)).to_u8(), (0x80 | (c & 0x3F)).to_u8()]
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn icon(mut v: ui.View<Do>, i: Icon, size: f32, color: ui.Color) needs { Pictures } {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, ICONS), color: .Some(color) })
+    v.label_styled(i.text(), st)
+}
+
+/// An icon in a button or a link: it takes the hover colour of whatever it sits in.
+pub fn icon_in(mut v: ui.View<Do>, i: Icon, size: f32, color: ui.Color, hover: ui.Color) needs { Pictures } {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, ICONS), color: .Some(color), hover_color: .Some(hover), inherit_hover: true })
+    v.label_styled(i.text(), st)
+}
+
+pub fn say(mut v: ui.View<Do>, s: str, font: ui.Font, color: ui.Color) needs { Pictures } {
+    let st = v.style(ui.Style { font, color: .Some(color) })
+    let parts = emoji_parts(s)
+    if parts.len() > 1 || parts[0].1 { mixed(mut v, "say $s", parts, font, st, .Hug); return }
+    v.label_styled(s, st)
+}
+
+/// One line of text and emoji.
+priv fn mixed(mut v: ui.View<Do>, key: str, parts: Vec<(str, bool)>, font: ui.Font, ink: ui.StyleId, w: ui.Sizing) needs { Pictures } {
+    let st = v.style(ui.Style { clip_children: true })
+    let side = std.f32.round(font.size_pt * 1.2)
+    v.row(key, ui.Box { w, h: .Fixed(line_box(font)), align: .Center, style: st }) { mut v =>
+        for i in 0..parts.len() {
+            if !parts[i].1 { v.text_box("t$i", parts[i].0, .Hug, .Fixed(line_box(font)), ink); continue }
+            v.row("e$i", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+                if Pictures.find("$EMOJI${parts[i].0}") is .Some(p) { v.image("p", ui.Size { w: side, h: side }, p.id); v.describe_image(parts[i].0) }
+            }
+        }
+    }
+}
+
+/// Text that wraps, `w` wide.
+pub fn prose_in(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.Color, w: f32) needs { Pictures } {
+    let parts = emoji_parts(s)
+    if parts.len() == 1 && !parts[0].1 { prose(mut v, key, s, font, color); return }
+    // Text and pictures can't share a box that wraps, so the lines are filled here.
+    let side = font.size_pt * 1.2
+    v.col(key, ui.Box { w: .Fixed(w) }) { mut v =>
+        let line = ""
+        let used: f32 = 0.0
+        for word in s.split(" ") {
+            let n: f32 = 0.0
+            for p in emoji_parts(" $word") { n += if p.1 { side } else { v.measure_text(p.0, font) } }
+            if used + n > w && !line.is_empty() { prose_line(mut v, line, font, color); line = ""; used = 0.0 }
+            line = if line.is_empty() { word.clone() } else { "$line $word" }
+            used += n
+        }
+        prose_line(mut v, line, font, color)
+    }
+}
+
+priv fn prose_line(mut v: ui.View<Do>, s: str, font: ui.Font, color: ui.Color) needs { Pictures } {
+    v.row("line $s", ui.Box { h: .Fixed(std.f32.round(font.size_pt * 1.5)), align: .Center }) { mut v => say(mut v, s, font, color) }
+}
+
+/// Text that wraps to the width it is given, on GitHub's 1.5 line.
+pub fn prose(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.Color) needs { Pictures } {
+    let f = ui.Font { line_height: font.size_pt * 1.5, trim_line_height: false, ..font }
+    let st = v.style(ui.Style { font: f, color: .Some(color) })
+    v.text_box(key, s, .Fill, .Hug, st)
+}
+
+/// One line that ends in an ellipsis when it doesn't fit.
+pub fn line(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.Color, w: ui.Sizing) needs { Pictures } {
+    let st = v.style(ui.Style { font, color: .Some(color) })
+    let parts = emoji_parts(s)
+    if parts.len() > 1 || parts[0].1 { mixed(mut v, key, parts, font, st, w); return }
+    v.text_box(key, s, w, .Fixed(line_box(font)), st)
+}
+
+pub fn line_box(f: ui.Font) -> f32 { std.f32.round(f.size_pt * 1.43) }
+
+/// A line that goes somewhere.
+pub fn link(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.Color, hover: ui.Color, w: ui.Sizing, move to: Do) needs { Pictures } {
+    let parts = emoji_parts(s)
+    let has_emoji = parts.len() > 1 || parts[0].1
+    // Pieces light up together, when the pointer is on any of them.
+    let st = v.style(ui.Style { font, color: .Some(color), hover_color: .Some(hover), inherit_hover: has_emoji })
+    if has_emoji { mixed(mut v, key, parts, font, st, w) } else { v.text_box(key, s, w, .Fixed(line_box(font)), st) }
+    v.on_click(move to)
+}
+
+/// A title with its `code` parts set as code, on one line. False, with nothing drawn, when it has
+/// none or wouldn't fit in `room`: then it is drawn as plain text.
+pub fn code_title(mut v: ui.View<Do>, l: Look, key: str, title: str, font: ui.Font, hover: ui.Color, room: f32, act: Option<Do>) -> bool needs { Pictures } {
+    let parts = title.split("`")
+    if parts.len() < 3 || parts.len() % 2 == 0 { return false }
+    let small = mono(std.f32.round(font.size_pt * 0.85))
+    let wide: f32 = 0.0
+    for i in 0..parts.len() { wide += if i % 2 == 1 { v.measure_text(parts[i], small) + 14.0 } else { v.measure_text(parts[i], font) + 2.0 } }
+    if wide > room { return false }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(std.f32.round(font.size_pt * 1.4)), align: .Center }) { mut v =>
+        let ink = v.style(ui.Style { font, color: .Some(l.fg), hover_color: .Some(hover), inherit_hover: true })
+        let code = v.style(ui.Style { font: small, color: .Some(l.fg), hover_color: .Some(hover), inherit_hover: true })
+        let box = v.style(ui.Style { bg: .Some(l.code), radius: 6.0 })
+        for i in 0..parts.len() {
+            if parts[i].is_empty() { continue }
+            if i % 2 == 0 { v.text("t$i", parts[i], ink); continue }
+            v.row("c$i", ui.Box { w: .Hug, h: .Fixed(std.f32.round(small.size_pt * 1.55)), align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: box }) { mut v => v.text("t", parts[i], code) }
+        }
+    }
+    if act is .Some(to) { v.on_click(to.clone()) }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum ButtonKind { Plain, Primary, Ghost, Small }
+
+pub fn button(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, label: str, tail: Option<Icon>, kind: ButtonKind, move act: Do) needs { Pictures } {
+    let (bg, hover, ink, edge) = match kind {
+        .Primary => (l.success_fill, if l.dark { rgb(0x29903B) } else { rgb(0x1C8139) }, rgb(0xFFFFFF), tint(0x1F2328, 0.15))
+        .Ghost => (ui.Color.clear(), l.hover, l.muted, ui.Color.clear())
+        .Plain | .Small => (l.button, l.button_hover, l.fg, l.border)
+    }
+    let side: f32 = if label.is_empty() { 7.0 } else if kind == .Small { 8.0 } else { 12.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(hover), border: .Some(edge), border_w: if kind == .Ghost { 0.0 } else { 1.0 }, radius: 6.0,
+        pad: ui.Insets.xy(side, 0.0),
+    })
+    let sign_ink = if kind == .Primary { ink } else { l.muted }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(if kind == .Small { 28.0 } else { 32.0 }), gap: 8.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        if sign is .Some(i) { icon(mut v, i, 16.0, sign_ink) }
+        if !label.is_empty() { say(mut v, label, medium(if kind == .Small { 12.0 } else { 14.0 }), ink) }
+        if tail is .Some(i) { icon(mut v, i, 16.0, sign_ink) }
+    }
+    v.on_click(move act)
+    if label.is_empty() { v.describe_click_label(key) }
+}
+
+/// A number in a grey pill.
+pub fn counter(mut v: ui.View<Do>, l: Look, key: str, n: str) needs { Pictures } {
+    let st = v.style(ui.Style { bg: .Some(l.counter), radius: 10.0, pad: ui.Insets.xy(6.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(20.0), min_w: 20.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        say(mut v, n, medium(12.0), l.fg)
+    }
+}
+
+/// `Public`, `Latest`, `Draft`: a word in an outline.
+pub fn outline_pill(mut v: ui.View<Do>, key: str, word: str, ink: ui.Color, edge: ui.Color) needs { Pictures } {
+    let st = v.style(ui.Style { border: .Some(edge), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(7.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, style: st }) { mut v => say(mut v, word, medium(12.0), ink) }
+}
+
+pub fn chip(mut v: ui.View<Do>, l: Look, key: str, label: patch.Label) needs { Pictures } {
+    let (fill, ink, edge) = label_colors(l, label.color)
+    let st = v.style(ui.Style { bg: .Some(fill), border: .Some(edge), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(7.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, style: st }) { mut v => say(mut v, label.name, medium(12.0), ink) }
+}
+
+/// A round picture of someone, or their initial until it loads.
+pub fn avatar(mut v: ui.View<Do>, l: Look, key: str, who: patch.Actor, size: f32) needs { Pictures } {
+    let radius = if who.login.ends_with("[bot]") { size * 0.2 } else { size / 2.0 }
+    square_or_round(mut v, l, key, who.login, who.avatar, size, radius)
+}
+
+/// An organization's picture has corners.
+pub fn square_or_round(mut v: ui.View<Do>, l: Look, key: str, name: str, url: str, size: f32, radius: f32) needs { Pictures } {
+    if !url.is_empty() && Pictures.find(url) is .Some(p) {
+        let st = v.style(ui.Style { radius, clip_children: true })
+        v.row(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: st }) { mut v => v.image("i", ui.Size { w: size, h: size }, p.id) }
+        return
+    }
+    let st = v.style(ui.Style { bg: .Some(l.counter), radius })
+    v.row(key, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: st }) { mut v =>
+        if name.len() > 0 && size >= 16.0 { say(mut v, std.text.ascii_upper_str(name[0..name.floor_char_boundary(1)].clone()), bold(size * 0.5), l.muted) }
+    }
+}
+
+/// The sign and colour of a check.
+pub fn check_sign(l: Look, c: patch.Check) -> (Icon, ui.Color) {
+    match c {
+        .Passed => (.CheckCircleFill, l.success)
+        .Failed => (.XCircleFill, l.danger)
+        .Running => (.DotFill, l.warn)
+        .Queued | .Waiting => (.Circle, l.warn)
+        .Neutral | .None => (.DotFill, l.muted)
+        .Skipped => (.Skip, l.muted)
+        .Cancelled => (.Stop, l.muted)
+    }
+}
+
+pub fn ticket_sign(l: Look, s: patch.TicketState, is_pull: bool) -> (Icon, ui.Color) {
+    match s {
+        .Open => (if is_pull { .GitPullRequest } else { .IssueOpened }, l.success)
+        .Draft => (.GitPullRequestDraft, l.muted)
+        .Merged => (.GitMerge, l.done)
+        .Closed => if is_pull { (.GitPullRequestClosed, l.danger) } else { (.IssueClosed, l.done) }
+        .NotPlanned => (.Skip, l.muted)
+    }
+}
+
+/// `Open`, `Merged`, `Closed`: the pill under a title.
+pub fn state_pill(mut v: ui.View<Do>, l: Look, s: patch.TicketState, is_pull: bool) needs { Pictures } {
+    let (sign, _) = ticket_sign(l, s, is_pull)
+    let gray = if l.dark { rgb(0x656C76) } else { rgb(0x59636E) }
+    let fill = match s {
+        .Open => l.success_fill
+        .Draft | .NotPlanned => gray
+        .Merged => l.done_fill
+        .Closed => if is_pull { l.danger_fill } else { l.done_fill }
+    }
+    let st = v.style(ui.Style { bg: .Some(fill), radius: 16.0, pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("state", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 4.0, align: .Center, style: st }) { mut v =>
+        icon(mut v, sign, 16.0, rgb(0xFFFFFF))
+        say(mut v, s.word(), medium(14.0), rgb(0xFFFFFF))
+    }
+}
+
+/// A thin line across.
+pub fn rule(mut v: ui.View<Do>, key: str, color: ui.Color) needs { Pictures } {
+    let st = v.style(ui.Style { bg: .Some(color) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: st })
+}
+
+/// A bordered box with rounded corners, which holds lists, files and comments.
+pub fn frame(mut v: ui.View<Do>, l: Look) -> ui.StyleId needs { Pictures } {
+    v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true })
+}
+
+/// The message in an empty list or in place of something that failed.
+pub fn blank(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, title: str, about: str) needs { Pictures } {
+    let st = frame(mut v, l)
+    v.col(key, ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(32.0, 48.0), style: st }) { mut v =>
+        icon(mut v, sign, 24.0, l.muted)
+        say(mut v, title, bold(20.0), l.fg)
+        if !about.is_empty() { say(mut v, about, regular(14.0), l.muted) }
+    }
+}
+
+/// Grey bars where text will be.
+pub fn bones(mut v: ui.View<Do>, l: Look, key: str, lines: u64) needs { Pictures } {
+    let st = v.style(ui.Style { bg: .Some(l.hover), radius: 6.0 })
+    v.col(key, ui.Box { gap: 14.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        for i in 0..lines { v.rect("b$i", ui.Box { w: .Fill, h: .Fixed(14.0), max_w: 680.0 - (i % 3).to_f32() * 160.0, style: st }) }
+    }
+}

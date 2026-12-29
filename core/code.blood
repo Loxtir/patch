@@ -1,0 +1,119 @@
+/// Source lines with their highlighting.
+namespace patch
+
+pub struct CodeLine { pub text: str, pub tones: Vec<syntax.Span> }
+
+/// Tabs become spaces up to the next stop, from column `col`, so that a byte is a column.
+pub fn untab(s: str, col: u64) -> str {
+    if !s.contains("\t") { return s.clone() }
+    let out = ""
+    let at = col
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 9 {
+            let pad = 4 - at % 4
+            for _ in 0..pad { out.push(" ") }
+            at += pad
+        } else {
+            out.push_char(c)
+            at += 1
+        }
+    }
+    out
+}
+
+/// The highlighter's name for a path's language.
+pub fn language_of(path: str) -> str {
+    let name = std.text.ascii_lower_str(base_name(path))
+    match name {
+        "makefile" | "dockerfile" | "justfile" | ".gitignore" | ".dockerignore" | ".env" | "codeowners" => return "sh"
+        ".bashrc" | ".zshrc" | ".profile" => return "sh"
+        "cargo.lock" | ".editorconfig" | ".gitconfig" | "go.sum" => return "toml"
+        ".prettierrc" | ".eslintrc" | ".babelrc" => return "json"
+        _ => {}
+    }
+    let dot = name.len()
+    while dot > 0 && name.byte(dot - 1) != '.' { dot -= 1 }
+    if dot == 0 { return "" }
+    let ext = name[dot..name.len()].clone()
+    match ext {
+        "go" | "java" | "cs" | "rb" | "php" | "dart" | "scala" | "lua" | "zig" | "ex" | "exs" | "r" | "pl" | "jl" | "hs" | "ml" | "nix"
+            | "tf" | "hcl" | "proto" | "graphql" | "vue" | "svelte" | "astro" | "sol" | "nim" | "v" | "groovy" | "gradle" | "odin" => "generic"
+        "css" | "scss" | "less" => "c"
+        "ini" | "cfg" | "conf" | "properties" | "lock" => "toml"
+        "ps1" | "bat" | "cmd" | "mk" | "nu" => "sh"
+        "ipynb" | "webmanifest" | "map" => "json"
+        "wgsl" | "glsl" | "hlsl" | "metal" | "cu" | "ino" => "c"
+        _ => ext
+    }
+}
+
+/// Splits a file into highlighted lines.
+pub fn highlight(src: str, path: str) -> Vec<CodeLine> {
+    let lexer = syntax.start(language_of(path))
+    let out: Vec<CodeLine> = []
+    let from: u64 = 0
+    for i in 0..=src.len() {
+        if i < src.len() && src.byte(i) != '\n' { continue }
+        if i == src.len() && from == i { break }
+        let to = if i > from && src.byte(i - 1) == '\r' { i - 1 } else { i }
+        let text = untab(src[from..to].clone(), 0)
+        let tones: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, text, mut tones)
+        out.push(CodeLine { text, tones })
+        from = i + 1
+    }
+    out
+}
+
+/// How many lines a line of code takes at `cols` columns.
+pub fn rows_for(s: str, cols: u64) -> u64 {
+    let n = cells(s)
+    if n <= cols { 1 } else { (n + cols - 1) / cols }
+}
+
+/// The columns text takes. Wide characters take two.
+pub fn cells(s: str) -> u64 {
+    if is_ascii(s) { return s.len() }
+    s.str_width()
+}
+
+pub fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 128 { return false } }
+    true
+}
+
+/// Cuts a line of code into runs of one tone that stay on one row of `cols` columns.
+pub fn each_run(s: str, tones: Vec<syntax.Span>, cols: u64, f: (u64, u64, str, syntax.Tone) -> () from { f }) {
+    let at: u64 = 0
+    let col: u64 = 0
+    for t in tones {
+        if t.start > at { col = run_part(s, at, t.start, col, cols, .Plain, f) }
+        col = run_part(s, t.start, t.end, col, cols, t.tone, f)
+        at = t.end
+    }
+    if at < s.len() { let _ = run_part(s, at, s.len(), col, cols, .Plain, f) }
+}
+
+priv fn run_part(s: str, from: u64, to: u64, col0: u64, cols: u64, tone: syntax.Tone, f: (u64, u64, str, syntax.Tone) -> () from { f }) -> u64 {
+    let col = col0
+    let at = from
+    while at < to {
+        let room = cols - col % cols
+        let end = at
+        let used: u64 = 0
+        while end < to && used < room {
+            // Everything past ASCII is counted a character at a time.
+            let next = end + 1
+            while next < to && s.byte(next) >= 128 && s.byte(next) < 192 { next += 1 }
+            let wide = if s.byte(end) < 128 { 1 } else { s[end..next].clone().str_width() }
+            if used > 0 && used + wide > room { break }
+            used += wide
+            end = next
+        }
+        if tone != .Space { f(col % cols, col / cols, s[at..end].clone(), tone) }
+        col += used
+        at = end
+    }
+    col
+}

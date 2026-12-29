@@ -1,0 +1,300 @@
+/// The app's state, and what each action does to it.
+namespace patch_gui
+
+/// What a person can do.
+@derive(Eq)
+pub enum Do {
+    Go { page: patch.Page }
+    Back
+    Forward
+    /// Follow a link in a document on this page.
+    Follow { href: str }
+    /// Open an address in the browser.
+    Browse { url: str }
+    Pop { menu: Menu }
+    Shut
+    /// Open or close something that folds.
+    Flip { key: str }
+    Type { field: Field, text: str }
+    Submit { field: Field }
+    /// A list of refs shows branches or tags.
+    Tags { on: bool }
+    Theme
+    Refresh
+    Copy { text: str }
+    Split { on: bool }
+    /// A Markdown file as code, or as a document.
+    Raw { on: bool }
+    Sized { w: f32, h: f32 }
+    /// Scroll to a file of the diff.
+    Jump { path: str }
+    Tick
+    /// Something on the page is still running: ask how it stands now.
+    Poll
+}
+
+@derive(Copy, Eq)
+pub enum Menu { None, Refs, Clone, State }
+
+@derive(Copy, Eq)
+pub enum Field { GoTo, Ref, File, Search }
+
+/// Something only the main loop can do.
+pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, KeepTheme { dark: bool } }
+
+/// Where each line of a long text starts, in rows, when lines wrap at `cols` columns. One more
+/// entry than there are lines: the last is the total.
+pub struct Rows { pub cols: u64, pub tops: Vec<u32> }
+
+pub fn Rows.total(r: Rows) -> u64 { if r.tops.len() == 0 { 0 } else { r.tops[r.tops.len() - 1].to_u64() } }
+
+/// The line that row `y` is in.
+pub fn Rows.at(r: Rows, y: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = if r.tops.len() == 0 { 0 } else { r.tops.len() - 1 }
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if r.tops[mid].to_u64() <= y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub struct App {
+    pub store: patch.Store
+    pub page: patch.Page
+    pub back: Vec<patch.Page>
+    pub forward: Vec<patch.Page>
+    pub dark: bool
+    pub now: i64
+    pub menu: Menu
+    pub tags: bool
+    pub go_words: str
+    pub ref_words: str
+    pub file_words: str
+    pub search_words: str
+    /// The keys of whatever is not as it starts: a fold that is open, a file that is closed.
+    pub open: Set<str>
+    pub split: bool
+    pub raw: bool
+    pub w: f32
+    pub h: f32
+    /// How far the page is scrolled, to the nearest `STRIDE`: long texts draw only what is near.
+    pub scroll: f32
+    /// How far it is scrolled, exactly.
+    pub scrolled: f32
+    /// Where the page's long text starts, measured from its top.
+    pub long_top: f32
+    pub laid: Map<str, Laid>
+    pub rows: Map<str, Rows>
+    pub pictures: Map<str, Picture>
+    /// The version that opens next time, once an update is installed.
+    pub update: str
+    pub adv: f32
+    pub chores: Vec<Chore>
+    /// Counts the pages visited, so each has its own scroll position.
+    pub visit: u64
+    /// What was just copied, to say so on its button.
+    pub copied: str
+}
+
+/// Long texts are drawn this far beyond the window, and again after this much scrolling.
+pub const STRIDE: f32 = 600.0
+
+pub fn App.new(page: patch.Page, dark: bool, now: i64) -> App {
+    let a = App {
+        store: patch.Store.new(), page: page.clone(), back: [], forward: [], dark, now, menu: .None, tags: false,
+        go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
+        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: "", adv: 7.2, chores: [], visit: 0, copied: "",
+    }
+    a.ask()
+    a
+}
+
+pub fn App.look(a: App) -> Look { Look.of(a.dark, a.now) }
+
+/// Asks for whatever the page still needs.
+pub fn App.ask(mut a: App) {
+    let qs = a.page.wants(a.store)
+    if a.menu == .Refs && a.page.repo() is .Some(repo) { qs.push(.Refs { repo, find: a.ref_find() }) }
+    a.store.want(move qs)
+}
+
+/// What to ask GitHub for as a branch's name is typed: nothing while the first 100 are all there are.
+pub fn App.ref_find(a: App) -> str {
+    let words = a.ref_words.trim()
+    if words.len() < 2 { return "" }
+    let .Some(repo) = a.page.repo() else { return "" }
+    let .Some(info) = a.store.repo(repo) else { return "" }
+    if info.branches > 100 || info.tags > 100 { words } else { "" }
+}
+
+/// What the search box starts with on a page.
+priv fn words_of(p: patch.Page) -> str {
+    match p {
+        .Tickets { search, .. } | .Home { search } => search.clone()
+        _ => ""
+    }
+}
+
+pub fn App.go(mut a: App, move page: patch.Page) {
+    if page == a.page { a.chores.push(.Top { offset: 0.0 }); return }
+    a.back.push(std.mem.replace(mut a.page, move page))
+    a.forward.clear()
+    a.arrive()
+}
+
+/// Between the tabs of one pull request, the views of one file: nothing else changes.
+priv fn App.arrive(mut a: App) {
+    a.menu = .None
+    a.visit += 1
+    a.scroll = 0.0
+    a.scrolled = 0.0
+    a.long_top = 0.0
+    a.raw = false
+    a.go_words = ""
+    a.ref_words = ""
+    a.file_words = ""
+    a.copied = ""
+    a.search_words = words_of(a.page)
+    a.laid.clear()
+    a.rows.clear()
+    a.ask()
+}
+
+pub fn App.act(mut a: App, move act: Do) {
+    match move act {
+        .Go { page } => a.go(move page)
+        .Back => {
+            let n = a.back.len()
+            if n == 0 { return }
+            let last = a.back[n - 1].clone()
+            a.back.truncate(n - 1)
+            a.forward.push(std.mem.replace(mut a.page, move last))
+            a.arrive()
+        }
+        .Forward => {
+            let n = a.forward.len()
+            if n == 0 { return }
+            let last = a.forward[n - 1].clone()
+            a.forward.truncate(n - 1)
+            a.back.push(std.mem.replace(mut a.page, move last))
+            a.arrive()
+        }
+        .Follow { href } => {
+            if patch.is_section(href) {
+                if a.section(href) is .Some(y) { a.chores.push(.Top { offset: y }) }
+                return
+            }
+            if a.page.follow(href) is .Some(page) { a.go(page); return }
+            a.chores.push(.Browse { url: href })
+        }
+        .Browse { url } => a.chores.push(.Browse { url })
+        .Pop { menu } => {
+            a.menu = if a.menu == menu { .None } else { menu }
+            a.ref_words = ""
+            a.ask()
+        }
+        .Shut => { a.menu = .None; a.go_words = ""; a.file_words = "" }
+        .Flip { key } => {
+            if a.open.contains(key) { let _ = a.open.remove(key) } else { let _ = a.open.insert(key) }
+            // A fold in a document changes the document; one in a log, how many lines it shows.
+            a.laid.clear()
+            let _ = a.rows.remove("log")
+            a.ask()
+        }
+        .Jump { path } => { if a.file_top(path) is .Some(y) { a.chores.push(.Top { offset: y }) } }
+        .Type { field, text } => match field {
+            .GoTo => a.go_words = text
+            .Ref => { a.ref_words = text; a.ask() }
+            .File => {
+                a.file_words = text
+                if a.page is .Code { repo, rev, .. } | .File { repo, rev, .. } { a.store.want([.Paths { repo: repo.clone(), rev: rev.clone() }]) }
+            }
+            .Search => a.search_words = text
+        }
+        .Submit { field } => a.submit(field)
+        .Tags { on } => { a.tags = on; a.ref_words = "" }
+        .Theme => { a.dark = !a.dark; a.chores.push(.KeepTheme { dark: a.dark }) }
+        .Refresh => a.store.refresh(a.page.wants(a.store))
+        .Copy { text } => { a.copied = text.clone(); a.chores.push(.Copy { text }) }
+        .Split { on } => { a.split = on; a.rows.clear() }
+        .Raw { on } => a.raw = on
+        .Sized { w, h } => { a.w = w; a.h = h }
+        .Tick => {}
+        .Poll => { if a.page.live() is .Some(q) { a.store.refresh([q]) } }
+    }
+}
+
+priv fn App.submit(mut a: App, field: Field) {
+    match field {
+        .GoTo => {
+            let words = a.go_words.trim()
+            if words.is_empty() { return }
+            if patch.Page.typed(words) is .Some(page) { a.go(page) } else { a.go(.Home { search: words }) }
+        }
+        .Search => {
+            let words = a.search_words.trim()
+            if a.page is .Tickets { repo, pulls, .. } { a.go(.Tickets { repo: repo.clone(), pulls, search: words, page: 1 }) }
+            else if a.page is .Home { .. } {
+                if patch.Page.typed(words) is .Some(page) { a.go(page) } else { a.go(.Home { search: words }) }
+            }
+        }
+        .File => {
+            let found = a.find_files(1)
+            if found.len() > 0 && a.page is .Code { repo, rev, .. } | .File { repo, rev, .. } {
+                a.go(.File { repo: repo.clone(), rev: rev.clone(), path: found[0].clone() })
+            }
+        }
+        .Ref => {}
+    }
+}
+
+/// How far down a section of the page's document is.
+priv fn App.section(a: App, href: str) -> Option<f32> {
+    let slug = href[1..href.len()].clone()
+    let .Some(laid) = a.laid.get_view("page") else { return .None }
+    for m in laid.marks {
+        if m is .Section { y, slug: s } && s == slug { return .Some(y + a.doc_top()) }
+    }
+    .None
+}
+
+/// The files that match what is typed.
+pub fn App.find_files(a: App, most: u64) -> Vec<str> {
+    match a.page {
+        .Code { repo, rev, .. } | .File { repo, rev, .. } => a.store.find_files(repo, rev, a.file_words, most)
+        _ => []
+    }
+}
+
+/// Files an answer from a worker.
+pub fn App.land(mut a: App, move l: patch.Landed) {
+    // An answer that replaces another may read differently. Other layouts stay.
+    if a.store.holds(l.key) {
+        a.laid.clear()
+        a.rows.clear()
+    }
+    a.store.land(move l)
+    a.ask()
+}
+
+/// Whether something on the page is still running.
+pub fn App.is_live(a: App) -> bool { a.store.is_live(a.page) }
+
+/// Lays out again whatever shows pictures, as their sizes are known now.
+pub fn App.show(mut a: App, url: str, p: Picture) {
+    a.pictures.insert(url.clone(), p)
+    if !url.starts_with(EMOJI) { a.laid.retain { _, laid => !laid.has_images } }
+}
+
+/// The width of a page's content: GitHub's, which stops growing at 1280.
+pub fn App.full(a: App) -> f32 { std.num.min(a.w - 48.0, 1216.0) }
+
+/// Whether there is room for a column beside the content.
+pub fn App.is_wide(a: App) -> bool { a.w >= 980.0 }
+
+pub const SIDE: f32 = 296.0
+
+pub fn App.main_w(a: App) -> f32 { if a.is_wide() { a.full() - SIDE - 24.0 } else { a.full() } }
+
+pub fn App.is_open(a: App, key: str) -> bool { a.open.contains(key) }

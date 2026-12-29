@@ -1,0 +1,217 @@
+/// Emoji on Linux. The window draws them in colour on macOS and Windows; on Linux its text has one
+/// colour and no emoji, so each is drawn as a picture taken from the system's Noto Color Emoji.
+namespace patch_gui
+
+/// Where distributions keep it.
+priv const EMOJI_FONTS: [str; 5] = [
+    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/google-noto-emoji-fonts/NotoColorEmoji.ttf",
+    "/usr/share/fonts/noto-emoji/NotoColorEmoji.ttf",
+    "/usr/share/fonts/truetype/NotoColorEmoji.ttf",
+]
+
+/// An emoji's address among the pictures.
+pub const EMOJI: str = "emoji:"
+
+/// The character at `i` and how many bytes it takes.
+priv fn char_at(s: str, i: u64) -> (u32, u64) {
+    let b = s.byte(i).to_u32()
+    if b < 0x80 { return (b, 1) }
+    let n: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
+    if i + n > s.len() { return (b, 1) }
+    let c = if n == 4 { b & 0x07 } else if n == 3 { b & 0x0F } else { b & 0x1F }
+    for k in 1..n { c = c << 6 | (s.byte(i + k).to_u32() & 0x3F) }
+    (c, n)
+}
+
+/// Characters below U+1F000 that are emoji without being asked to be.
+priv const EARLY: [u32; 58] = [
+    0x231A, 0x231B, 0x23E9, 0x23EA, 0x23EB, 0x23EC, 0x23F0, 0x23F3, 0x25FD, 0x25FE, 0x2614, 0x2615, 0x267F, 0x2693, 0x26A1, 0x26AA, 0x26AB, 0x26BD, 0x26BE, 0x26C4,
+    0x26C5, 0x26CE, 0x26D4, 0x26EA, 0x26F2, 0x26F3, 0x26F5, 0x26FA, 0x26FD, 0x2705, 0x270A, 0x270B, 0x2728, 0x274C, 0x274E, 0x2753, 0x2754, 0x2755, 0x2757, 0x2764,
+    0x2795, 0x2796, 0x2797, 0x27B0, 0x27BF, 0x2B1B, 0x2B1C, 0x2B50, 0x2B55, 0x2648, 0x2649, 0x264A, 0x264B, 0x264C, 0x264D, 0x264E, 0x264F, 0x2650,
+]
+
+priv fn is_early(c: u32) -> bool { for e in EARLY { if e == c { return true } }; false }
+
+priv fn is_flag(c: u32) -> bool { c >= 0x1F1E6 && c <= 0x1F1FF }
+
+/// How many bytes of `s` from `i` are one emoji; 0 when it isn't one.
+priv fn emoji_len(s: str, i: u64) -> u64 {
+    if s.byte(i) < 0xE2 && !(i + 1 < s.len() && s.byte(i + 1) == 0xEF) { return 0 }
+    let (c, n) = char_at(s, i)
+    let end = i + n
+    let asked = end < s.len() && char_at(s, end).0 == 0xFE0F
+    if !(c >= 0x1F000 && c <= 0x1FAFF || asked || is_early(c)) { return 0 }
+    if is_flag(c) {
+        if end < s.len() && is_flag(char_at(s, end).0) { end += char_at(s, end).1 }
+        return end - i
+    }
+    // What changes the emoji before it: a skin, a joined second emoji, a key's edge.
+    while end < s.len() {
+        let (d, m) = char_at(s, end)
+        if d == 0xFE0F || d == 0x20E3 || (d >= 0x1F3FB && d <= 0x1F3FF) || (d >= 0xE0020 && d <= 0xE007F) { end += m; continue }
+        if d == 0x200D && end + m < s.len() { end += m + char_at(s, end + m).1; continue }
+        break
+    }
+    end - i
+}
+
+/// Cuts text where emoji start and end; `true` marks an emoji. Text without any comes back whole.
+pub fn emoji_parts(s: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    if !(std.os.target() is .Linux) { return [(s.clone(), false)] }
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        // The bytes emoji start with.
+        if s.byte(i) < 0x80 && !(i + 1 < s.len() && s.byte(i + 1) == 0xEF) { i += 1; continue }
+        let n = emoji_len(s, i)
+        if n == 0 { i += char_at(s, i).1; continue }
+        if i > from { out.push((s[from..i].clone(), false)) }
+        out.push((s[i..i + n].clone(), true))
+        i += n
+        from = i
+    }
+    if from < s.len() || out.len() == 0 { out.push((s[from..s.len()].clone(), false)) }
+    out
+}
+
+/// The same for a document's text: every emoji becomes a picture as tall as the text.
+pub fn emoji_inlines(text: Vec<patch.Inline>, size: f32) -> Vec<patch.Inline> {
+    let out: Vec<patch.Inline> = []
+    let side = std.f32.round(size * 1.25).to_u32()
+    for t in text {
+        if t is .Text { text: s, marks, link } {
+            for p in emoji_parts(s) {
+                out.push(if p.1 { .Image { url: "$EMOJI${p.0}", alt: p.0.clone(), link: link.clone(), width: side, height: side } } else { .Text { text: p.0.clone(), marks, link: link.clone() } })
+            }
+        } else { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The picture of one emoji, or nothing where the font isn't there or doesn't have it.
+pub fn emoji_art(emoji: str) -> Option<Art> needs { std.sys.Fs } {
+    for path in EMOJI_FONTS {
+        let font = std.sys.Fs.read(path) catch { _ => continue }
+        let .Some((from, to)) = glyph_png(font, emoji) else { return .None }
+        return decode(font[from..to])
+    }
+    .None
+}
+
+// The font file. Every read is checked, so a broken file only gives no picture.
+
+priv fn u16_at(b: [u8], i: u64) -> u64 { if i + 2 <= b.len() { b[i].to_u64() << 8 | b[i + 1].to_u64() } else { 0 } }
+priv fn u32_at(b: [u8], i: u64) -> u64 { u16_at(b, i) << 16 | u16_at(b, i + 2) }
+
+priv fn table_at(b: [u8], tag: u64) -> u64 {
+    for i in 0..u16_at(b, 4) {
+        let at = 12 + i * 16
+        if u32_at(b, at) == tag { return u32_at(b, at + 8) }
+    }
+    0
+}
+
+/// Where the picture's bytes are in the file.
+priv fn glyph_png(b: [u8], emoji: str) -> Option<(u64, u64)> {
+    let glyphs: Vec<u64> = []
+    let i: u64 = 0
+    while i < emoji.len() {
+        let (c, n) = char_at(emoji, i)
+        i += n
+        // The font leaves out the mark that asks for colour.
+        if c == 0xFE0F { continue }
+        let g = glyph_of(b, c.to_u64())
+        if g > 0 { glyphs.push(g) }
+    }
+    if glyphs.len() == 0 { return .None }
+    if glyphs.len() > 1 && joined(b, glyphs) is .Some(g) { return png_of(b, g) }
+    png_of(b, glyphs[0])
+}
+
+/// The glyph of a character, from the format 12 table.
+priv fn glyph_of(b: [u8], c: u64) -> u64 {
+    let cmap = table_at(b, 0x636D6170)
+    if cmap == 0 { return 0 }
+    for i in 0..u16_at(b, cmap + 2) {
+        let at = cmap + u32_at(b, cmap + 4 + i * 8 + 4)
+        if u16_at(b, at) != 12 { continue }
+        for k in 0..u32_at(b, at + 12) {
+            let g = at + 16 + k * 12
+            if g + 12 > b.len() { return 0 }
+            let first = u32_at(b, g)
+            if c >= first && c <= u32_at(b, g + 4) { return u32_at(b, g + 8) + c - first }
+        }
+    }
+    0
+}
+
+/// The one glyph that stands for several, from the font's ligatures.
+priv fn joined(b: [u8], glyphs: Vec<u64>) -> Option<u64> {
+    let gsub = table_at(b, 0x47535542)
+    if gsub == 0 { return .None }
+    let list = gsub + u16_at(b, gsub + 8)
+    for i in 0..u16_at(b, list) {
+        let look = list + u16_at(b, list + 2 + i * 2)
+        let kind = u16_at(b, look)
+        for k in 0..u16_at(b, look + 4) {
+            let sub = look + u16_at(b, look + 6 + k * 2)
+            let what = kind
+            if kind == 7 { what = u16_at(b, sub + 2); sub = sub + u32_at(b, sub + 4) }
+            if what != 4 { continue }
+            let .Some(at) = covered(b, sub + u16_at(b, sub + 2), glyphs[0]) else { continue }
+            if at >= u16_at(b, sub + 4) { continue }
+            let set = sub + u16_at(b, sub + 6 + at * 2)
+            for m in 0..u16_at(b, set) {
+                let lig = set + u16_at(b, set + 2 + m * 2)
+                if u16_at(b, lig + 2) != glyphs.len() { continue }
+                let same = true
+                for x in 1..glyphs.len() { if u16_at(b, lig + 4 + (x - 1) * 2) != glyphs[x] { same = false } }
+                if same { return .Some(u16_at(b, lig)) }
+            }
+        }
+    }
+    .None
+}
+
+/// A glyph's place in a coverage table.
+priv fn covered(b: [u8], at: u64, glyph: u64) -> Option<u64> {
+    let n = u16_at(b, at + 2)
+    if u16_at(b, at) == 1 {
+        for i in 0..n { if u16_at(b, at + 4 + i * 2) == glyph { return .Some(i) } }
+        return .None
+    }
+    for i in 0..n {
+        let r = at + 4 + i * 6
+        let first = u16_at(b, r)
+        if glyph >= first && glyph <= u16_at(b, r + 2) { return .Some(u16_at(b, r + 4) + glyph - first) }
+    }
+    .None
+}
+
+/// A glyph's PNG, through the index of colour bitmaps.
+priv fn png_of(b: [u8], glyph: u64) -> Option<(u64, u64)> {
+    let (cblc, cbdt) = (table_at(b, 0x43424C43), table_at(b, 0x43424454))
+    if cblc == 0 || cbdt == 0 { return .None }
+    let index = cblc + u32_at(b, cblc + 8)
+    for i in 0..u32_at(b, cblc + 16) {
+        let r = index + i * 8
+        if r + 8 > b.len() { return .None }
+        let first = u16_at(b, r)
+        if glyph < first || glyph > u16_at(b, r + 2) { continue }
+        let sub = index + u32_at(b, r + 4)
+        let n = glyph - first
+        let wide = u16_at(b, sub) == 1
+        if !wide && u16_at(b, sub) != 3 { return .None }
+        let data = cbdt + u32_at(b, sub + 4)
+        let from = data + (if wide { u32_at(b, sub + 8 + n * 4) } else { u16_at(b, sub + 8 + n * 2) })
+        let to = data + (if wide { u32_at(b, sub + 12 + n * 4) } else { u16_at(b, sub + 10 + n * 2) })
+        if to > b.len() || to <= from { return .None }
+        // Sizes come before the picture, in one of three forms.
+        for skip in 0..16 { if u32_at(b, from + skip) == 0x89504E47 { return .Some((from + skip, to)) } }
+        return .None
+    }
+    .None
+}

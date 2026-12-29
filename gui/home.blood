@@ -1,0 +1,50 @@
+/// Where the app opens: your repositories, and finding others.
+namespace patch_gui
+
+pub fn home(a: App, l: Look, search: str, mut v: ui.View<Do>) needs { Pictures } {
+    v.col("home", ui.Box { max_w: 900.0, gap: 16.0, pad: ui.Insets.xy(0.0, 32.0) }) { mut v =>
+        say(mut v, if search.is_empty() { "Your repositories" } else { "Repositories" }, bold(24.0), l.fg)
+        v.row("find", ui.Box { gap: 8.0 }) { mut v =>
+            search_field(mut v, l, "q", "Search GitHub, or type owner/name", a.search_words, 0.0, .Search)
+            button(mut v, l, "Search", .None, "Search", .None, .Plain, .Submit { field: .Search })
+        }
+        let q = if search.is_empty() { patch.Query.MyRepos } else { patch.Query.FindRepos { text: search.clone() } }
+        let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 10); return }
+        let .Repos { repos } = answer else { return }
+        if repos.len() == 0 { blank(mut v, l, "none", .Repo, "No repositories", if search.is_empty() { "Repositories you own or work on show here." } else { "Nothing matches this search." }); return }
+        v.col("list", ui.Box {}) { mut v =>
+            for i in 0..repos.len() {
+                rule(mut v, "r$i", l.border)
+                repo_row(a, l, i, repos[i], mut v)
+            }
+        }
+    }
+}
+
+priv fn repo_row(a: App, l: Look, i: u64, r: patch.RepoCard, mut v: ui.View<Do>) needs { Pictures } {
+    v.col_ix(i, ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+        v.row("n", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            link(mut v, "to", r.id.slug(), bold(20.0), l.accent, l.accent, .Hug, .Go { page: .Code { repo: r.id.clone(), rev: "", path: "" } })
+            outline_pill(mut v, "v", if r.is_private { "Private" } else if r.is_archived { "Public archive" } else { "Public" }, l.muted, l.border)
+        }
+        if !r.about.is_empty() { prose_in(mut v, "a", r.about, regular(14.0), l.muted, a.full()) }
+        v.row("f", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            if !r.language.is_empty() {
+                v.row("lang", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(rgb(r.language_color)), radius: 6.0 }) })
+                    say(mut v, r.language, regular(12.0), l.muted)
+                }
+            }
+            if r.stars > 0 { small_fact(mut v, l, "s", .Star, patch.commas(r.stars)) }
+            if r.forks > 0 { small_fact(mut v, l, "k", .RepoForked, patch.commas(r.forks)) }
+            say(mut v, "Updated ${patch.when(r.pushed, l.now)}", regular(12.0), l.muted)
+        }
+    }
+}
+
+pub fn small_fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str) needs { Pictures } {
+    v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        icon(mut v, sign, 16.0, l.muted)
+        say(mut v, words, regular(12.0), l.muted)
+    }
+}

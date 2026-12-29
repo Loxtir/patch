@@ -1,0 +1,123 @@
+/// How GitHub writes counts, sizes and times.
+namespace patch
+
+priv const MINUTE: i64 = 60
+priv const HOUR: i64 = 3600
+priv const DAY: i64 = 86400
+
+/// `1234567` as `1,234,567`.
+pub fn commas(n: u64) -> str {
+    let digits = "$n"
+    let out = std.bytes.Bytes.new()
+    let len = digits.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push_byte(',') }
+        out.push_byte(digits.byte(i))
+    }
+    out.to_str() ?? digits
+}
+
+/// `1234` as `1.2k`, the way counters in tabs and buttons read.
+pub fn short_count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let (unit, name) = if n < 1_000_000 { (1000u64, "k") } else { (1_000_000u64, "m") }
+    let tenths = n * 10 / unit
+    if tenths >= 1000 || tenths % 10 == 0 { "${tenths / 10}$name" } else { "${tenths / 10}.${tenths % 10}$name" }
+}
+
+pub fn file_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes Bytes" }
+    let (unit, name) = if bytes < 1_048_576 { (1024u64, "KB") } else { (1_048_576u64, "MB") }
+    let tenths = bytes * 10 / unit
+    if tenths >= 1000 { "${tenths / 10} $name" } else { "${tenths / 10}.${tenths % 10} $name" }
+}
+
+pub fn plural(n: u64, one: str, many: str) -> str {
+    if n == 1 { "1 $one" } else { "${commas(n)} $many" }
+}
+
+/// Seconds since 1970 of an RFC 3339 time, or 0 when there is none.
+pub fn epoch(rfc3339: str) -> i64 {
+    if rfc3339.is_empty() { return 0 }
+    let t = std.time.parse_rfc3339(rfc3339) catch { _ => return 0 }
+    t.ns / 1_000_000_000
+}
+
+/// `Dec 3`, or `Dec 3, 2024` outside the current year.
+pub fn day_of(at: i64, now: i64) -> str {
+    let d = std.time.civil_from_days(at / DAY)
+    let today = std.time.civil_from_days(now / DAY)
+    let month = month_name(d.month)
+    let day: u8 = d.day
+    if d.year == today.year { "$month $day" } else { "$month $day, ${d.year}" }
+}
+
+/// `Dec 3, 2024`, always with its year.
+pub fn full_day(at: i64) -> str {
+    let d = std.time.civil_from_days(at / DAY)
+    let day: u8 = d.day
+    "${month_name(d.month)} $day, ${d.year}"
+}
+
+fn month_name(m: std.time.Month) -> str {
+    let names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let ix: u8 = m
+    names[ix.to_u64() - 1].clone()
+}
+
+/// `3 hours ago`, `last month`: the file list's times.
+pub fn ago(at: i64, now: i64) -> str {
+    if at == 0 { return "" }
+    let s = if now > at { now - at } else { 0 }
+    if s < MINUTE { return "now" }
+    if s < HOUR { return unit_ago(s / MINUTE, "minute") }
+    if s < DAY { return unit_ago(s / HOUR, "hour") }
+    if s < 2 * DAY { return "yesterday" }
+    if s < 7 * DAY { return unit_ago(s / DAY, "day") }
+    if s < 14 * DAY { return "last week" }
+    if s < 30 * DAY { return unit_ago(s / (7 * DAY), "week") }
+    if s < 60 * DAY { return "last month" }
+    if s < 365 * DAY { return unit_ago(s / (30 * DAY), "month") }
+    if s < 730 * DAY { return "last year" }
+    unit_ago(s / (365 * DAY), "year")
+}
+
+/// `3 hours ago` within a month, `on Dec 3` after that: the times in sentences.
+pub fn when(at: i64, now: i64) -> str {
+    if at == 0 { return "" }
+    if now - at < 30 * DAY { ago(at, now) } else { "on ${day_of(at, now)}" }
+}
+
+priv fn unit_ago(n: i64, unit: str) -> str {
+    if n == 1 { "1 $unit ago" } else { "$n ${unit}s ago" }
+}
+
+/// `1h 2m 3s`, as a run's duration reads.
+pub fn duration(seconds: i64) -> str {
+    let s = if seconds < 0 { 0i64 } else { seconds }
+    if s < MINUTE { return "${s}s" }
+    if s < HOUR { return "${s / MINUTE}m ${s % MINUTE}s" }
+    "${s / HOUR}h ${s % HOUR / MINUTE}m ${s % MINUTE}s"
+}
+
+pub fn short_sha(sha: str) -> str {
+    if sha.len() > 7 && sha.is_char_boundary(7) { sha[0..7].clone() } else { sha.clone() }
+}
+
+/// The last part of a path.
+pub fn base_name(path: str) -> str {
+    let at = path.len()
+    while at > 0 {
+        if path.byte(at - 1) == '/' { return path[at..path.len()].clone() }
+        at -= 1
+    }
+    path.clone()
+}
+
+/// The first line of a message.
+pub fn first_line(s: str) -> str {
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' { return s[0..i].trim().clone() }
+    }
+    s.trim().clone()
+}

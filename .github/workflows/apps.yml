@@ -1,0 +1,105 @@
+# Checks both apps on every push that touches them. On main, and on branches named preview/…, it
+# also builds them for Linux, macOS and Windows, tries the installers there, makes a release of it
+# and puts the website up again with it. Installed copies on main's website then update themselves.
+# The version is 0.1.<the number of the run>, so this file has to keep its name.
+name: Apps
+
+on:
+  push:
+    branches: ["**"]
+    paths: [core/**, gui/**, tui/**, workspace.blood, package.lock, assets/**, scripts/**, website/src/install/**, .github/workflows/apps.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apps-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Check and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/setup.sh "$RUNNER_TEMP/blood"
+      - run: blood check --all-errors
+      - run: blood test
+
+  build:
+    if: github.ref_name == 'main' || startsWith(github.ref_name, 'preview/')
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-24.04 }
+          - { name: macOS, os: macos-15 }
+          - { name: Windows, os: windows-2025 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      VERSION: 0.1.${{ github.run_number }}
+      # The apps read GitHub with it, for the pictures.
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - run: scripts/setup.sh "$RUNNER_TEMP/blood"
+      - run: scripts/build.sh "$VERSION" out
+      - name: A graphics driver, in software
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -qy --no-install-recommends mesa-vulkan-drivers
+      - name: A terminal to open the terminal app in
+        if: runner.os == 'Windows'
+        run: python -m pip install --quiet pywinpty
+      - run: scripts/try-install.sh out "$VERSION" pictures
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures-${{ matrix.name }}
+          path: pictures
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-${{ matrix.name }}
+          path: out
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    env:
+      VERSION: 0.1.${{ github.run_number }}
+      BRANCH: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: app-*
+          path: out
+          merge-multiple: true
+      - name: Release it
+        run: |
+          cd out
+          sha256sum patch-* | tee SHA256SUMS
+          echo "$VERSION" > version.txt
+          tag="$(node ../website/scripts/branch.mjs "$BRANCH" | sed -n 's/^release=//p')"
+          # Main's releases stay. A branch has one, which is always its newest.
+          if [ "$BRANCH" = main ]; then tag="v$VERSION"; kind=--latest; else kind=--prerelease; fi
+          gh release delete "$tag" --yes --cleanup-tag 2> /dev/null || true
+          gh release create "$tag" ./* "$kind" --target "$GITHUB_SHA" --title "Patch $VERSION" --generate-notes
+      - name: Put the website up with it
+        run: gh workflow run website.yml --ref "$BRANCH"

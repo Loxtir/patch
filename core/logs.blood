@@ -1,0 +1,114 @@
+/// Actions logs. GitHub sends one text for a whole job; each line starts with its time.
+namespace patch
+
+@derive(Copy, Eq, Show)
+pub enum LogTone { Plain, Command, Group, Error, Warning, Notice, Debug }
+
+pub struct LogLine {
+    pub at: i64
+    pub text: str
+    pub tone: LogTone
+    /// The heading a line is folded under: 0 for none, else the heading's line number from 1.
+    pub group: u64
+}
+
+pub fn read_log(src: str) -> Vec<LogLine> {
+    let out: Vec<LogLine> = []
+    let group: u64 = 0
+    for raw in src.lines() {
+        let (at, rest_) = split_time(raw)
+        let line = without_ansi(rest_)
+        if line.starts_with("##[endgroup]") { group = 0; continue }
+        // Markers for GitHub's own page.
+        if line.starts_with("##[start-action ") || line.starts_with("##[end-action ") { continue }
+        let (tone, body) = split_mark(line)
+        if tone == .Group {
+            out.push(LogLine { at, text: body, tone, group: 0 })
+            group = out.len()
+            continue
+        }
+        out.push(LogLine { at, text: untab(body, 0), tone, group })
+    }
+    out
+}
+
+/// Splits `2024-01-02T03:04:05.1234567Z text`.
+priv fn split_time(raw: str) -> (i64, str) {
+    // The first line of a log starts with a byte order mark.
+    let s = if raw.starts_with("\u{FEFF}") { raw[3..raw.len()].clone() } else { raw.clone() }
+    if s.len() < 20 || s.byte(4) != '-' || s.byte(10) != 'T' { return (0, s) }
+    let end: u64 = 19
+    while end < s.len() && s.byte(end) != ' ' { end += 1 }
+    let at = epoch(s[0..end].clone())
+    if at == 0 { return (0, s) }
+    let from = if end < s.len() { end + 1 } else { end }
+    (at, s[from..s.len()].clone())
+}
+
+priv fn split_mark(line: str) -> (LogTone, str) {
+    for m in [("##[group]", LogTone.Group), ("##[error]", LogTone.Error), ("##[warning]", LogTone.Warning), ("##[notice]", LogTone.Notice),
+        ("##[debug]", LogTone.Debug), ("##[command]", LogTone.Command), ("[command]", LogTone.Command), ("##[section]", LogTone.Notice)] {
+        if line.starts_with(m.0) { return (m.1, line[m.0.len()..line.len()].clone()) }
+    }
+    (.Plain, line.clone())
+}
+
+/// A line without its terminal colours.
+pub fn without_ansi(s: str) -> str {
+    if !s.contains("\u{1B}") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 27 { out.push_byte(s.byte(i)); i += 1; continue }
+        i += 1
+        if i >= s.len() { break }
+        if s.byte(i) != '[' { i += 1; continue }
+        i += 1
+        while i < s.len() && !(s.byte(i) >= '@' && s.byte(i) <= '~') { i += 1 }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Which lines belong to which step. A job's log doesn't say, so this goes by time: a step starts
+/// at the first line at or after its start, and the heading that opens a step (`Run …`, `Post job
+/// cleanup.`) settles the lines that share its second. Answers each step's first line and the line
+/// after its last.
+pub fn step_lines(lines: Vec<LogLine>, steps: Vec<Step>) -> Vec<(u64, u64)> {
+    let starts: Vec<u64> = []
+    let from: u64 = 0
+    for k in 0..steps.len() {
+        let s = steps[k]
+        if s.check == .Skipped || s.started == 0 { starts.push(from); continue }
+        let i = from
+        while i < lines.len() && lines[i].at < s.started { i += 1 }
+        // Several steps can share a second. A step after the first opens with its own heading.
+        if k > 0 {
+            let j = i
+            while j < lines.len() && lines[j].at <= s.started + 1 {
+                if opens_step(lines[j], s.name) { i = j; break }
+                j += 1
+            }
+        }
+        starts.push(i)
+        from = if i < lines.len() && k > 0 && opens_step(lines[i], s.name) { i + 1 } else { i }
+    }
+    let out: Vec<(u64, u64)> = []
+    for k in 0..steps.len() {
+        if steps[k].check == .Skipped || steps[k].started == 0 { out.push((0, 0)); continue }
+        let end = lines.len()
+        for j in (k + 1)..steps.len() {
+            if steps[j].check != .Skipped && steps[j].started != 0 { end = starts[j]; break }
+        }
+        out.push((starts[k], if end < starts[k] { starts[k] } else { end }))
+    }
+    out
+}
+
+priv fn opens_step(l: LogLine, name: str) -> bool {
+    if name.starts_with("Post ") { return l.text.starts_with("Post job cleanup") }
+    if name == "Complete job" { return l.text.starts_with("Cleaning up orphan processes") }
+    if l.tone != .Group { return false }
+    if name.starts_with("Run ") { return l.text == name || l.text.starts_with(name) || name.starts_with(l.text) }
+    l.text.starts_with("Run ")
+}

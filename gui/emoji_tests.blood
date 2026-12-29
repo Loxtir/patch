@@ -1,0 +1,30 @@
+namespace patch_gui.emoji_tests
+
+fn cut(s: str) -> str {
+    let out = ""
+    for p in patch_gui.emoji_parts(s) { out = if p.1 { "$out[${p.0}]" } else { "$out${p.0}" } }
+    out
+}
+
+test "text is cut around its emoji" {
+    // Only Linux needs it.
+    if !(std.os.target() is .Linux) { return }
+    assert cut("plain, héllo – “ok” ✓") == "plain, héllo – “ok” ✓"
+    assert cut("🚀 ship it") == "[🚀] ship it"
+    assert cut("a👍🏽b") == "a[👍🏽]b"
+    assert cut("❤️ and 🇪🇹🇺🇸") == "[❤️] and [🇪🇹][🇺🇸]"
+    assert cut("👨‍💻!") == "[👨‍💻]!"
+    assert cut("1️⃣ 1") == "[1️⃣] 1"
+    assert cut("") == ""
+}
+
+test "the system's font has them" {
+    provide { std.sys.Host } {
+        if !(std.os.target() is .Linux) || !std.sys.Fs.exists("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf")? { return }
+        for e in ["🚀", "👍🏽", "❤️", "🇪🇹", "👨‍💻", "1️⃣"] {
+            let art = patch_gui.emoji_art(e)
+            assert art is .Some(a) && a.w > 60 && a.rgba.len() == a.w.to_u64() * a.h.to_u64() * 4
+        }
+        assert patch_gui.emoji_art("a") is .None
+    }
+}

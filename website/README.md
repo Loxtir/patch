@@ -1,6 +1,9 @@
 # Patch's website
 
-One page: "Patch coming soon", centered, in the colors of the system.
+One page with the commands that install Patch, the two installers they run
+([install.sh](src/install/install.sh), [install.ps1](src/install/install.ps1)), and under `/releases/` the builds
+they install. Those come from the branch's GitHub release when the site is deployed; without one the page says
+"Coming soon". On a preview the installers install from the preview.
 
 ```sh
 npm ci
