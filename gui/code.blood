@@ -26,33 +26,33 @@ pub fn front(a: App, l: Look, repo: patch.RepoId, rev: str, mut v: ui.View<Do>) 
 priv fn title_row(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) needs { Pictures } {
     v.row("title", ui.Box { h: .Fixed(72.0), gap: 8.0, align: .Center }) { mut v =>
         square_or_round(mut v, l, "pic", info.id.owner, info.owner_avatar, 24.0, 6.0)
-        link(mut v, "name", info.id.name, bold(20.0), l.fg, l.accent, .Hug, .Go { page: .Code { repo: info.id.clone(), rev: "", path: "" } })
+        link(mut v, "name", info.id.name, bold(20.0), l.fg, l.accent, .Hug, .Page { page: .Code { repo: info.id.clone(), rev: "", path: "" } })
         let word = if info.is_archived { "Public archive" } else if info.is_private { "Private" } else if info.is_template { "Public template" } else { "Public" }
         outline_pill(mut v, "vis", word, if info.is_archived { l.warn } else { l.muted }, if info.is_archived { l.warn } else { l.border })
         if info.is_fork && !info.parent.is_empty() {
             say(mut v, "forked from", regular(12.0), l.muted)
             if patch.RepoId.parse(info.parent) is .Some(p) {
-                link(mut v, "parent", info.parent, regular(12.0), l.accent, l.accent, .Hug, .Go { page: .Code { repo: p, rev: "", path: "" } })
+                link(mut v, "parent", info.parent, regular(12.0), l.accent, l.accent, .Hug, .Page { page: .Code { repo: p, rev: "", path: "" } })
             }
         }
         v.space()
         // These change things on GitHub, so for now they open there.
         let url = "https://github.com/${info.id.slug()}"
-        tally(mut v, l, "Watch", .Eye, l.muted, if info.watching { "Unwatch" } else { "Watch" }, info.watchers, .Browse { url: "$url/watchers" })
-        tally(mut v, l, "Fork", .RepoForked, l.muted, "Fork", info.forks, .Browse { url: "$url/fork" })
-        tally(mut v, l, "Star", if info.starred { .StarFill } else { .Star }, if info.starred { rgb(0xE3B341) } else { l.muted }, if info.starred { "Starred" } else { "Star" }, info.stars, .Browse { url: "$url/stargazers" })
+        tally(mut v, l, "Watch", .Eye, l.muted, if info.watching { "Unwatch" } else { "Watch" }, info.watchers, .Web { url: "$url/watchers" })
+        tally(mut v, l, "Fork", .RepoForked, l.muted, "Fork", info.forks, .Web { url: "$url/fork" })
+        tally(mut v, l, "Star", if info.starred { .StarFill } else { .Star }, if info.starred { rgb(0xE3B341) } else { l.muted }, if info.starred { "Starred" } else { "Star" }, info.stars, .Web { url: "$url/stargazers" })
     }
 }
 
-/// `Star 45.3k`: a button with its count.
-priv fn tally(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, sign_ink: ui.Color, word: str, n: u64, move act: Do) needs { Pictures } {
+/// `Star 45.3k`: a link with its count.
+priv fn tally(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, sign_ink: ui.Color, word: str, n: u64, move to: Link) needs { Pictures } {
     let st = v.style(ui.Style { bg: .Some(l.button), hover_bg: .Some(l.button_hover), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
         icon(mut v, sign, 16.0, sign_ink)
         say(mut v, word, medium(12.0), l.fg)
         counter(mut v, l, "n", patch.short_count(n))
     }
-    v.on_click(move act)
+    on_link(mut v, move to)
 }
 
 /// The branch, the counts, finding a file, and how to clone.
@@ -62,28 +62,28 @@ priv fn tool_row(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.View
         ref_button(a, l, repo, if rev.is_empty() { info.branch } else { rev }, mut v)
         // The counts lose their words before the row gets too tight.
         let brief = a.main_w() < 700.0
-        count_link(mut v, l, "Branches", .GitBranch, info.branches, if brief { "" } else { "Branch" }, if brief { "" } else { "Branches" }, .Browse { url: "https://github.com/${repo.slug()}/branches" })
-        count_link(mut v, l, "Tags", .Tag, info.tags, if brief { "" } else { "Tag" }, if brief { "" } else { "Tags" }, .Browse { url: "https://github.com/${repo.slug()}/tags" })
+        count_link(mut v, l, "Branches", .GitBranch, info.branches, if brief { "" } else { "Branch" }, if brief { "" } else { "Branches" }, .Web { url: "https://github.com/${repo.slug()}/branches" })
+        count_link(mut v, l, "Tags", .Tag, info.tags, if brief { "" } else { "Tag" }, if brief { "" } else { "Tags" }, .Web { url: "https://github.com/${repo.slug()}/tags" })
         v.space()
         v.col("find", ui.Box { w: .Fixed(if a.main_w() > 760.0 { 240.0 } else { 160.0 }), h: .Fixed(32.0) }) { mut v =>
             search_field(mut v, l, "files", "Go to file", a.file_words, 0.0, .File)
             found_files(a, l, 420.0, mut v)
         }
         v.col("clone", ui.Box { w: .Hug, h: .Fixed(32.0) }) { mut v =>
-            button(mut v, l, "Code", .Some(.Code), "Code", .Some(.TriangleDown), .Primary, .Pop { menu: .Clone })
+            button(mut v, l, "Code", .Some(.Code), "Code", .Some(.TriangleDown), .Primary, .Plain { act: .Pop { menu: .Clone } })
             if a.menu == .Clone { clone_menu(a, l, repo, mut v) }
         }
     }
 }
 
-priv fn count_link(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: u64, one: str, many: str, move act: Do) needs { Pictures } {
+priv fn count_link(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: u64, one: str, many: str, move to: Link) needs { Pictures } {
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
         icon(mut v, sign, 16.0, l.muted)
         say(mut v, patch.commas(n), bold(14.0), l.fg)
         say(mut v, if n == 1 { one } else { many }, medium(14.0), l.muted)
     }
-    v.on_click(move act)
+    on_link(mut v, move to)
 }
 
 /// What a menu floats in, under the button that opened it.
@@ -111,7 +111,7 @@ priv fn found_files(a: App, l: Look, w: f32, mut v: ui.View<Do>) needs { Picture
                 icon(mut v, .File, 16.0, l.muted)
                 line(mut v, "p", found[i], regular(14.0), l.fg, .Fill)
             }
-            v.on_click(.Go { page })
+            on_link(mut v, .Page { page })
         }
     }
 }
@@ -126,7 +126,7 @@ priv fn clone_menu(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) need
             }
         }
         rule(mut v, "r", l.soft)
-        button(mut v, l, "zip", .Some(.FileZip), "Download ZIP", .None, .Ghost, .Browse { url: "https://github.com/${repo.slug()}/archive/HEAD.zip" })
+        button(mut v, l, "zip", .Some(.FileZip), "Download ZIP", .None, .Ghost, .Link { to: .Web { url: "https://github.com/${repo.slug()}/archive/HEAD.zip" } })
     }
 }
 
@@ -135,7 +135,7 @@ pub fn copy_row(a: App, l: Look, s: str, mut v: ui.View<Do>) needs { Pictures } 
     let st = v.style(ui.Style { bg: .Some(l.subtle), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
     v.row(s, ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true }, style: st }) { mut v =>
         line(mut v, "s", s, mono(12.0), l.fg, .Fill)
-        round_button(mut v, l, "Copy", if a.copied == s { .Check } else { .Copy }, true, .Copy { text: s.clone() })
+        round_button(mut v, l, "Copy", if a.copied == s { .Check } else { .Copy }, true, .Plain { act: .Copy { text: s.clone() } })
     }
 }
 
@@ -143,7 +143,7 @@ pub fn copy_row(a: App, l: Look, s: str, mut v: ui.View<Do>) needs { Pictures } 
 pub fn ref_button(a: App, l: Look, repo: patch.RepoId, name: str, mut v: ui.View<Do>) needs { Pictures } {
     v.col("ref", ui.Box { w: .Hug, h: .Fixed(32.0) }) { mut v =>
         let shown = if name.len() == 40 { patch.short_sha(name) } else { name.clone() }
-        button(mut v, l, "Switch branches or tags", .Some(.GitBranch), shown, .Some(.TriangleDown), .Plain, .Pop { menu: .Refs })
+        button(mut v, l, "Switch branches or tags", .Some(.GitBranch), shown, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu: .Refs } })
         if a.menu != .Refs { return }
         let st = menu_style(mut v, l)
         v.col("menu", ui.Box { w: .Fixed(320.0), style: st }) { mut v =>
@@ -151,8 +151,8 @@ pub fn ref_button(a: App, l: Look, repo: patch.RepoId, name: str, mut v: ui.View
                 say(mut v, "Switch branches/tags", bold(14.0), l.fg)
                 search_field(mut v, l, "q", if a.tags { "Find a tag…" } else { "Find a branch…" }, a.ref_words, 0.0, .Ref)
                 v.row("which", ui.Box { gap: 4.0 }) { mut v =>
-                    button(mut v, l, "Branches", .None, "Branches", .None, if a.tags { .Ghost } else { .Small }, .Tags { on: false })
-                    button(mut v, l, "Tags", .None, "Tags", .None, if a.tags { .Small } else { .Ghost }, .Tags { on: true })
+                    button(mut v, l, "Branches", .None, "Branches", .None, if a.tags { .Ghost } else { .Small }, .Plain { act: .Tags { on: false } })
+                    button(mut v, l, "Tags", .None, "Tags", .None, if a.tags { .Small } else { .Ghost }, .Plain { act: .Tags { on: true } })
                 }
             }
             rule(mut v, "r", l.border)
@@ -173,7 +173,7 @@ pub fn ref_button(a: App, l: Look, repo: patch.RepoId, name: str, mut v: ui.View
                         v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if r == name { icon(mut v, .Check, 16.0, l.fg) } }
                         line(mut v, "n", r, regular(12.0), l.fg, .Fill)
                     }
-                    v.on_click(.Go { page: a.at_rev(repo, r) })
+                    on_link(mut v, .Page { page: a.at_rev(repo, r) })
                     n += 1
                 }
                 if n == 0 { say(mut v, "Nothing to show", regular(14.0), l.muted) }
@@ -209,7 +209,7 @@ pub fn files_box(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v
                     icon(mut v, .History, 16.0, l.muted)
                     say(mut v, if path.is_empty() { patch.plural(all, "Commit", "Commits") } else { "History" }, bold(12.0), l.fg)
                 }
-                v.on_click(.Go { page: .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: 1 } })
+                on_link(mut v, .Page { page: .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: 1 } })
             } else { say(mut v, "Loading the latest commit…", regular(14.0), l.muted) }
         }
         if !path.is_empty() {
@@ -241,12 +241,12 @@ pub fn commit_line(a: App, l: Look, repo: patch.RepoId, c: patch.Commit, mut v: 
     let to = patch.Page.Commit { repo: repo.clone(), sha: c.sha.clone() }
     avatar(mut v, l, "by", c.author, 20.0)
     say(mut v, c.author.login, bold(14.0), l.fg)
-    link(mut v, "title", c.title, regular(14.0), l.muted, l.accent, .Fill, .Go { page: to.clone() })
+    link(mut v, "title", c.title, regular(14.0), l.muted, l.accent, .Fill, .Page { page: to.clone() })
     if c.check != .None {
         let (sign, ink) = check_sign(l, c.check)
         icon(mut v, match c.check { .Passed => .Check, .Failed => .X, _ => sign }, 16.0, ink)
     }
-    link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.muted, l.accent, .Hug, .Go { page: to })
+    link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.muted, l.accent, .Hug, .Page { page: to })
     say(mut v, "·", regular(12.0), l.muted)
     say(mut v, patch.ago(c.at, l.now), regular(12.0), l.muted)
 }
@@ -265,14 +265,17 @@ priv fn entry_row(a: App, l: Look, repo: patch.RepoId, rev: str, key: str, name:
         icon(mut v, sign, 16.0, ink)
         let nw = a.main_w() * (if wide { 0.32 } else { 0.8 })
         if kind == .Submodule { line(mut v, "name", name, regular(14.0), l.accent, .Fixed(nw)) }
-        else { link(mut v, "name", name, regular(14.0), l.fg, l.accent, .Fixed(nw), .Go { page: to }) }
+        else { link(mut v, "name", name, regular(14.0), l.fg, l.accent, .Fixed(nw), .Page { page: to }) }
         if last is .Some(c) {
-            link(mut v, "msg", c.title, regular(14.0), l.muted, l.accent, .Fill, .Go { page: .Commit { repo: repo.clone(), sha: c.sha.clone() } })
+            link(mut v, "msg", c.title, regular(14.0), l.muted, l.accent, .Fill, .Page { page: .Commit { repo: repo.clone(), sha: c.sha.clone() } })
             let right = v.style(ui.Style { font: regular(14.0), color: .Some(l.muted), text_align: .Some(.Right) })
             v.text_box("when", patch.ago(c.at, l.now), .Fixed(120.0), .Fixed(20.0), right)
         }
     }
 }
+
+/// A README's tab. It is always the chosen one, so a click only shuts what is open.
+pub fn readme_link(a: App) -> Link { .Both { act: .Shut, url: a.page.resolve_url("#readme") } }
 
 /// The README under the files, in its own box.
 priv fn readme_box(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.View<Do>) needs { Pictures } {
@@ -281,8 +284,8 @@ priv fn readme_box(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.Vi
     let st = frame(mut v, l)
     v.col("readme", ui.Box { style: st }) { mut v =>
         v.row("bar", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Start, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-            tab(mut v, l, "README", .Book, 0, true, .Shut)
-            if !info.license.is_empty() { tab(mut v, l, info.license, .Law, 0, false, .Browse { url: "https://github.com/${info.id.slug()}#license" }) }
+            tab(mut v, l, "README", .Book, 0, true, readme_link(a))
+            if !info.license.is_empty() { tab(mut v, l, info.license, .Law, 0, false, .Web { url: "https://github.com/${info.id.slug()}#license" }) }
         }
         rule(mut v, "r", l.border)
         v.col("doc", ui.Box { pad: ui.Insets.all(32.0) }) { mut v => paper(a, l, mut v, "page") }
@@ -300,67 +303,67 @@ priv fn sidebar(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) needs
             v.row("site", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 icon(mut v, .Link, 16.0, l.fg)
                 let bare = info.homepage.replace("https://", "").replace("http://", "")
-                link(mut v, "to", bare, bold(14.0), l.accent, l.accent, .Fill, .Browse { url: info.homepage.clone() })
+                link(mut v, "to", bare, bold(14.0), l.accent, l.accent, .Fill, .Web { url: info.homepage.clone() })
             }
         }
         if info.topics.len() > 0 { topics(a, l, info.topics, mut v) }
-        fact(mut v, l, "Readme", .Book, "Readme", .Follow { href: "#readme" })
-        if !info.license.is_empty() { fact(mut v, l, "license", .Law, info.license, .Browse { url: "$url#license" }) }
-        if !info.conduct.is_empty() { fact(mut v, l, "conduct", .CodeOfConduct, "Code of conduct", .Browse { url: "$url#coc-ov-file" }) }
-        if !info.contributing.is_empty() { fact(mut v, l, "contributing", .People, "Contributing", .Browse { url: info.contributing.clone() }) }
-        if !info.security.is_empty() { fact(mut v, l, "security", .Shield, "Security policy", .Browse { url: info.security.clone() }) }
-        fact(mut v, l, "activity", .Pulse, "Activity", .Browse { url: "$url/activity" })
+        fact(mut v, l, "Readme", .Book, "Readme", .Both { act: .Follow { href: "#readme" }, url: a.page.resolve_url("#readme") })
+        if !info.license.is_empty() { fact(mut v, l, "license", .Law, info.license, .Web { url: "$url#license" }) }
+        if !info.conduct.is_empty() { fact(mut v, l, "conduct", .CodeOfConduct, "Code of conduct", .Web { url: "$url#coc-ov-file" }) }
+        if !info.contributing.is_empty() { fact(mut v, l, "contributing", .People, "Contributing", .Web { url: info.contributing.clone() }) }
+        if !info.security.is_empty() { fact(mut v, l, "security", .Shield, "Security policy", .Web { url: info.security.clone() }) }
+        fact(mut v, l, "activity", .Pulse, "Activity", .Web { url: "$url/activity" })
         fact_count(mut v, l, "stars", .Star, info.stars, "star", "stars", "$url/stargazers")
         fact_count(mut v, l, "watching", .Eye, info.watchers, "watching", "watching", "$url/watchers")
         fact_count(mut v, l, "forks", .RepoForked, info.forks, "fork", "forks", "$url/forks")
     }
-    section(mut v, l, "Releases", info.releases, .Go { page: .Releases { repo: info.id.clone(), page: 1 } }) { mut v =>
+    section(mut v, l, "Releases", info.releases, .Page { page: .Releases { repo: info.id.clone(), page: 1 } }) { mut v =>
         if info.latest is .Some(r) {
             v.row("latest", ui.Box { gap: 8.0, align: .Start }) { mut v =>
                 icon(mut v, .Tag, 16.0, l.success)
                 v.col("r", ui.Box { gap: 4.0 }) { mut v =>
                     v.row("n", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                        link(mut v, "name", r.name, bold(14.0), l.fg, l.accent, .Hug, .Go { page: .Releases { repo: info.id.clone(), page: 1 } })
+                        link(mut v, "name", r.name, bold(14.0), l.fg, l.accent, .Hug, .Both { act: .Go { page: .Releases { repo: info.id.clone(), page: 1 } }, url: "$url/releases/tag/${patch.encoded(r.tag)}" })
                         outline_pill(mut v, "l", "Latest", l.success, l.success)
                     }
                     say(mut v, patch.when(r.at, l.now), regular(12.0), l.muted)
                 }
             }
             if info.releases > 1 {
-                link(mut v, "more", "+ ${patch.plural(info.releases - 1, "release", "releases")}", regular(12.0), l.accent, l.accent, .Hug, .Go { page: .Releases { repo: info.id.clone(), page: 1 } })
+                link(mut v, "more", "+ ${patch.plural(info.releases - 1, "release", "releases")}", regular(12.0), l.accent, l.accent, .Hug, .Page { page: .Releases { repo: info.id.clone(), page: 1 } })
             }
         } else { say(mut v, "No releases published", regular(14.0), l.muted) }
     }
     if info.packages > 0 {
-        section(mut v, l, "Packages", info.packages, .Browse { url: "$url/packages" }) { mut v => say(mut v, patch.plural(info.packages, "package", "packages"), regular(14.0), l.muted) }
+        section(mut v, l, "Packages", info.packages, .Web { url: "$url/packages" }) { mut v => say(mut v, patch.plural(info.packages, "package", "packages"), regular(14.0), l.muted) }
     }
     if a.store.look(.Contributors { repo: info.id.clone() }) is .Some(.People { people, total }) && people.len() > 0 {
-        section(mut v, l, "Contributors", total, .Browse { url: "$url/graphs/contributors" }) { mut v =>
+        section(mut v, l, "Contributors", total, .Web { url: "$url/graphs/contributors" }) { mut v =>
             // Seven to a row, as many as fit beside each other.
             for row in 0..((people.len() + 6) / 7) {
                 v.row_ix(row, ui.Box { gap: 8.0 }) { mut v =>
                     for i in (row * 7)..((row + 1) * 7) {
                         if i < people.len() {
                             avatar(mut v, l, "p$i", people[i], 32.0)
-                            v.on_click(.Browse { url: "https://github.com/${people[i].login}" })
+                            on_link(mut v, .Web { url: "https://github.com/${people[i].login}" })
                             v.describe_click_label(people[i].login)
                         }
                     }
                 }
             }
             if total > people.len() {
-                link(mut v, "more", "+ ${patch.commas(total - people.len())} contributors", regular(12.0), l.accent, l.accent, .Hug, .Browse { url: "$url/graphs/contributors" })
+                link(mut v, "more", "+ ${patch.commas(total - people.len())} contributors", regular(12.0), l.accent, l.accent, .Hug, .Web { url: "$url/graphs/contributors" })
             }
         }
     }
     if info.deployments > 0 {
-        section(mut v, l, "Deployments", info.deployments, .Browse { url: "$url/deployments" }) { mut v => say(mut v, patch.plural(info.deployments, "deployment", "deployments"), regular(14.0), l.muted) }
+        section(mut v, l, "Deployments", info.deployments, .Web { url: "$url/deployments" }) { mut v => say(mut v, patch.plural(info.deployments, "deployment", "deployments"), regular(14.0), l.muted) }
     }
     if info.languages.len() > 0 { languages(l, info.languages, mut v) }
 }
 
-/// One part of the sidebar, under a line.
-priv fn section(mut v: ui.View<Do>, l: Look, name: str, n: u64, move act: Do, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+/// One part of the sidebar, under a line. Its heading is a link.
+priv fn section(mut v: ui.View<Do>, l: Look, name: str, n: u64, move to: Link, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
     rule(mut v, "$name-r", l.soft)
     let g = v.open_col(name, ui.Box { gap: 12.0, pad: ui.Insets.xy(0.0, 24.0) })
     defer v.end(move g)
@@ -369,17 +372,17 @@ priv fn section(mut v: ui.View<Do>, l: Look, name: str, n: u64, move act: Do, bo
         v.text("t", name, st)
         if n > 0 { counter(mut v, l, "n", patch.commas(n)) }
     }
-    v.on_click(move act)
+    on_link(mut v, move to)
     body(mut v)
 }
 
-priv fn fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str, move act: Do) needs { Pictures } {
+priv fn fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str, move to: Link) needs { Pictures } {
     v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
         icon_in(mut v, sign, 16.0, l.muted, l.accent)
         let st = v.style(ui.Style { font: regular(14.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true })
         v.text("t", words, st)
     }
-    v.on_click(move act)
+    on_link(mut v, move to)
 }
 
 priv fn fact_count(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: u64, one: str, many: str, url: str) needs { Pictures } {
@@ -390,7 +393,7 @@ priv fn fact_count(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: u64, on
             say(mut v, if n == 1 { one } else { many }, regular(14.0), l.muted)
         }
     }
-    v.on_click(.Browse { url: url.clone() })
+    on_link(mut v, .Web { url: url.clone() })
 }
 
 /// Topics, in rows as full as they fit. Their widths come from their letters.
@@ -414,7 +417,7 @@ priv fn topics(a: App, l: Look, all: Vec<str>, mut v: ui.View<Do>) needs { Pictu
                         let ink = v.style(ui.Style { font: medium(12.0), color: .Some(l.accent), hover_color: .Some(rgb(0xFFFFFF)), inherit_hover: true })
                         v.text("t", t, ink)
                     }
-                    v.on_click(.Go { page: .Home { search: "topic:$t" } })
+                    on_link(mut v, .Both { act: .Go { page: .Home { search: "topic:$t" } }, url: "https://github.com/topics/${patch.encoded(t)}" })
                 }
             }
         }

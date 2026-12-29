@@ -4,11 +4,15 @@ namespace patch_gui
 pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.ThreadTab, mut v: ui.View<Do>) needs { Pictures } {
     let q = patch.Query.Thread { repo: repo.clone(), number }
     // A diff takes the whole width; everything else is read more easily in a column.
-    let full = if tab == .Files { a.w - 48.0 } else { a.full() }
-    v.col("thread", ui.Box { w: .Fixed(full), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
-        let .Some(t) = a.store.thread(repo, number) else { waiting(a, l, mut v, q, 10); return }
-        thread_title(l, full - 200.0, repo, t, mut v)
-        if t.pull is .Some(p) { thread_tabs(a, l, repo, t, p, tab, mut v) } else { rule(mut v, "r", l.border) }
+    let (full, align): (f32, ui.Align) = if tab == .Files { (a.w - 48.0, .Center) } else { (a.full(), .Start) }
+    v.col("thread", ui.Box { w: .Fixed(full), gap: 16.0, align, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+        // The title and tabs keep to the column on every tab, so they stay put from one to the next.
+        v.col("top", ui.Box { w: .Fixed(a.full()), gap: 16.0 }) { mut v =>
+            let .Some(t) = a.store.thread(repo, number) else { waiting(a, l, mut v, q, 10); return }
+            thread_title(l, a.full() - 200.0, repo, t, mut v)
+            if t.pull is .Some(p) { thread_tabs(a, l, repo, t, p, tab, mut v) } else { rule(mut v, "r", l.border) }
+        }
+        let .Some(t) = a.store.thread(repo, number) else { return }
         match tab {
             .Talk => {
                 v.row("cols", ui.Box { gap: 24.0, align: .Start }) { mut v =>
@@ -46,7 +50,7 @@ priv fn thread_title(l: Look, room: f32, repo: patch.RepoId, t: patch.Thread, mu
         let font = ui.Font { line_height: 40.0, trim_line_height: false, ..bold(30.0) }
         let st = v.style(ui.Style { font, color: .Some(l.fg) })
         if !code_title(mut v, l, "t", "${t.title} #${t.number}", bold(30.0), l.fg, room, .None) { v.text_box("t", "${t.title} #${t.number}", .Fill, .Hug, st) } else { v.space() }
-        button(mut v, l, "reply", .Some(.LinkExternal), "Reply on GitHub", .None, .Plain, .Browse { url: "https://github.com/${repo.slug()}/issues/${t.number}" })
+        button(mut v, l, "reply", .Some(.LinkExternal), "Reply on GitHub", .None, .Plain, .Link { to: .Web { url: "https://github.com/${repo.slug()}/issues/${t.number}" } })
     }
     v.row("state", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         state_pill(mut v, l, t.state, t.pull is .Some(_))
@@ -66,14 +70,14 @@ priv fn thread_title(l: Look, room: f32, repo: patch.RepoId, t: patch.Thread, mu
     }
 }
 
-/// A branch's name on blue, which copies it.
+/// A branch's name on blue: a button that copies `copy`, or without one a link to the branch.
 pub fn branch(mut v: ui.View<Do>, l: Look, key: str, name: str, repo: patch.RepoId, copy: str) needs { Pictures } {
     let st = v.style(ui.Style { bg: .Some(l.accent_tint), radius: 6.0 })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
         let ink = v.style(ui.Style { font: mono(12.0), color: .Some(l.accent) })
         v.text_box("n", name, .Hug, .Fixed(17.0), ink)
     }
-    if copy.is_empty() { v.on_click(.Go { page: .Code { repo: repo.clone(), rev: name.clone(), path: "" } }) } else { v.on_click(.Copy { text: copy.clone() }) }
+    if copy.is_empty() { on_link(mut v, .Page { page: .Code { repo: repo.clone(), rev: name.clone(), path: "" } }) } else { on_act(mut v, .Copy { text: copy.clone() }) }
 }
 
 priv fn thread_tabs(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, at: patch.ThreadTab, mut v: ui.View<Do>) needs { Pictures } {
@@ -84,7 +88,7 @@ priv fn thread_tabs(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: pat
                 ("Conversation", Icon.CommentDiscussion, t.comments, patch.ThreadTab.Talk), ("Commits", Icon.GitCommit, p.commits, patch.ThreadTab.Commits),
                 ("Checks", Icon.Checklist, checks, patch.ThreadTab.Checks), ("Files changed", Icon.FileDiff, p.files, patch.ThreadTab.Files),
             ] {
-                tab(mut v, l, x.0, x.1, x.2, x.3 == at, .Go { page: .Thread { repo: repo.clone(), number: t.number, tab: x.3 } })
+                tab(mut v, l, x.0, x.1, x.2, x.3 == at, .Page { page: .Thread { repo: repo.clone(), number: t.number, tab: x.3 } })
             }
             v.space()
             v.col("st", ui.Box { w: .Hug, h: .Fixed(48.0), justify: .Center }) { mut v => stat(l, p.additions, p.deletions, true, mut v) }
@@ -161,7 +165,7 @@ priv fn comment_box(a: App, l: Look, key: str, c: patch.Comment, verb: str, mut 
         avatar(mut v, l, "p", c.by, 40.0)
         v.col("box", ui.Box { style: frame(mut v, l) }) { mut v =>
             v.row("head", ui.Box { h: .Fixed(38.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-                link(mut v, "n", c.by.login, bold(14.0), l.fg, l.accent, .Hug, .Browse { url: "https://github.com/${c.by.login}" })
+                link(mut v, "n", c.by.login, bold(14.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${c.by.login}" })
                 say(mut v, "$verb ${patch.when(c.at, l.now)}", regular(14.0), l.muted)
                 v.space()
                 if !c.role.is_empty() { outline_pill(mut v, "role", c.role, l.muted, l.border) }
@@ -263,7 +267,7 @@ priv fn talk_head(l: Look, k: u64, t: patch.ReviewThread, open: bool, mut v: ui.
         if t.is_resolved { outline_pill(mut v, "done", "Resolved", l.muted, l.border) }
         if !open { say(mut v, patch.plural(t.comments.len(), "comment", "comments"), regular(12.0), l.muted) }
     }
-    v.on_click(.Flip { key: "talk/$k" })
+    on_act(mut v, .Flip { key: "talk/$k" })
 }
 
 priv fn commit_event(l: Look, repo: patch.RepoId, i: u64, c: patch.Commit, mut v: ui.View<Do>) needs { Pictures } {
@@ -272,12 +276,12 @@ priv fn commit_event(l: Look, repo: patch.RepoId, i: u64, c: patch.Commit, mut v
         v.row("dot", ui.Box { w: .Fixed(16.0), h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { bg: .Some(l.canvas) }) }) { mut v => icon(mut v, .GitCommit, 16.0, l.muted) }
         v.spacer("g", .Fixed(12.0), .Hug)
         avatar(mut v, l, "p", c.author, 20.0)
-        link(mut v, "t", c.title, regular(14.0), l.muted, l.accent, .Fill, .Go { page: to.clone() })
+        link(mut v, "t", c.title, regular(14.0), l.muted, l.accent, .Fill, .Page { page: to.clone() })
         if c.check != .None {
             let (sign, ink) = check_sign(l, c.check)
             icon(mut v, sign, 14.0, ink)
         }
-        link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.muted, l.accent, .Hug, .Go { page: to })
+        link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.muted, l.accent, .Hug, .Page { page: to })
     }
 }
 
@@ -299,7 +303,7 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, number: u64, state: patch
                 let (sign, ink, title): (Icon, ui.Color, str) = if bad > 0 { (.XCircleFill, l.danger, "Some checks were not successful") } else if live > 0 { (.DotFill, l.warn, "Some checks haven’t completed yet") } else { (.CheckCircleFill, l.success, "All checks have passed") }
                 rule(mut v, "r1", l.border)
                 merge_row(mut v, l, "c", sign, ink, title, patch.checks_words(good, bad, live, other))
-                v.on_click(.Go { page: .Thread { repo: repo.clone(), number, tab: .Checks } })
+                on_link(mut v, .Page { page: .Thread { repo: repo.clone(), number, tab: .Checks } })
             }
             rule(mut v, "r2", l.border)
             match p.mergeable {
@@ -374,7 +378,7 @@ priv fn thread_side(l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View
             v.row("d${x.number}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 let (sign, ink) = ticket_sign(l, x.state, x.is_pull)
                 icon(mut v, sign, 16.0, ink)
-                link(mut v, "t", "${x.title} #${x.number}", regular(12.0), l.fg, l.accent, .Fill, .Go { page: .Thread { repo: repo.clone(), number: x.number, tab: .Talk } })
+                link(mut v, "t", "${x.title} #${x.number}", regular(12.0), l.fg, l.accent, .Fill, .Page { page: .Thread { repo: repo.clone(), number: x.number, tab: .Talk } })
             }
         }
     }
@@ -387,7 +391,7 @@ priv fn thread_side(l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View
 
 priv fn person(mut v: ui.View<Do>, l: Look, who: patch.Actor) needs { Pictures } {
     avatar(mut v, l, "p", who, 20.0)
-    link(mut v, "n", who.login, bold(12.0), l.fg, l.accent, .Hug, .Browse { url: "https://github.com/${who.login}" })
+    link(mut v, "n", who.login, bold(12.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${who.login}" })
 }
 
 priv fn side_part(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
@@ -423,7 +427,7 @@ priv fn checks(a: App, l: Look, repo: patch.RepoId, number: u64, mut v: ui.View<
                     if c.ended > c.started && c.started > 0 { say(mut v, patch.duration(c.ended - c.started), regular(12.0), l.muted) }
                     icon(mut v, if c.run != 0 { .ChevronRight } else { .LinkExternal }, 16.0, l.muted)
                 }
-                v.on_click(if c.run != 0 { Do.Go { page: .Run { repo: repo.clone(), id: c.run, job: c.job } } } else { Do.Browse { url: c.url.clone() } })
+                on_link(mut v, if c.run != 0 { Link.Page { page: .Run { repo: repo.clone(), id: c.run, job: c.job } } } else { Link.Web { url: c.url.clone() } })
             }
         }
     }

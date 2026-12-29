@@ -142,6 +142,7 @@ priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query
             },
             { _, s, mut v => provide { Pictures.Loaded(s.pictures, wishes) } { draw(s, mut v) } },
             { mut s, move act, mut _c => s.act(move act) })
+        point(mut r)
         let changed = !named
         named = true
         while move (news.try_recv()) is .Ok(v) { a.update = v; changed = true }
@@ -207,6 +208,15 @@ priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, y: f32) {
         let by = std.num.min(y, most) - lw.session.scene.eph.scroll_of(id)
         if lw.session.scene.eph.scroll_by(id, by, most, now_ns) { lw.session.scene.scroll_moved = true }
         lw.session.scene.invalidate()
+        r.restore_slot(ix, move lw)
+    }
+}
+
+/// Gives the pointer the shape for what is under it.
+priv fn point(mut r: ui.app.Runner<ui.app.Main, Do>) needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    if move (r.take_slot(ix)) is .Some(lw) {
+        let _ = lw.sh.set_cursor(cursor_on(lw.session.scene))
         r.restore_slot(ix, move lw)
     }
 }

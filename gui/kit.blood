@@ -100,19 +100,19 @@ pub fn line(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.Color
 
 pub fn line_box(f: ui.Font) -> f32 { std.f32.round(f.size_pt * 1.43) }
 
-/// A line that goes somewhere.
-pub fn link(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.Color, hover: ui.Color, w: ui.Sizing, move to: Do) needs { Pictures } {
+/// A line that is a link.
+pub fn link(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.Color, hover: ui.Color, w: ui.Sizing, move to: Link) needs { Pictures } {
     let parts = emoji_parts(s)
     let has_emoji = parts.len() > 1 || parts[0].1
     // Pieces light up together, when the pointer is on any of them.
     let st = v.style(ui.Style { font, color: .Some(color), hover_color: .Some(hover), inherit_hover: has_emoji })
     if has_emoji { mixed(mut v, key, parts, font, st, w) } else { v.text_box(key, s, w, .Fixed(line_box(font)), st) }
-    v.on_click(move to)
+    on_link(mut v, move to)
 }
 
 /// A title with its `code` parts set as code, on one line. False, with nothing drawn, when it has
-/// none or wouldn't fit in `room`: then it is drawn as plain text.
-pub fn code_title(mut v: ui.View<Do>, l: Look, key: str, title: str, font: ui.Font, hover: ui.Color, room: f32, act: Option<Do>) -> bool needs { Pictures } {
+/// none or wouldn't fit in `room`: then it is drawn as plain text. It is a link when it has a `to`.
+pub fn code_title(mut v: ui.View<Do>, l: Look, key: str, title: str, font: ui.Font, hover: ui.Color, room: f32, move to: Option<Link>) -> bool needs { Pictures } {
     let parts = title.split("`")
     if parts.len() < 3 || parts.len() % 2 == 0 { return false }
     let small = mono(std.f32.round(font.size_pt * 0.85))
@@ -129,14 +129,14 @@ pub fn code_title(mut v: ui.View<Do>, l: Look, key: str, title: str, font: ui.Fo
             v.row("c$i", ui.Box { w: .Hug, h: .Fixed(std.f32.round(small.size_pt * 1.55)), align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: box }) { mut v => v.text("t", parts[i], code) }
         }
     }
-    if act is .Some(to) { v.on_click(to.clone()) }
+    if move to is .Some(x) { on_link(mut v, move x) }
     true
 }
 
 @derive(Copy, Eq)
 pub enum ButtonKind { Plain, Primary, Ghost, Small }
 
-pub fn button(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, label: str, tail: Option<Icon>, kind: ButtonKind, move act: Do) needs { Pictures } {
+pub fn button(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, label: str, tail: Option<Icon>, kind: ButtonKind, move press: Press) needs { Pictures } {
     let (bg, hover, ink, edge) = match kind {
         .Primary => (l.success_fill, if l.dark { rgb(0x29903B) } else { rgb(0x1C8139) }, rgb(0xFFFFFF), tint(0x1F2328, 0.15))
         .Ghost => (ui.Color.clear(), l.hover, l.muted, ui.Color.clear())
@@ -153,7 +153,7 @@ pub fn button(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, label: 
         if !label.is_empty() { say(mut v, label, medium(if kind == .Small { 12.0 } else { 14.0 }), ink) }
         if tail is .Some(i) { icon(mut v, i, 16.0, sign_ink) }
     }
-    v.on_click(move act)
+    on_press(mut v, move press)
     if label.is_empty() { v.describe_click_label(key) }
 }
 

@@ -125,17 +125,6 @@ pub fn path_in(html: str) -> Option<str> {
     attr(attrs, "data-path")
 }
 
-/// Whether an address starts with `https:`, `data:` or the like.
-priv fn has_scheme(url: str) -> bool {
-    for i in 0..url.len() {
-        let c = url.byte(i)
-        if c == ':' { return i > 0 }
-        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
-        if !letter && (i == 0 || !(c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.')) { return false }
-    }
-    false
-}
-
 /// Plain paragraphs, for text that isn't HTML.
 pub fn Doc.from_text(src: str) -> Doc {
     let text: Vec<Inline> = []
