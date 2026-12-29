@@ -28,10 +28,9 @@ grep -q "\"$version\"" core/version.blood
 
 build() { # target folder [suffix]
   mkdir -p "$2"
-  blood build patch_gui.main --release ${1:+--target "$1"} -o "$2/patch-gui${3:-}" &
-  local gui=$!
+  # One after the other: two first builds at once trip over Blood's lock on macOS.
+  blood build patch_gui.main --release ${1:+--target "$1"} -o "$2/patch-gui${3:-}"
   blood build patch_tui.main --release ${1:+--target "$1"} -o "$2/patch-tui${3:-}"
-  wait "$gui"
   rm -f "$2"/*.lock
 }
 

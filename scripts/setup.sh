@@ -34,7 +34,7 @@ else
   get "https://github.com/anomalyco/blood/releases/download/v$version/$file" "$work/$file" "$sum"
   mkdir -p "$to"
   case "$file" in
-    *.zip) unzip -q "$work/$file" -d "$to" ;;
+    *.zip) /c/Windows/System32/tar.exe -xf "$(cygpath -w "$work/$file")" -C "$(cygpath -w "$to")" ;; # Git Bash has no unzip
     *) tar -xzf "$work/$file" -C "$to" ;;
   esac
 fi
