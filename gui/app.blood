@@ -93,6 +93,7 @@ pub struct App {
     pub update: patch.UpdateStatus
     /// When the last look for a new version ended, in seconds since 1970. 0 before that.
     pub update_checked: i64
+    pub restart_failed: bool
     pub adv: f32
     pub chores: Vec<Chore>
     /// Counts the pages visited, so each has its own scroll position.
@@ -108,7 +109,7 @@ pub fn App.new(page: patch.Page, dark: bool, now: i64) -> App {
     let a = App {
         store: patch.Store.new(), page: page.clone(), back: [], forward: [], dark, now, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
-        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, adv: 7.2, chores: [], visit: 0, copied: "",
+        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, adv: 7.2, chores: [], visit: 0, copied: "",
     }
     a.ask()
     a
@@ -228,9 +229,13 @@ pub fn App.act(mut a: App, move act: Do) {
         .Poll => { if a.page.live() is .Some(q) { a.store.refresh([q]) } }
         .CheckUpdate => if !a.update.is_busy() {
             a.update = .Checking { manual: true }
+            a.restart_failed = false
             a.chores.push(.CheckUpdate)
         }
-        .Restart => if a.update is .Ready { .. } { a.chores.push(.Restart) }
+        .Restart => if a.update is .Ready { .. } {
+            a.restart_failed = false
+            a.chores.push(.Restart)
+        }
     }
 }
 

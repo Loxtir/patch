@@ -144,7 +144,10 @@ priv fn app_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
             .Installing { version } => update_line(mut v, l, .Download, l.muted, "Installing $version…", l.muted, "")
             .UpToDate { .. } => update_line(mut v, l, .CheckCircleFill, l.success, "Up to date", l.fg, if a.update_checked > 0 { "Checked ${patch.when(a.update_checked, l.now)}" } else { "" })
             .Dev { latest } => update_line(mut v, l, .Code, l.muted, "Development build", l.fg, if latest.is_empty() { "" } else { "Latest release: $latest" })
-            .Ready { version } => button(mut v, l, "restart", .Some(.Download), "Restart to update to $version", .None, .SmallPrimary, .Plain { act: .Restart })
+            .Ready { version } => {
+                if a.restart_failed { update_line(mut v, l, .Alert, l.warn, "Couldn't restart Patch", l.fg, "Quit and reopen to use $version") }
+                button(mut v, l, "restart", .Some(.Download), "Restart to update to $version", .None, .SmallPrimary, .Plain { act: .Restart })
+            }
             .Failed { why } => update_line(mut v, l, .Alert, l.warn, why, l.fg, "")
         }
         match a.update {

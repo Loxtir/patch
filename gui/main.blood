@@ -197,7 +197,7 @@ priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query
                 .CheckUpdate => { let _ = ask_update.try_send(()) }
                 // A second click may be waiting too, and one new copy is enough.
                 .Restart => if going {
-                    if patch.relaunch(a.page.url()) { going = false } else { a.update = .Failed { why: "Couldn't restart Patch" }; changed = true }
+                    if patch.relaunch(a.page.url()) { going = false } else { a.restart_failed = true; changed = true }
                 }
                 .Top { offset } => { scroll_to(mut r, a.visit, offset); changed = true }
             }

@@ -40,6 +40,7 @@ pub shareable service Releases {
 /// certificates are the system's.
 pub layer Releases.Website(move site: str): Releases needs { std.sys.Process } {
     fn newest() -> Option<str> {
+        if !is_valid_site(site) { return .None }
         let cmd = std.sys.command("curl")
         for a in ["-fsSL", "--max-time", "20", "$site/releases/version.txt"] { std.sys.arg(mut cmd, a) }
         cmd.timeout_ns = 30_000_000_000
@@ -50,15 +51,30 @@ pub layer Releases.Website(move site: str): Releases needs { std.sys.Process } {
         .Some(v)
     }
     fn install() -> bool {
+        if !is_valid_site(site) { return false }
         let cmd = if std.os.windows() { std.sys.command("powershell") } else { std.sys.command("sh") }
         if std.os.windows() {
             for a in ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "& ([scriptblock]::Create((irm '$site/install.ps1'))) -Update"] { std.sys.arg(mut cmd, a) }
         } else {
-            for a in ["-c", "curl -fsSL \"$$0/install.sh\" | sh -s -- --update", site.clone()] { std.sys.arg(mut cmd, a) }
+            for a in ["-c", "set -eu; f=\"$$(mktemp)\"; trap 'rm -f \"$$f\"' EXIT; curl -fsSL --max-time 60 \"$$0/install.sh\" -o \"$$f\" && sh \"$$f\" --update", site.clone()] { std.sys.arg(mut cmd, a) }
         }
         cmd.timeout_ns = 600_000_000_000
         (try std.sys.run_bytes(cmd, 0)) is .Ok(out) && out.status is .Code(0)
     }
+}
+
+/// Whether `site` is a plain `http://` or `https://` base URL safe to pass to `curl` / PowerShell.
+pub fn is_valid_site(site: str) -> bool {
+    if !site.starts_with("https://") && !site.starts_with("http://") { return false }
+    let start: u64 = if site.starts_with("https://") { 8 } else { 7 }
+    if site.len() <= start { return false }
+    for i in start..site.len() {
+        let b = site.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '-' || b == '_' || b == ':' || b == '/'
+        if !ok { return false }
+    }
+    true
 }
 
 /// One worker: looks for a new version now, every few hours, and whenever something comes in on
@@ -81,7 +97,12 @@ pub fn watch_releases(version: str, ask: std.sync.Channel<()>, news: std.sync.Ch
             // Whoever asked in the meantime has this answer too. After `end` is sent it would be too
             // late: the next click could be among what is dropped.
             while ask.try_recv() is .Ok(_) { manual = true }
-            let _ = news.send(if end == .Idle && manual { UpdateStatus.Failed { why: "Couldn't check for updates" } } else { move end })
+            let out: UpdateStatus = match move end {
+                .Idle => if manual { .Failed { why: "Couldn't check for updates" } } else { .Idle }
+                .Failed { why } => if manual { .Failed { why } } else { .Idle }
+                other => move other
+            }
+            let _ = news.send(move out)
         }
         match ask.recv_timeout(UPDATE_EVERY_S * 1_000_000_000) {
             .Ok(_) => { manual = true; due = true }

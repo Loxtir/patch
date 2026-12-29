@@ -33,7 +33,16 @@ fn told(version: str, newest: str, installs: bool, asks: u64) -> Vec<patch.Updat
 test "an installed copy checks by itself as it starts" {
     assert told("0.1.2", "0.1.2", true, 0) == [patch.UpdateStatus.Checking { manual: false }, .UpToDate { latest: "0.1.2" }]
     assert told("0.1.2", "0.1.3", true, 0) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.3" }, .Ready { version: "0.1.3" }]
-    assert told("0.1.2", "0.1.3", false, 0) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.3" }, .Failed { why: "Update couldn't be installed" }]
+    assert told("0.1.2", "0.1.3", false, 0) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.3" }, .Idle]
+    assert told("0.1.2", "0.1.3", false, 1) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.3" }, .Failed { why: "Update couldn't be installed" }]
+}
+
+test "only safe update site URLs are accepted" {
+    assert patch.is_valid_site("https://patch.smr.gg")
+    assert patch.is_valid_site("http://127.0.0.1:8080/preview")
+    assert !patch.is_valid_site("")
+    assert !patch.is_valid_site("https://patch.smr.gg/'$(id)")
+    assert !patch.is_valid_site("file:///etc/passwd")
 }
 
 test "only someone who asked hears that a check failed" {
