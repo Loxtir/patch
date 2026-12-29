@@ -5,3 +5,86 @@ test "versions compare by number" {
     assert !patch.is_newer("0.1.9", "0.1.9") && !patch.is_newer("0.1.8", "0.1.9")
     assert !patch.is_newer("<html>", "0.1.9") && !patch.is_newer("0.2", "0.1.9") && !patch.is_newer("0.2.0", "dev")
 }
+
+test "what an update's status says of itself" {
+    let busy: Vec<patch.UpdateStatus> = [.Checking { manual: true }, .Checking { manual: false }, .Installing { version: "0.1.2" }]
+    let still: Vec<patch.UpdateStatus> = [.Idle, .UpToDate { latest: "0.1.2" }, .Dev { latest: "" }, .Ready { version: "0.1.2" }, .Failed { why: "x" }]
+    for u in busy { assert u.is_busy() && u.ready_version().is_empty() }
+    for u in still { assert !u.is_busy() && u.ready_version() == (if u is .Ready { .. } { "0.1.2" } else { "" }) }
+}
+
+/// A website whose newest version is `newest`: none when it is out of reach.
+layer Shelf(move newest_: str, installs: bool): patch.Releases {
+    fn newest() -> Option<str> { if newest_.is_empty() { .None } else { .Some(newest_.clone()) } }
+    fn install() -> bool { installs }
+}
+
+/// What the worker of a copy at `version` says when `asks` clicks are waiting for it as it starts.
+fn told(version: str, newest: str, installs: bool, asks: u64) -> Vec<patch.UpdateStatus> {
+    let ask = std.sync.Channel.new<()>(4)
+    let news = std.sync.Channel.new<patch.UpdateStatus>(0)
+    for _ in 0..asks { let _ = ask.try_send(()) }
+    ask.close()
+    provide { Shelf(newest.clone(), installs) } { patch.watch_releases(version, ask, news) }
+    std.sync.Channel.release(move ask)
+    std.sync.Channel.into_vec(move news)
+}
+
+test "an installed copy checks by itself as it starts" {
+    assert told("0.1.2", "0.1.2", true, 0) == [patch.UpdateStatus.Checking { manual: false }, .UpToDate { latest: "0.1.2" }]
+    assert told("0.1.2", "0.1.3", true, 0) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.3" }, .Ready { version: "0.1.3" }]
+    assert told("0.1.2", "0.1.3", false, 0) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.3" }, .Failed { why: "Update couldn't be installed" }]
+}
+
+test "only someone who asked hears that a check failed" {
+    assert told("0.1.2", "", true, 0) == [patch.UpdateStatus.Checking { manual: false }, .Idle]
+    // Asked while the first check ran: that check answers them, however often they asked.
+    assert told("0.1.2", "", true, 3) == [patch.UpdateStatus.Checking { manual: false }, .Failed { why: "Couldn't check for updates" }]
+}
+
+test "a build of one's own checks only when asked, and never installs" {
+    assert told("dev", "0.1.3", true, 0).len() == 0
+    assert told("dev", "0.1.3", true, 1) == [patch.UpdateStatus.Checking { manual: true }, .Dev { latest: "0.1.3" }]
+    assert told("dev", "", true, 1) == [patch.UpdateStatus.Checking { manual: true }, .Dev { latest: "" }]
+    // Clicks that come together get one check.
+    assert told("dev", "0.1.3", true, 4).len() == 2
+}
+
+/// This program is at `/opt/patch-gui`.
+layer Here: std.sys.Process needs { std.sys.Process } {
+    fn self_path() -> str fails { std.sys.IoError } { "/opt/patch-gui" }
+    ..
+}
+
+/// A disk with one thing on it.
+layer Holding(move at: str): std.sys.Fs needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } { path == at }
+    ..
+}
+
+/// What is started to open `url` again on a system that has `file`.
+fn words(os: std.os.Os, file: str, url: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let env = std.sys.EnvMap.from([("HOME", "/home/mona"), ("LOCALAPPDATA", "C:\\Local")]) catch { _ => std.sys.EnvMap.empty() }
+    provide { Holding(file.clone()), std.sys.Env.Fixed(move env), Here } { std.text.join(patch.relaunch_words(os, url), " ") }
+}
+
+test "restarting opens the installed app where the person was" {
+    provide { std.sys.Process.Test, std.sys.MemFs() } {
+        let url = "https://github.com/cli/cli/issues/12"
+        assert words(.Linux, "/home/mona/.local/bin/patch-gui", url) == "/home/mona/.local/bin/patch-gui $url"
+        assert words(.Linux, "", url) == "/opt/patch-gui $url"
+        assert words(.MacOs, "/home/mona/Applications/Patch.app", url) == "open -n /home/mona/Applications/Patch.app --args $url"
+        assert words(.MacOs, "/home/mona/Applications/Patch.app", "") == "open -n /home/mona/Applications/Patch.app"
+        assert words(.MacOs, "", url) == "/opt/patch-gui $url"
+        assert words(.Windows, "C:\\Local\\Programs\\Patch\\patch-gui.exe", url) == "C:\\Local\\Programs\\Patch\\patch-gui.exe $url"
+        assert words(.Windows, "", url) == "/opt/patch-gui $url"
+    }
+}
+
+test "only a page of github.com is handed to the new copy" {
+    provide { std.sys.Process.Test, std.sys.MemFs() } {
+        for url in ["", "https://github.com", "https://github.com/", "https://github.com.evil.example/a/b", "http://github.com/a/b", "--shot", "https://github.com/a/b --shot"] {
+            assert words(.Linux, "", url) == "/opt/patch-gui"
+        }
+    }
+}

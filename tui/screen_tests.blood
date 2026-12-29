@@ -109,3 +109,16 @@ test "moving scrolls through what can't be opened" {
     for _ in 0..40 { p.up(10) }
     assert p.top == 0
 }
+
+test "the bar says when a new version is ready, and only then" {
+    let s = on_commit()
+    let a = app(100, 12)
+    for u in [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.9" }, .UpToDate { latest: "0.1.9" }, .Failed { why: "x" }] {
+        s.update = u.clone()
+        show(mut a, mut s)
+        assert !a.contains("0.1.9") && !a.contains("Restart")
+    }
+    s.update = .Ready { version: "0.1.9" }
+    show(mut a, mut s)
+    assert a.contains("Restart to use version 0.1.9")
+}

@@ -60,6 +60,9 @@ pub fn goto_w(room: f32) -> f32 { std.num.clamp(room - 436.0, 120.0, 300.0) }
 pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Pictures } {
     let (h, left) = top_bar_chrome(macos)
     let room = v.width() - left
+    // The way to restart keeps its whole width, which the search field gives up.
+    let restart = if room >= 800.0 && a.update is .Ready { version } { "Restart to use $version" } else { "" }
+    let restart_w: f32 = if restart.is_empty() { 0.0 } else { std.f32.ceil(v.measure_text(restart, medium(12.0))) + 20.0 }
     let bg = v.style(ui.Style { bg: .Some(l.inset) })
     let pad = ui.Insets { left, right: 16.0, top: 0.0, bottom: 0.0, specified: true }
     v.row("top", ui.Box { h: .Fixed(h), gap: 8.0, align: .Center, pad, style: bg }) { mut v =>
@@ -78,14 +81,88 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
         v.space()
         // Narrower than this, they would squeeze out the page's name.
         if room >= 800.0 {
-            if !a.update.is_empty() { line(mut v, "update", "Restart to use version ${a.update}", regular(12.0), l.success, .Hug) }
+            match a.update {
+                .Ready { .. } => v.row("update", ui.Box { w: .Fixed(restart_w), h: .Fixed(28.0), justify: .End }) { mut v =>
+                    button(mut v, l, "restart", .None, restart, .None, .SmallPrimary, .Plain { act: .Restart })
+                }
+                .Installing { version } => line(mut v, "update", "Installing $version…", regular(12.0), l.muted, .Hug)
+                // Nobody waits for the checks that run by themselves.
+                .Checking { manual: true } => line(mut v, "update", "Checking for updates…", regular(12.0), l.muted, .Hug)
+                _ => {}
+            }
             if a.store.flying > 0 { line(mut v, "loading", "Loading…", regular(12.0), l.muted, .Hug) }
         }
-        search_field(mut v, l, "goto", "Search or jump to…", a.go_words, goto_w(room), .GoTo)
+        search_field(mut v, l, "goto", "Search or jump to…", a.go_words, goto_w(room - restart_w), .GoTo)
         round_button(mut v, l, "Refresh", .Sync, true, .Plain { act: .Refresh })
         round_button(mut v, l, "Open on github.com", .LinkExternal, true, .Link { to: .Web { url: page_url(a) } })
         round_button(mut v, l, "Theme", if a.dark { .Sun } else { .Moon }, true, .Plain { act: .Theme })
-        if a.store.look(.Me) is .Some(.Me { me }) { avatar(mut v, l, "me", me, 32.0) }
+        account(a, l, mut v)
+    }
+}
+
+/// Whoever is signed in. It opens the app's own menu, also before anyone is.
+priv fn account(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+    // A width of its own: a menu would stretch one that hugs, and push the rest of the bar aside.
+    v.col("me", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .End }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+        v.stack("open", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: st }) { mut v =>
+            if a.store.look(.Me) is .Some(.Me { me }) { avatar(mut v, l, "pic", me, 32.0) } else {
+                v.row("pic", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v => icon(mut v, .Person, 16.0, l.muted) }
+            }
+            if a.update is .Ready { .. } {
+                let dot = v.style(ui.Style { bg: .Some(l.success_fill), border: .Some(l.inset), border_w: 1.5, radius: 5.5 })
+                v.col("news", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 21.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), style: dot })
+                }
+            }
+        }
+        on_act(mut v, .Pop { menu: .App })
+        v.describe_click_label("Account and updates")
+        if a.menu == .App { app_menu(a, l, mut v) }
+    }
+}
+
+/// Who is signed in, which version this is, and its updates.
+priv fn app_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+    let st = menu_style(mut v, l)
+    v.col("app_menu", ui.Box { w: .Fixed(260.0), gap: 12.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        v.row("who", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let name = "Patch"
+            if a.store.look(.Me) is .Some(.Me { me }) {
+                avatar(mut v, l, "pic", me, 32.0)
+                name = me.login.clone()
+            }
+            v.col("names", ui.Box {}) { mut v =>
+                line(mut v, "name", name, bold(14.0), l.fg, .Fill)
+                line(mut v, "version", "Patch ${patch.VERSION}", regular(12.0), l.muted, .Fill)
+            }
+        }
+        rule(mut v, "r", l.soft)
+        match a.update {
+            .Idle => {}
+            .Checking { .. } => update_line(mut v, l, .Sync, l.muted, "Checking for updates…", l.muted, "")
+            .Installing { version } => update_line(mut v, l, .Download, l.muted, "Installing $version…", l.muted, "")
+            .UpToDate { .. } => update_line(mut v, l, .CheckCircleFill, l.success, "Up to date", l.fg, if a.update_checked > 0 { "Checked ${patch.when(a.update_checked, l.now)}" } else { "" })
+            .Dev { latest } => update_line(mut v, l, .Code, l.muted, "Development build", l.fg, if latest.is_empty() { "" } else { "Latest release: $latest" })
+            .Ready { version } => button(mut v, l, "restart", .Some(.Download), "Restart to update to $version", .None, .SmallPrimary, .Plain { act: .Restart })
+            .Failed { why } => update_line(mut v, l, .Alert, l.warn, why, l.fg, "")
+        }
+        match a.update {
+            .Idle | .UpToDate { .. } | .Dev { .. } => button(mut v, l, "check", .Some(.Sync), "Check for updates", .None, .Plain, .Plain { act: .CheckUpdate })
+            .Failed { .. } => button(mut v, l, "check", .Some(.Sync), "Try again", .None, .Plain, .Plain { act: .CheckUpdate })
+            _ => {}
+        }
+    }
+}
+
+/// How updating stands, with something smaller under it.
+priv fn update_line(mut v: ui.View<Do>, l: Look, sign: Icon, sign_ink: ui.Color, words: str, ink: ui.Color, about: str) needs { Pictures } {
+    v.row("status", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, sign, 16.0, sign_ink) }
+        v.col("words", ui.Box {}) { mut v =>
+            line(mut v, "words", words, regular(14.0), ink, .Fill)
+            if !about.is_empty() { line(mut v, "about", about, regular(12.0), l.muted, .Fill) }
+        }
     }
 }
 

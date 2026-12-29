@@ -31,16 +31,19 @@ pub enum Do {
     Tick
     /// Something on the page is still running: ask how it stands now.
     Poll
+    CheckUpdate
+    /// Open the version that was just installed, in place of this one.
+    Restart
 }
 
 @derive(Copy, Eq)
-pub enum Menu { None, Refs, Clone, State }
+pub enum Menu { None, Refs, Clone, State, App }
 
 @derive(Copy, Eq)
 pub enum Field { GoTo, Ref, File, Search }
 
 /// Something only the main loop can do.
-pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, KeepTheme { dark: bool } }
+pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, KeepTheme { dark: bool }, CheckUpdate, Restart }
 
 /// Where each line of a long text starts, in rows, when lines wrap at `cols` columns. One more
 /// entry than there are lines: the last is the total.
@@ -87,8 +90,9 @@ pub struct App {
     pub laid: Map<str, Laid>
     pub rows: Map<str, Rows>
     pub pictures: Map<str, Picture>
-    /// The version that opens next time, once an update is installed.
-    pub update: str
+    pub update: patch.UpdateStatus
+    /// When the last look for a new version ended, in seconds since 1970. 0 before that.
+    pub update_checked: i64
     pub adv: f32
     pub chores: Vec<Chore>
     /// Counts the pages visited, so each has its own scroll position.
@@ -104,7 +108,7 @@ pub fn App.new(page: patch.Page, dark: bool, now: i64) -> App {
     let a = App {
         store: patch.Store.new(), page: page.clone(), back: [], forward: [], dark, now, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
-        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: "", adv: 7.2, chores: [], visit: 0, copied: "",
+        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, adv: 7.2, chores: [], visit: 0, copied: "",
     }
     a.ask()
     a
@@ -222,6 +226,11 @@ pub fn App.act(mut a: App, move act: Do) {
         .Sized { w, h } => { a.w = w; a.h = h }
         .Tick => {}
         .Poll => { if a.page.live() is .Some(q) { a.store.refresh([q]) } }
+        .CheckUpdate => if !a.update.is_busy() {
+            a.update = .Checking { manual: true }
+            a.chores.push(.CheckUpdate)
+        }
+        .Restart => if a.update is .Ready { .. } { a.chores.push(.Restart) }
     }
 }
 
@@ -276,6 +285,12 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
     }
     a.store.land(move l)
     a.ask()
+}
+
+/// Takes what the worker that looks for updates says.
+pub fn App.hear(mut a: App, move u: patch.UpdateStatus) {
+    if u is .UpToDate { .. } | .Dev { .. } | .Ready { .. } { a.update_checked = a.now }
+    a.update = u
 }
 
 /// Whether something on the page is still running.

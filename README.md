@@ -46,7 +46,8 @@ scripts/build.sh 0.1.0 out                         # release builds, packed for 
 [apps.yml](.github/workflows/apps.yml) checks and tests every push that touches the apps. On `main` it also builds
 them for macOS, Windows and Linux, tries the installers on each, makes a GitHub release and puts the website up with
 it. The version is `0.1.<run number>`. Installed copies look for a new version when they start and every six hours,
-install it, and have it the next time they open.
+install it, and have it the next time they open. In the desktop app, the account's menu checks on demand and restarts
+into a version that is ready.
 
 A branch named `preview/…` gets the same on its own preview site, to try before it is merged. Its apps update from
 `patch.smr.gg`, so they move to the next release of `main`.
