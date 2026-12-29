@@ -1,0 +1,33 @@
+namespace patch.diffs_tests
+
+const PATCH: str = "@@ -1,4 +1,4 @@ fn main() {\n fn a() {\n-    let x = 1\n+    let x = 23\n }\n-old\n+new line\n\\ No newline at end of file"
+
+test "a patch becomes numbered rows" {
+    let rows = patch.read_patch(PATCH, "a.rs")
+    assert rows.len() == 8
+    assert rows[0].kind == .Hunk
+    assert rows[1].old == 1 && rows[1].new == 1
+    assert rows[2].kind == .Removed && rows[2].old == 2 && rows[2].new == 0
+    assert rows[3].kind == .Added && rows[3].new == 2
+    assert rows[3].text == "    let x = 23"
+    assert rows[3].tones.len() > 0
+    assert rows[7].kind == .NoNewline
+}
+
+test "the changed words stand out" {
+    let rows = patch.read_patch(PATCH, "a.rs")
+    assert rows[2].text[rows[2].from..rows[2].to] == "1"
+    assert rows[3].text[rows[3].from..rows[3].to] == "23"
+    // Lines with nothing in common aren't marked.
+    assert rows[5].from == rows[5].to
+    assert patch.differ("é", "è") == (0, 0, 0)
+}
+
+test "side by side pairs the changed lines" {
+    let rows = patch.read_patch("@@ -1,3 +1,2 @@\n-a\n-b\n+c\n d", "x")
+    let pairs = patch.side_by_side(rows)
+    assert pairs.len() == 4
+    assert pairs[1] == patch.Pair.Both { left: .Some(1), right: .Some(3) }
+    assert pairs[2] == patch.Pair.Both { left: .Some(2), right: .None }
+    assert pairs[3] == patch.Pair.Both { left: .Some(4), right: .Some(4) }
+}

@@ -1,0 +1,462 @@
+/// Every question the screens ask GitHub, and how each is asked and read.
+namespace patch
+
+pub enum Query {
+    Me
+    MyRepos
+    FindRepos { text: str }
+    Repo { repo: RepoId }
+    Contributors { repo: RepoId }
+    /// The first 100 branches and tags whose name holds `find`.
+    Refs { repo: RepoId, find: str }
+    /// `rev` is a branch, a tag or a commit; empty means the default branch.
+    Dir { repo: RepoId, rev: str, path: str }
+    /// The latest commit of a folder and of each of `names` in it. Big folders ask in parts.
+    Latest { repo: RepoId, rev: str, path: str, names: Vec<str>, part: u64 }
+    /// Every path in the repository.
+    Paths { repo: RepoId, rev: str }
+    /// A folder's README.
+    Readme { repo: RepoId, rev: str, path: str }
+    /// A Markdown file as a document.
+    Page { repo: RepoId, rev: str, path: str }
+    Blob { repo: RepoId, rev: str, path: str }
+    Commits { repo: RepoId, rev: str, path: str, page: u64 }
+    Commit { repo: RepoId, sha: str }
+    Releases { repo: RepoId, page: u64 }
+    /// Issues or pull requests that match a search, 25 to a page.
+    Tickets { repo: RepoId, pulls: bool, search: str, page: u64 }
+    Thread { repo: RepoId, number: u64 }
+    /// More of a thread's events. `after` is where they start.
+    Events { repo: RepoId, number: u64, after: str }
+    ReviewThreads { repo: RepoId, number: u64 }
+    PullFiles { repo: RepoId, number: u64, page: u64 }
+    PullCommits { repo: RepoId, number: u64 }
+    PullChecks { repo: RepoId, number: u64 }
+    Workflows { repo: RepoId }
+    /// `workflow` 0 means all of them.
+    Runs { repo: RepoId, workflow: u64, page: u64 }
+    Run { repo: RepoId, id: u64 }
+    Annotations { repo: RepoId, job: u64, name: str }
+    Log { repo: RepoId, job: u64 }
+    /// An avatar, or an image in a document.
+    Picture { url: str }
+}
+
+pub enum Answer {
+    Me { me: Actor }
+    Repos { repos: Vec<RepoCard> }
+    Repo { info: RepoInfo }
+    People { people: Vec<Actor>, total: u64 }
+    Refs { branches: Vec<str>, tags: Vec<str> }
+    Dir { entries: Vec<TreeEntry> }
+    /// `all` counts the commits up to here; `each` is parallel to the names asked for.
+    Latest { newest: Option<Commit>, all: u64, each: Vec<Option<Commit>> }
+    Paths { paths: Vec<str>, is_cut: bool }
+    Page { doc: Doc }
+    Blob { blob: Blob }
+    Commits { commits: Vec<Commit>, more: bool }
+    Commit { commit: Commit, files: Vec<FileDiff>, additions: u64, deletions: u64 }
+    Releases { releases: Vec<Release>, more: bool }
+    Tickets { tickets: Vec<Ticket>, total: u64, open: u64, closed: u64 }
+    Thread { thread: Thread }
+    Events { events: Vec<Event>, more: str }
+    ReviewThreads { threads: Vec<ReviewThread> }
+    Files { files: Vec<FileDiff> }
+    Checks { checks: Vec<CheckRun> }
+    Workflows { workflows: Vec<Workflow> }
+    Runs { runs: Vec<Run>, total: u64 }
+    Run { detail: RunDetail }
+    Annotations { notes: Vec<Annotation> }
+    Log { lines: Vec<LogLine> }
+    Picture { bytes: Vec<u8> }
+}
+
+/// Names the question; equal questions share an answer.
+pub fn Query.key(q: Query) -> str {
+    match q {
+        .Me => "me"
+        .MyRepos => "my-repos"
+        .FindRepos { text } => "find-repos $text"
+        .Repo { repo } => "repo ${repo.slug()}"
+        .Contributors { repo } => "contributors ${repo.slug()}"
+        .Refs { repo, find } => "refs ${repo.slug()} $find"
+        .Dir { repo, rev, path } => "dir ${repo.slug()} $rev:$path"
+        .Latest { repo, rev, path, part, .. } => "latest$part ${repo.slug()} $rev:$path"
+        .Paths { repo, rev } => "paths ${repo.slug()} $rev"
+        .Readme { repo, rev, path } => "readme ${repo.slug()} $rev:$path"
+        .Page { repo, rev, path } => "page ${repo.slug()} $rev:$path"
+        .Blob { repo, rev, path } => "blob ${repo.slug()} $rev:$path"
+        .Commits { repo, rev, path, page } => "commits$page ${repo.slug()} $rev:$path"
+        .Commit { repo, sha } => "commit ${repo.slug()} $sha"
+        .Releases { repo, page } => "releases$page ${repo.slug()}"
+        .Tickets { repo, pulls, search, page } => "tickets$page ${repo.slug()} $pulls $search"
+        .Thread { repo, number } => "thread ${repo.slug()} $number"
+        .Events { repo, number, after } => "events ${repo.slug()} $number $after"
+        .ReviewThreads { repo, number } => "review-threads ${repo.slug()} $number"
+        .PullFiles { repo, number, page } => "files$page ${repo.slug()} $number"
+        .PullCommits { repo, number } => "pull-commits ${repo.slug()} $number"
+        .PullChecks { repo, number } => "checks ${repo.slug()} $number"
+        .Workflows { repo } => "workflows ${repo.slug()}"
+        .Runs { repo, workflow, page } => "runs$page ${repo.slug()} $workflow"
+        .Run { repo, id } => "run ${repo.slug()} $id"
+        .Annotations { repo, job, .. } => "annotations ${repo.slug()} $job"
+        .Log { repo, job } => "log ${repo.slug()} $job"
+        .Picture { url } => "picture $url"
+    }
+}
+
+priv const MARKDOWN: str = "application/vnd.github.html"
+priv const TICKETS_PER_PAGE: u64 = 25
+/// How many names one `Latest` asks about.
+pub const LATEST_PART: u64 = 40
+
+priv fn rest(path: str) -> Request { .Rest { path: path.clone(), accept: "", head: false } }
+priv fn html_of(path: str) -> Request { .Rest { path: path.clone(), accept: MARKDOWN, head: false } }
+priv fn graph(repo: RepoId, query: str) -> Request {
+    .Graph { query: query.clone(), vars: [("o", repo.owner.clone()), ("n", repo.name.clone())] }
+}
+
+/// A path for a URL: each part encoded, the slashes kept.
+pub fn encoded(path: str) -> str {
+    let out = ""
+    let first = true
+    for part in path.split("/") {
+        if !first { out.push("/") }
+        first = false
+        std.url.encode_component(mut out, part)
+    }
+    out
+}
+
+/// `?ref=…`, or nothing for the default branch.
+priv fn at_ref(rev: str) -> str {
+    if rev.is_empty() { return "" }
+    "?ref=${encoded(rev)}"
+}
+
+priv fn head_or(rev: str) -> str { if rev.is_empty() { "HEAD" } else { rev.clone() } }
+
+priv fn ask(r: Request) -> std.json.Value needs { GitHub } fails { ApiError } {
+    let body = GitHub.send(r)?
+    std.json.Value.parse_bytes(body) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
+}
+
+priv fn ask_page(r: Request) -> Doc needs { GitHub } fails { ApiError } {
+    Doc.from_html(std.text.from_utf8_lossy(GitHub.send(r)?))
+}
+
+/// Asks GitHub and reads the answer.
+pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
+    match q {
+        .Me => {
+            let v = ask(rest("user"))?
+            .Me { me: Actor { login: text(v, "login"), avatar: text(v, "avatar_url") } }
+        }
+        .MyRepos => {
+            let v = ask(.Graph { query: "$MY_REPOS $CARD", vars: [] })?
+            .Repos { repos: each(v, "data.viewer.repositories.nodes") { r => read_card(r) } }
+        }
+        .FindRepos { text: words } => {
+            let v = ask(.Graph { query: "$FIND_REPOS $CARD", vars: [("q", words.clone())] })?
+            .Repos { repos: each(v, "data.search.nodes") { r => read_card(r) } }
+        }
+        .Repo { repo } => {
+            let v = ask(graph(repo, REPO))?
+            let .Some(r) = at(v, "data.repository") else { fail .NotFound }
+            .Repo { info: read_repo(r) }
+        }
+        .Contributors { repo } => {
+            let body = GitHub.send(.Rest { path: "repos/${repo.slug()}/contributors?per_page=14", accept: "", head: true })?
+            let whole = std.text.from_utf8_lossy(body)
+            let (head, rest_of) = split_head(whole)
+            let v = std.json.Value.parse(rest_of) catch { _ => return .People { people: [], total: 0 } }
+            let people = each(v, "") { p => Actor { login: text(p, "login"), avatar: text(p, "avatar_url") } }
+            let pages = last_page(head)
+            // The header counts pages of 14, so past the first page the total is asked for one at a time.
+            let total = if pages <= 1 { people.len() } else { count_contributors(repo) }
+            .People { people, total }
+        }
+        .Refs { repo, find } => {
+            let v = ask(.Graph { query: REFS, vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("q", find.clone())] })?
+            .Refs {
+                branches: each(v, "data.repository.branches.nodes") { r => text(r, "name") },
+                tags: each(v, "data.repository.tags.nodes") { r => text(r, "name") },
+            }
+        }
+        .Dir { repo, rev, path } => {
+            let r: Request = .Graph {
+                query: DIR,
+                vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("e", "${head_or(rev)}:$path")],
+            }
+            let v = ask(r)?
+            if !has(v, "data.repository.object.entries") { fail .NotFound }
+            let entries = each(v, "data.repository.object.entries") { e => read_entry(e) }
+            sort_entries(mut entries)
+            .Dir { entries }
+        }
+        .Latest { repo, rev, path, names, part } => {
+            let first = if path.is_empty() { "" } else { ",path:${quoted(path)}" }
+            let query = "query($$o:String!,$$n:String!,$$e:String!){repository(owner:$$o,name:$$n){object(expression:$$e){...on Commit{top:history(first:1$first){totalCount nodes{...C statusCheckRollup{state}}}"
+            for i in 0..names.len() {
+                let full = if path.is_empty() { names[i].clone() } else { "$path/${names[i]}" }
+                query.push(" f$i:history(first:1,path:${quoted(full)}){nodes{...C}}")
+            }
+            query.push("}}}} $COMMIT")
+            let v = ask(.Graph { query, vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("e", head_or(rev))] })?
+            let .Some(c) = at(v, "data.repository.object") else { fail .NotFound }
+            let newest: Option<Commit> = .None
+            for one in move each(c, "top.nodes", { x => read_commit(x) }) { newest = .Some(one) }
+            let found: Vec<Option<Commit>> = []
+            for i in 0..names.len() {
+                let mine: Option<Commit> = .None
+                for one in move each(c, "f$i.nodes", { x => read_commit(x) }) { mine = .Some(one) }
+                found.push(mine)
+            }
+            let _ = part
+            .Latest { newest, all: count(c, "top.totalCount"), each: found }
+        }
+        .Paths { repo, rev } => {
+            let v = ask(rest("repos/${repo.slug()}/git/trees/${encoded(head_or(rev))}?recursive=1"))?
+            let all = each(v, "tree") { e => if text(e, "type") == "tree" { "${text(e, "path")}/" } else { text(e, "path") } }
+            .Paths { paths: all, is_cut: flag(v, "truncated") }
+        }
+        .Readme { repo, rev, path } => {
+            let dir = if path.is_empty() { "" } else { "/${encoded(path)}" }
+            .Page { doc: ask_page(html_of("repos/${repo.slug()}/readme$dir${at_ref(rev)}"))? }
+        }
+        .Page { repo, rev, path } => .Page { doc: ask_page(html_of("repos/${repo.slug()}/contents/${encoded(path)}${at_ref(rev)}"))? }
+        .Blob { repo, rev, path } => {
+            let body = GitHub.send(.Rest { path: "repos/${repo.slug()}/contents/${encoded(path)}${at_ref(rev)}", accept: "application/vnd.github.raw", head: false })?
+            .Blob { blob: read_blob(body, path) }
+        }
+        .Commits { repo, rev, path, page } => {
+            let where_ = ""
+            if !rev.is_empty() { where_.push("&sha=${encoded(rev)}") }
+            if !path.is_empty() { where_.push("&path=${encoded(path)}") }
+            let v = ask(rest("repos/${repo.slug()}/commits?per_page=35&page=$page$where_"))?
+            let commits = each(v, "") { c => read_rest_commit(c) }
+            .Commits { more: commits.len() == 35, commits }
+        }
+        .Commit { repo, sha } => {
+            let v = ask(rest("repos/${repo.slug()}/commits/$sha?per_page=100"))?
+            .Commit {
+                commit: read_rest_commit(v), files: each(v, "files") { f => read_file(f) },
+                additions: count(v, "stats.additions"), deletions: count(v, "stats.deletions"),
+            }
+        }
+        .Releases { repo, page } => {
+            let v = ask(.Rest { path: "repos/${repo.slug()}/releases?per_page=20&page=$page", accept: "application/vnd.github.html+json", head: false })?
+            let releases = each(v, "") { r => read_release(r) }
+            .Releases { more: releases.len() == 20, releases }
+        }
+        .Tickets { repo, pulls, search, page } => {
+            let scope_ = "repo:${repo.slug()} ${if pulls { "is:pr" } else { "is:issue" }}"
+            let words = without_state(search)
+            let r: Request = .Graph {
+                query: tickets_query(page),
+                vars: [("q", "$scope_ $search"), ("a", "$scope_ $words state:open"), ("b", "$scope_ $words state:closed")],
+            }
+            let v = ask(r)?
+            .Tickets {
+                tickets: each(v, "data.found.nodes") { t => read_ticket(t) }, total: count(v, "data.found.issueCount"),
+                open: count(v, "data.open.issueCount"), closed: count(v, "data.closed.issueCount"),
+            }
+        }
+        .Thread { repo, number } => {
+            let v = ask(graph(repo, thread_query(number, "")))?
+            let .Some(t) = at(v, "data.repository.issueOrPullRequest") else { fail .NotFound }
+            .Thread { thread: read_thread(t) }
+        }
+        .Events { repo, number, after } => {
+            let v = ask(graph(repo, thread_query(number, after)))?
+            let .Some(t) = at(v, "data.repository.issueOrPullRequest") else { fail .NotFound }
+            .Events { events: read_events(t), more: next_events(t) }
+        }
+        .ReviewThreads { repo, number } => {
+            let threads: Vec<ReviewThread> = []
+            let after = ""
+            // 300 conversations is past what a page can usefully show.
+            for _ in 0..3 {
+                let v = ask(graph(repo, review_threads_query(number, after)))?
+                for t in move each(v, "data.repository.pullRequest.reviewThreads.nodes", { t => read_review_thread(t) }) { threads.push(move t) }
+                if !flag(v, "data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage") { break }
+                after = text(v, "data.repository.pullRequest.reviewThreads.pageInfo.endCursor")
+            }
+            .ReviewThreads { threads }
+        }
+        .PullFiles { repo, number, page } => {
+            let v = ask(rest("repos/${repo.slug()}/pulls/$number/files?per_page=100&page=$page"))?
+            .Files { files: each(v, "") { f => read_file(f) } }
+        }
+        .PullCommits { repo, number } => {
+            let commits: Vec<Commit> = []
+            let after = ""
+            for _ in 0..3 {
+                let v = ask(graph(repo, pull_commits_query(number, after)))?
+                for c in move each(v, "data.repository.pullRequest.commits.nodes", { n => read_commit_in(n) }) { commits.push(move c) }
+                if !flag(v, "data.repository.pullRequest.commits.pageInfo.hasNextPage") { break }
+                after = text(v, "data.repository.pullRequest.commits.pageInfo.endCursor")
+            }
+            .Commits { commits, more: false }
+        }
+        .PullChecks { repo, number } => {
+            let v = ask(graph(repo, checks_query(number)))?
+            let checks: Vec<CheckRun> = []
+            for c in move each(v, "data.repository.pullRequest.last.nodes", { n => each(n, "commit.statusCheckRollup.contexts.nodes") { x => read_check(x) } }) {
+                for one in move c { checks.push(move one) }
+            }
+            .Checks { checks }
+        }
+        .Workflows { repo } => {
+            let v = ask(rest("repos/${repo.slug()}/actions/workflows?per_page=100"))?
+            .Workflows { workflows: each(v, "workflows") { w => Workflow { id: count(w, "id"), name: text(w, "name"), path: text(w, "path"), is_on: text(w, "state") == "active" } } }
+        }
+        .Runs { repo, workflow, page } => {
+            let of = if workflow == 0 { "" } else { "workflows/$workflow/" }
+            let v = ask(rest("repos/${repo.slug()}/actions/${of}runs?per_page=25&page=$page"))?
+            .Runs { runs: each(v, "workflow_runs") { r => read_run(r) }, total: count(v, "total_count") }
+        }
+        .Run { repo, id } => {
+            let v = ask(rest("repos/${repo.slug()}/actions/runs/$id"))?
+            let jobs: Vec<Job> = []
+            for page in 1..=5 {
+                let j = ask(rest("repos/${repo.slug()}/actions/runs/$id/jobs?per_page=100&page=$page"))?
+                let some = each(j, "jobs") { x => read_job(x) }
+                let full = some.len() == 100
+                for one in move some { jobs.push(move one) }
+                if !full { break }
+            }
+            let a = ask(rest("repos/${repo.slug()}/actions/runs/$id/artifacts?per_page=100"))?
+            .Run {
+                detail: RunDetail {
+                    run: read_run(v), jobs,
+                    artifacts: each(a, "artifacts") { x => Artifact { name: text(x, "name"), size: count(x, "size_in_bytes"), expired: flag(x, "expired") } },
+                },
+            }
+        }
+        .Annotations { repo, job, name } => {
+            let v = ask(rest("repos/${repo.slug()}/check-runs/$job/annotations?per_page=50"))?
+            .Annotations {
+                notes: each(v, "") { a => Annotation {
+                    is_error: text(a, "annotation_level") == "failure", is_warning: text(a, "annotation_level") == "warning",
+                    title: text(a, "title"), text: text(a, "message"), path: text(a, "path"), line: count(a, "start_line"), job: name.clone(),
+                } },
+            }
+        }
+        .Log { repo, job } => {
+            let body = GitHub.send(rest("repos/${repo.slug()}/actions/jobs/$job/logs"))?
+            .Log { lines: read_log(std.text.from_utf8_lossy(body)) }
+        }
+        .Picture { url } => {
+            if !is_github_picture(url) { fail .NotFound }
+            .Picture { bytes: GitHub.send(rest(url))? }
+        }
+    }
+}
+
+/// Whether an image is on a host of GitHub's. Documents only point at those: GitHub serves everyone
+/// else's images through its own proxy.
+pub fn is_github_picture(url: str) -> bool {
+    if !url.starts_with("https://") { return false }
+    let host = url[8..url.len()].clone()
+    let end: u64 = 0
+    while end < host.len() && host.byte(end) != '/' { end += 1 }
+    let name = host[0..end].clone()
+    name == "github.com" || name.ends_with(".githubusercontent.com") || name == "github.githubassets.com" || name == "opengraph.githubassets.com"
+}
+
+/// Response headers and body, from `gh api -i`.
+priv fn split_head(whole: str) -> (str, str) {
+    if (try whole.find("\r\n\r\n")).ok() is .Some(i) { return (whole[0..i].clone(), whole[(i + 4)..whole.len()].clone()) }
+    if (try whole.find("\n\n")).ok() is .Some(i) { return (whole[0..i].clone(), whole[(i + 2)..whole.len()].clone()) }
+    ("", whole.clone())
+}
+
+/// The last page a `Link` header names, or 1.
+pub fn last_page(head: str) -> u64 {
+    let end = head.find("rel=\"last\"") catch { _ => return 1 }
+    let from: u64 = 0
+    let page: u64 = 1
+    while (try head.find_from("page=", from)).ok() is .Some(i) {
+        if i > end { break }
+        from = i + 5
+        // `per_page=` has the same ending.
+        if i > 0 && head.byte(i - 1) == '_' { continue }
+        let to = from
+        while to < head.len() && head.byte(to) >= '0' && head.byte(to) <= '9' { to += 1 }
+        if to > from { page = std.num.parse_u64(head[from..to]) ?? 1 }
+    }
+    page
+}
+
+priv fn count_contributors(repo: RepoId) -> u64 needs { GitHub } {
+    let body = GitHub.send(.Rest { path: "repos/${repo.slug()}/contributors?per_page=1&anon=true", accept: "", head: true }) catch { _ => return 0 }
+    let (head, _) = split_head(std.text.from_utf8_lossy(body))
+    last_page(head)
+}
+
+/// A search without its state words, for counting both states.
+priv fn without_state(search: str) -> str {
+    let out = ""
+    for w in search.split(" ") {
+        match w {
+            "" | "is:open" | "is:closed" | "state:open" | "state:closed" | "is:merged" | "is:unmerged" => {}
+            _ => { if !w.starts_with("sort:") { out.push(w); out.push(" ") } }
+        }
+    }
+    out.trim()
+}
+
+/// A search cursor is the base64 of its offset, so any page can be asked for directly.
+priv fn page_cursor(page: u64) -> str {
+    if page <= 1 { return "" }
+    let at = "cursor:${(page - 1) * TICKETS_PER_PAGE}"
+    ",after:\"${std.enc.base64_str(at, .Standard)}\""
+}
+
+// The GraphQL. `A` is an actor, `C` a commit.
+
+priv const ACTOR: str = "fragment A on Actor{__typename login avatarUrl(size:80)}"
+priv const COMMIT: str = "fragment C on Commit{oid messageHeadline messageBody committedDate author{name avatarUrl(size:80) user{login avatarUrl(size:80)}}}"
+priv const CARD: str = "fragment R on Repository{owner{login} name description primaryLanguage{name color} stargazerCount forkCount isPrivate isFork isArchived pushedAt}"
+priv const MY_REPOS: str = "{viewer{repositories(first:60,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){nodes{...R}}}}"
+priv const FIND_REPOS: str = "query($$q:String!){search(query:$$q,type:REPOSITORY,first:30){nodes{...R}}}"
+priv const REPO: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){name owner{login avatarUrl(size:80)} description homepageUrl isPrivate isArchived isFork isTemplate stargazerCount forkCount parent{nameWithOwner} watchers{totalCount} issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} licenseInfo{name spdxId} defaultBranchRef{name} repositoryTopics(first:20){nodes{topic{name}}} languages(first:20,orderBy:{field:SIZE,direction:DESC}){totalSize edges{size node{name color}}} releases{totalCount} latestRelease{name tagName publishedAt} branches:refs(refPrefix:\"refs/heads/\"){totalCount} tags:refs(refPrefix:\"refs/tags/\"){totalCount} packages{totalCount} deployments{totalCount} codeOfConduct{name} securityPolicyUrl contributingGuidelines{url} viewerHasStarred viewerSubscription}}"
+priv const REFS: str = "query($$o:String!,$$n:String!,$$q:String!){repository(owner:$$o,name:$$n){branches:refs(refPrefix:\"refs/heads/\",query:$$q,first:100,orderBy:{field:ALPHABETICAL,direction:ASC}){nodes{name}} tags:refs(refPrefix:\"refs/tags/\",query:$$q,first:100,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name}}}}"
+priv const DIR: str = "query($$o:String!,$$n:String!,$$e:String!){repository(owner:$$o,name:$$n){object(expression:$$e){...on Tree{entries{name path type mode object{...on Blob{byteSize}}}}}}}"
+
+priv fn tickets_query(page: u64) -> str {
+    "query($$q:String!,$$a:String!,$$b:String!){found:search(query:$$q,type:ISSUE,first:$TICKETS_PER_PAGE${page_cursor(page)}){issueCount nodes{__typename ...on Issue{number title state stateReason author{...A} createdAt closedAt labels(first:12){nodes{name color}} assignees(first:4){nodes{login avatarUrl(size:80)}} comments{totalCount} milestone{title} closedByPullRequestsReferences(first:1){totalCount}} ...on PullRequest{number title state isDraft author{...A} createdAt closedAt mergedAt reviewDecision labels(first:12){nodes{name color}} assignees(first:4){nodes{login avatarUrl(size:80)}} comments{totalCount} milestone{title} closingIssuesReferences(first:1){totalCount} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}} open:search(query:$$a,type:ISSUE,first:0){issueCount} closed:search(query:$$b,type:ISSUE,first:0){issueCount}} $ACTOR"
+}
+
+priv const EVENT_TYPES: str = "ISSUE_COMMENT,CLOSED_EVENT,REOPENED_EVENT,LABELED_EVENT,UNLABELED_EVENT,ASSIGNED_EVENT,UNASSIGNED_EVENT,CROSS_REFERENCED_EVENT,REFERENCED_EVENT,RENAMED_TITLE_EVENT,MILESTONED_EVENT,DEMILESTONED_EVENT,LOCKED_EVENT,PINNED_EVENT,CONNECTED_EVENT"
+priv const PULL_EVENT_TYPES: str = "PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,HEAD_REF_FORCE_PUSHED_EVENT,HEAD_REF_DELETED_EVENT,HEAD_REF_RESTORED_EVENT,BASE_REF_CHANGED_EVENT,REVIEW_REQUESTED_EVENT,REVIEW_DISMISSED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,AUTO_MERGE_ENABLED_EVENT"
+priv const EVENT_FIELDS: str = "...on IssueComment{author{...A} authorAssociation createdAt bodyHTML reactionGroups{content reactors{totalCount}}} ...on ClosedEvent{actor{...A} createdAt stateReason closer{__typename ...on PullRequest{number} ...on Commit{abbreviatedOid}}} ...on ReopenedEvent{actor{...A} createdAt} ...on LabeledEvent{actor{...A} createdAt label{name color}} ...on UnlabeledEvent{actor{...A} createdAt label{name color}} ...on AssignedEvent{actor{...A} createdAt assignee{...on User{login} ...on Bot{login}}} ...on UnassignedEvent{actor{...A} createdAt assignee{...on User{login} ...on Bot{login}}} ...on CrossReferencedEvent{actor{...A} createdAt source{__typename ...on Issue{number title repository{nameWithOwner}} ...on PullRequest{number title repository{nameWithOwner}}}} ...on ReferencedEvent{actor{...A} createdAt commitRepository{nameWithOwner} commit{oid abbreviatedOid messageHeadline}} ...on RenamedTitleEvent{actor{...A} createdAt previousTitle currentTitle} ...on MilestonedEvent{actor{...A} createdAt milestoneTitle} ...on DemilestonedEvent{actor{...A} createdAt milestoneTitle} ...on LockedEvent{actor{...A} createdAt lockReason} ...on PinnedEvent{actor{...A} createdAt} ...on ConnectedEvent{actor{...A} createdAt subject{...on Issue{number title} ...on PullRequest{number title}}}"
+priv const PULL_EVENT_FIELDS: str = " ...on PullRequestReview{databaseId author{...A} authorAssociation state createdAt submittedAt bodyHTML reactionGroups{content reactors{totalCount}}} ...on PullRequestCommit{commit{...C statusCheckRollup{state}}} ...on MergedEvent{actor{...A} createdAt mergeRefName commit{oid abbreviatedOid}} ...on HeadRefForcePushedEvent{actor{...A} createdAt beforeCommit{abbreviatedOid} afterCommit{abbreviatedOid}} ...on HeadRefDeletedEvent{actor{...A} createdAt headRefName} ...on HeadRefRestoredEvent{actor{...A} createdAt} ...on BaseRefChangedEvent{actor{...A} createdAt previousRefName currentRefName} ...on ReviewRequestedEvent{actor{...A} createdAt requestedReviewer{...on User{login} ...on Bot{login} ...on Team{name}}} ...on ReviewDismissedEvent{actor{...A} createdAt} ...on ReadyForReviewEvent{actor{...A} createdAt} ...on ConvertToDraftEvent{actor{...A} createdAt} ...on AutoMergeEnabledEvent{actor{...A} createdAt}"
+
+/// The thread and its first events, or, with `after`, only the events from there.
+priv fn thread_query(number: u64, after: str) -> str {
+    let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
+    let shared = if after.is_empty() {
+        "number title state author{...A} authorAssociation createdAt bodyHTML reactionGroups{content reactors{totalCount}} labels(first:30){nodes{name color}} assignees(first:20){nodes{login avatarUrl(size:80)}} milestone{title progressPercentage} participants(first:30){totalCount nodes{login avatarUrl(size:80)}} comments{totalCount}"
+    } else { "number" }
+    let issue = if after.is_empty() { "stateReason linked:closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{number title state isDraft}}" } else { "" }
+    let pull = if after.is_empty() {
+        "isDraft headRefName baseRefName headRepositoryOwner{login} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{login} reviewDecision mergeable linked:closingIssuesReferences(first:10){nodes{number title state stateReason}} reviewRequests(first:20){nodes{requestedReviewer{...on User{login avatarUrl(size:80)} ...on Team{name avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state}} last:commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
+    } else { "" }
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){issueOrPullRequest(number:$number){__typename ...on Issue{$shared $issue events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $EVENT_FIELDS}}} ...on PullRequest{$shared $pull events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES,$PULL_EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $EVENT_FIELDS$PULL_EVENT_FIELDS}}}}}} $ACTOR $COMMIT"
+}
+
+priv fn review_threads_query(number: u64, after: str) -> str {
+    let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){reviewThreads(first:100$start){pageInfo{hasNextPage endCursor} nodes{path line originalLine diffSide isResolved isOutdated comments(first:50){nodes{diffHunk author{...A} authorAssociation createdAt bodyHTML reactionGroups{content reactors{totalCount}} pullRequestReview{databaseId}}}}}}}} $ACTOR"
+}
+
+priv fn pull_commits_query(number: u64, after: str) -> str {
+    let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){commits(first:100$start){pageInfo{hasNextPage endCursor} nodes{commit{...C statusCheckRollup{state}}}}}}} $COMMIT"
+}
+
+priv fn checks_query(number: u64) -> str {
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){last:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ...on CheckRun{databaseId name title status conclusion startedAt completedAt detailsUrl checkSuite{app{name} workflowRun{databaseId workflow{name}}}} ...on StatusContext{context state description targetUrl createdAt}}}}}}}}}}"
+}

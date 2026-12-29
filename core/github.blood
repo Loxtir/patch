@@ -1,0 +1,148 @@
+/// Requests to GitHub, and who signs them.
+///
+/// `GitHub` is the only way the apps reach the network. Each way of signing in is one layer of it:
+/// `GitHub.Cli` uses the GitHub CLI's own sign-in. A token or a browser sign-in would be another
+/// layer and another `SignIn` case, and nothing else would change.
+namespace patch
+
+/// The ways to sign in.
+@derive(Copy, Eq, Show)
+pub enum SignIn { GitHubCli }
+
+pub fn SignIn.name(s: SignIn) -> str {
+    match s { .GitHubCli => "GitHub CLI" }
+}
+
+/// One request.
+pub enum Request {
+    Graph { query: str, vars: Vec<(str, str)> }
+    /// `accept` picks the media type; empty means JSON. `head` asks for the response headers too.
+    Rest { path: str, accept: str, head: bool }
+}
+
+@derive(Eq, Show)
+pub enum ApiError {
+    /// There is no `gh` on this computer.
+    NoCli
+    /// `gh` is here, and signed out.
+    SignedOut
+    NotFound
+    RateLimited
+    Offline
+    Refused { why: str }
+}
+
+/// What to tell the person, and what they can do about it.
+pub fn ApiError.message(e: ApiError) -> str {
+    match e {
+        .NoCli => "Patch signs in through the GitHub CLI, which isn't installed. Get it from cli.github.com, then run gh auth login."
+        .SignedOut => "The GitHub CLI is signed out. Run gh auth login in a terminal, then try again."
+        .NotFound => "This doesn't exist, or your account can't see it."
+        .RateLimited => "GitHub's request limit for your account is used up. It resets within the hour."
+        .Offline => "Can't reach GitHub. Check your connection, then try again."
+        .Refused { why } => why.clone()
+    }
+}
+
+pub shareable service GitHub {
+    /// The body of the response.
+    fn send(r: Request) -> Vec<u8> fails { ApiError }
+}
+
+/// Signed by the GitHub CLI: every request is one `gh api` run. `program` is its path.
+pub layer GitHub.Cli(move program: str): GitHub needs { std.sys.Process } {
+    fn send(r: Request) -> Vec<u8> fails { ApiError } {
+        let out = run_gh(program, r, true)?
+        // Versions of `gh` from before the flag don't need it.
+        if !(out.status is .Code(0)) && std.text.from_utf8_lossy(out.stderr).contains("unknown flag") { out = run_gh(program, r, false)? }
+        if out.status is .Code(0) { return out.stdout }
+        // A query can answer in part and fail in part, such as when one organization needs SSO.
+        if r is .Graph { .. } && has_data(out.stdout) { return out.stdout }
+        fail read_error(std.text.from_utf8_lossy(out.stderr))
+    }
+}
+
+/// `gh` refuses to print terminal escape sequences, which files and logs can hold, unless told that
+/// its output goes to a program. It does: the logs reader drops them and the screens draw text only.
+priv fn run_gh(program: str, r: Request, allow_escapes: bool) -> std.sys.BytesOutput needs { std.sys.Process } fails { ApiError } {
+    let cmd = std.sys.command(program)
+    for a in gh_args(r) { std.sys.arg(mut cmd, a) }
+    if allow_escapes && r is .Rest { .. } { std.sys.arg(mut cmd, "--allow-escape-sequences") }
+    cmd.timeout_ns = 60_000_000_000
+    std.sys.run_bytes(cmd, 0) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail .NoCli }
+            if kind is .TimedOut { fail .Offline }
+            fail .Refused { why: "The GitHub CLI didn't start ($kind)." }
+        }
+    }
+}
+
+/// `gh`'s arguments for a request.
+pub fn gh_args(r: Request) -> Vec<str> {
+    let args: Vec<str> = ["api"]
+    match r {
+        .Graph { query, vars } => {
+            args.push("graphql")
+            args.push("-f")
+            args.push("query=$query")
+            for v in vars {
+                args.push("-f")
+                args.push("${v.0}=${v.1}")
+            }
+        }
+        .Rest { path, accept, head } => {
+            args.push(path.clone())
+            if !accept.is_empty() {
+                args.push("-H")
+                args.push("Accept: $accept")
+            }
+            if head { args.push("-i") }
+        }
+    }
+    args
+}
+
+priv fn has_data(body: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(body)
+    text.starts_with("{\"data\":{") && !text.starts_with("{\"data\":{\"repository\":null")
+}
+
+/// Reads `gh`'s complaint.
+pub fn read_error(stderr: str) -> ApiError {
+    let low = std.text.ascii_lower_str(stderr)
+    if low.contains("gh auth login") || low.contains("http 401") || low.contains("bad credentials") { return .SignedOut }
+    if low.contains("rate limit") { return .RateLimited }
+    if low.contains("http 404") || low.contains("could not resolve to a") { return .NotFound }
+    if low.contains("error connecting") || low.contains("dial tcp") || low.contains("no such host") || low.contains("timeout") { return .Offline }
+    let line = first_line(stderr)
+    let why = if line.starts_with("gh: ") { line[4..line.len()].clone() } else { line }
+    if why.is_empty() { .Refused { why: "GitHub refused the request." } } else { .Refused { why } }
+}
+
+/// Where `gh` is. An app opened from a dock or a start menu often has a shorter `PATH` than a
+/// terminal, so the usual install folders are looked in as well. `gh` when it is nowhere, which
+/// then fails as `NoCli`.
+pub fn find_gh() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which("gh", .BinaryOnly) is .Some(found) { return found }
+    let exe = if std.os.windows() { "gh.exe" } else { "gh" }
+    let usual = [
+        "/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin", "/snap/bin",
+        "C:\\Program Files\\GitHub CLI",
+    ]
+    for dir in usual {
+        let at = std.path.join(dir, exe)
+        if (try std.sys.Fs.exists(at)).ok() ?? false { return at }
+    }
+    "gh"
+}
+
+/// Opens an address in the person's browser. Only web addresses: a document can hold anything.
+pub fn browse(url: str) needs { std.sys.Process } {
+    if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("mailto:") { return }
+    let cmd = if std.os.macos() { std.sys.command("open") } else if std.os.windows() { std.sys.command("rundll32") } else { std.sys.command("xdg-open") }
+    if std.os.windows() { std.sys.arg(mut cmd, "url.dll,FileProtocolHandler") }
+    std.sys.arg(mut cmd, url)
+    cmd.timeout_ns = 5_000_000_000
+    let _ = try std.sys.run_bytes(cmd, 0)
+}

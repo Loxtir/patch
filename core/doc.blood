@@ -1,0 +1,587 @@
+/// A rendered document: what GitHub makes of a README, an issue or a comment. GitHub sends these
+/// as HTML it has already cleaned; `Doc.from_html` keeps the parts that show.
+namespace patch
+
+pub const BOLD: u8 = 1
+pub const ITALIC: u8 = 2
+pub const CODE: u8 = 4
+pub const STRIKE: u8 = 8
+pub const KBD: u8 = 16
+pub const SMALL: u8 = 32
+
+/// Inline content, in order.
+pub enum Inline {
+    Text { text: str, marks: u8, link: str }
+    Image { url: str, alt: str, link: str, width: u32, height: u32 }
+    /// A label, as in "added the bug label". `color` is 0xRRGGBB.
+    Chip { name: str, color: u32 }
+    Break
+}
+
+@derive(Copy, Eq, Show)
+pub enum Side { Left, Center, Right }
+
+@derive(Copy, Eq, Show)
+pub enum AlertKind { Note, Tip, Important, Warning, Caution }
+
+pub struct Item {
+    /// A task's box: ticked, unticked, or none.
+    pub task: Option<bool>
+    pub blocks: Vec<Block>
+}
+
+pub struct Cell {
+    pub head: bool
+    pub side: Side
+    pub text: Vec<Inline>
+}
+
+pub enum Block {
+    Heading { level: u8, side: Side, text: Vec<Inline> }
+    Para { side: Side, text: Vec<Inline> }
+    Code { lines: Vec<CodeLine> }
+    List { ordered: bool, start: u64, items: Vec<Item> }
+    Quote { blocks: Vec<Block> }
+    Alert { kind: AlertKind, blocks: Vec<Block> }
+    Table { rows: Vec<Vec<Cell>> }
+    Rule
+    Details { summary: Vec<Inline>, blocks: Vec<Block> }
+}
+
+pub struct Doc { pub blocks: Vec<Block> }
+
+pub fn Doc.empty() -> Doc { Doc { blocks: [] } }
+pub fn Doc.is_empty(d: Doc) -> bool { d.blocks.len() == 0 }
+
+pub fn Doc.from_html(src: str) -> Doc {
+    let p = Reader { src: src.clone() }
+    let blocks = read_blocks(mut p, "", .Left, 0)
+    Doc { blocks }
+}
+
+/// Plain paragraphs, for text that isn't HTML.
+pub fn Doc.from_text(src: str) -> Doc {
+    let text: Vec<Inline> = []
+    for line in src.trim().lines() {
+        if text.len() > 0 { text.push(.Break) }
+        text.push(.Text { text: line.clone(), marks: 0, link: "" })
+    }
+    if text.len() == 0 { return Doc.empty() }
+    Doc { blocks: [.Para { side: .Left, text }] }
+}
+
+/// The document's words, without its looks.
+pub fn plain(text: Vec<Inline>) -> str {
+    let out = ""
+    for t in text {
+        match t {
+            .Text { text, .. } => out.push(text)
+            .Image { alt, .. } => out.push(alt)
+            .Chip { name, .. } => out.push(name)
+            .Break => out.push(" ")
+        }
+    }
+    out
+}
+
+/// Every image the document shows, for loading.
+pub fn Doc.images(d: Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    images_in(d.blocks, mut out)
+    out
+}
+
+priv fn images_in(blocks: Vec<Block>, mut out: Vec<str>) {
+    for b in blocks {
+        match b {
+            .Heading { text, .. } | .Para { text, .. } => images_of(text, mut out)
+            .List { items, .. } => { for i in items { images_in(i.blocks, mut out) } }
+            .Quote { blocks: inner } | .Alert { blocks: inner, .. } => images_in(inner, mut out)
+            .Details { summary, blocks: inner } => {
+                images_of(summary, mut out)
+                images_in(inner, mut out)
+            }
+            .Table { rows } => { for row in rows { for c in row { images_of(c.text, mut out) } } }
+            .Code { .. } | .Rule => {}
+        }
+    }
+}
+
+priv fn images_of(text: Vec<Inline>, mut out: Vec<str>) {
+    for t in text {
+        if t is .Image { url, .. } && !out.contains(url) { out.push(url.clone()) }
+    }
+}
+
+// The reader. GitHub's HTML is balanced, so one pass with the names of the open elements is enough.
+
+priv struct Reader { src: str, at: u64 = 0 }
+
+/// One tag or run of text. `attrs` is the tag's inside after its name.
+priv enum Token {
+    Open { name: str, attrs: str, alone: bool }
+    Close { name: str }
+    Words { text: str }
+    End
+}
+
+priv const MAX_DEPTH: u64 = 48
+
+priv fn next(mut p: Reader) -> Token {
+    let n = p.src.len()
+    if p.at >= n { return .End }
+    if p.src.byte(p.at) != '<' {
+        let from = p.at
+        while p.at < n && p.src.byte(p.at) != '<' { p.at += 1 }
+        return .Words { text: html.decode_entities(p.src[from..p.at].clone()) }
+    }
+    if p.src[p.at..n].starts_with("<!--") {
+        p.at = p.src.find_from("-->", p.at) ?? n
+        if p.at < n { p.at += 3 }
+        return next(mut p)
+    }
+    let from = p.at + 1
+    let quote: u8 = 0
+    p.at += 1
+    while p.at < n {
+        let c = p.src.byte(p.at)
+        if quote != 0 { if c == quote { quote = 0 } }
+        else if c == '"' || c == '\'' { quote = c }
+        else if c == '>' { break }
+        p.at += 1
+    }
+    let to = p.at
+    if p.at < n { p.at += 1 }
+    let body: view str = p.src[from..to]
+    if body.starts_with("/") { return .Close { name: std.text.ascii_lower_str(body[1..body.len()].trim()) } }
+    if body.starts_with("!") || body.is_empty() { return next(mut p) }
+    let end: u64 = 0
+    while end < body.len() && body.byte(end) != ' ' && body.byte(end) != '\n' && body.byte(end) != '/' { end += 1 }
+    let name = std.text.ascii_lower_str(body[0..end].clone())
+    let alone = body.ends_with("/") || is_void(name)
+    .Open { name, attrs: body[end..body.len()].clone(), alone }
+}
+
+priv fn is_void(name: str) -> bool {
+    match name {
+        "br" | "img" | "hr" | "input" | "source" | "wbr" | "col" | "meta" | "link" => true
+        _ => false
+    }
+}
+
+/// An attribute's value, decoded. Attribute names match from a space so `src` never finds `data-src`.
+priv fn attr(attrs: str, name: str) -> Option<str> {
+    let from: u64 = 0
+    while (try attrs.find_from(name, from)).ok() is .Some(i) {
+        let end = i + name.len()
+        let starts = i == 0 || attrs.byte(i - 1) == ' ' || attrs.byte(i - 1) == '\n'
+        if starts && end < attrs.len() && attrs.byte(end) == '=' && end + 1 < attrs.len() {
+            let q = attrs.byte(end + 1)
+            if q == '"' || q == '\'' {
+                let close = end + 2
+                while close < attrs.len() && attrs.byte(close) != q { close += 1 }
+                return .Some(html.decode_entities(attrs[(end + 2)..close].clone()))
+            }
+            let stop = end + 1
+            while stop < attrs.len() && attrs.byte(stop) != ' ' { stop += 1 }
+            return .Some(attrs[(end + 1)..stop].clone())
+        }
+        if starts && (end == attrs.len() || attrs.byte(end) == ' ') { return .Some("") }
+        from = end
+    }
+    .None
+}
+
+priv fn number(attrs: str, name: str) -> u32 {
+    let v = attr(attrs, name) ?? ""
+    let end: u64 = 0
+    while end < v.len() && v.byte(end) >= '0' && v.byte(end) <= '9' { end += 1 }
+    if end == 0 || end < v.len() && v.byte(end) == '%' { return 0 }
+    let n = std.num.parse_u64(v[0..end]) ?? 0
+    if n > 10000 { 10000 } else { n.to_u32() }
+}
+
+priv fn side_of(attrs: str, outer: Side) -> Side {
+    let a = attr(attrs, "align") ?? ""
+    let style = attr(attrs, "style") ?? ""
+    if a == "center" || style.contains("text-align:center") || style.contains("text-align: center") { return .Center }
+    if a == "right" || style.contains("text-align:right") || style.contains("text-align: right") { return .Right }
+    if a == "left" { return .Left }
+    outer
+}
+
+priv fn has_class(attrs: str, name: str) -> bool {
+    let c = attr(attrs, "class") ?? ""
+    for part in c.split(" ") { if part == name { return true } }
+    false
+}
+
+/// Skips to the end of the element `name`, which is open.
+priv fn skip(mut p: Reader, name: str) {
+    let depth: u64 = 1
+    while depth > 0 {
+        match next(mut p) {
+            .Open { name: n, alone, .. } => { if n == name && !alone { depth += 1 } }
+            .Close { name: n } => { if n == name { depth -= 1 } }
+            .Words { .. } => {}
+            .End => return
+        }
+    }
+}
+
+/// Reads blocks up to the close of `until`, or to the end.
+priv fn read_blocks(mut p: Reader, until: str, side: Side, depth: u64) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let loose = Flow {}
+    loop {
+        let back = p.at
+        match next(mut p) {
+            .End => break
+            .Close { name } => { if name == until { break } }
+            .Words { text } => loose.words(text)
+            .Open { name, attrs, alone } => {
+                if is_inline(name) {
+                    p.at = back
+                    read_inline(mut p, mut loose, 0, "", until)
+                    continue
+                }
+                loose.finish(mut out, side)
+                if depth > MAX_DEPTH { if !alone { skip(mut p, name) }; continue }
+                read_block(mut p, name, attrs, side, depth, mut out)
+            }
+        }
+    }
+    loose.finish(mut out, side)
+    out
+}
+
+priv fn read_block(mut p: Reader, name: str, attrs: str, side: Side, depth: u64, mut out: Vec<Block>) {
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            let f = Flow {}
+            read_inline(mut p, mut f, 0, "", name)
+            f.trim()
+            if f.text.len() > 0 {
+                out.push(.Heading { level: name.byte(1) - '0', side: side_of(attrs, side), text: move f.text })
+            }
+        }
+        "p" => {
+            // An alert's kind already says its title.
+            if has_class(attrs, "markdown-alert-title") { skip(mut p, "p"); return }
+            let s = side_of(attrs, side)
+            for b in move read_blocks(mut p, "p", s, depth + 1) { out.push(move b) }
+        }
+        "pre" => out.push(.Code { lines: read_pre(mut p) })
+        "ul" | "ol" => out.push(read_list(mut p, name, attrs, side, depth))
+        "blockquote" => out.push(.Quote { blocks: read_blocks(mut p, "blockquote", side, depth + 1) })
+        "table" => {
+            let rows = read_table(mut p)
+            if rows.len() > 0 { out.push(.Table { rows }) }
+        }
+        "hr" => out.push(.Rule)
+        "details" => out.push(read_details(mut p, side, depth))
+        "svg" | "style" | "script" | "template" | "math-renderer" => skip(mut p, name)
+        "div" | "section" => {
+            if alert_of(attrs) is .Some(kind) {
+                out.push(.Alert { kind, blocks: read_blocks(mut p, name, side, depth + 1) })
+                return
+            }
+            for b in move read_blocks(mut p, name, side_of(attrs, side), depth + 1) { out.push(move b) }
+        }
+        _ => {
+            if !is_void(name) {
+                for b in move read_blocks(mut p, name, side_of(attrs, side), depth + 1) { out.push(move b) }
+            }
+        }
+    }
+}
+
+priv fn alert_of(attrs: str) -> Option<AlertKind> {
+    if !has_class(attrs, "markdown-alert") { return .None }
+    if has_class(attrs, "markdown-alert-tip") { return .Some(.Tip) }
+    if has_class(attrs, "markdown-alert-important") { return .Some(.Important) }
+    if has_class(attrs, "markdown-alert-warning") { return .Some(.Warning) }
+    if has_class(attrs, "markdown-alert-caution") { return .Some(.Caution) }
+    .Some(.Note)
+}
+
+priv fn read_list(mut p: Reader, name: str, attrs: str, side: Side, depth: u64) -> Block {
+    let items: Vec<Item> = []
+    loop {
+        match next(mut p) {
+            .End => break
+            .Close { name: n } => { if n == name { break } }
+            .Words { .. } => {}
+            .Open { name: n, attrs: a, alone } => {
+                if n != "li" { if !alone { skip(mut p, n) }; continue }
+                let from = p.at
+                let blocks = read_blocks(mut p, "li", side, depth + 1)
+                let task: Option<bool> = if has_class(a, "task-list-item") { ticked(p.src[from..p.at]) } else { .None }
+                items.push(Item { task, blocks })
+            }
+        }
+    }
+    .List { ordered: name == "ol", start: if number(attrs, "start") > 0 { number(attrs, "start").to_u64() } else { 1 }, items }
+}
+
+/// Whether a task item's own box is ticked. Its box comes first, before any nested list's.
+priv fn ticked(li: str) -> Option<bool> {
+    let from = li.find("<input") catch { _ => return .Some(false) }
+    let to = li.find_from(">", from) ?? li.len()
+    .Some(li[from..to].contains("checked"))
+}
+
+priv fn read_table(mut p: Reader) -> Vec<Vec<Cell>> {
+    let rows: Vec<Vec<Cell>> = []
+    let row: Vec<Cell> = []
+    loop {
+        match next(mut p) {
+            .End => break
+            .Close { name } => {
+                if name == "table" { break }
+                if name == "tr" && row.len() > 0 { rows.push(std.mem.take(mut row)) }
+            }
+            .Words { .. } => {}
+            .Open { name, attrs, alone } => {
+                if name == "td" || name == "th" {
+                    let f = Flow {}
+                    read_inline(mut p, mut f, 0, "", name)
+                    f.trim()
+                    let head = name == "th"
+                    row.push(Cell { head, side: side_of(attrs, if head { .Center } else { .Left }), text: move f.text })
+                } else if name != "tr" && name != "thead" && name != "tbody" && name != "tfoot" && !alone {
+                    skip(mut p, name)
+                }
+            }
+        }
+    }
+    if row.len() > 0 { rows.push(move row) }
+    rows
+}
+
+priv fn read_details(mut p: Reader, side: Side, depth: u64) -> Block {
+    let summary = Flow {}
+    let back = p.at
+    let first = next(mut p)
+    if first is .Words { .. } {
+        back = p.at
+        first = next(mut p)
+    }
+    if first is .Open { name, .. } && name == "summary" {
+        read_inline(mut p, mut summary, 0, "", "summary")
+    } else {
+        p.at = back
+        summary.words("Details")
+    }
+    summary.trim()
+    .Details { summary: move summary.text, blocks: read_blocks(mut p, "details", side, depth + 1) }
+}
+
+/// A code block. GitHub has already highlighted it: each `pl-` class is a tone.
+priv fn read_pre(mut p: Reader) -> Vec<CodeLine> {
+    let lines: Vec<CodeLine> = []
+    let line = CodeLine { text: "", tones: [] }
+    let tones: Vec<syntax.Tone> = [.Plain]
+    loop {
+        match next(mut p) {
+            .End => break
+            .Close { name } => {
+                if name == "pre" { break }
+                if name == "span" && tones.len() > 1 { let _ = try tones.pop() }
+            }
+            .Open { name, attrs, alone } => {
+                if name == "span" && !alone { tones.push(tone_of(attr(attrs, "class") ?? "", tones[tones.len() - 1])) }
+                else if name == "br" { lines.push(std.mem.replace(mut line, CodeLine { text: "", tones: [] })) }
+            }
+            .Words { text } => {
+                let tone = tones[tones.len() - 1]
+                let from: u64 = 0
+                for i in 0..=text.len() {
+                    if i < text.len() && text.byte(i) != '\n' { continue }
+                    if i > from {
+                        let start = line.text.len()
+                        line.text.push(untab(text[from..i].clone(), start))
+                        line.tones.push(syntax.Span { start, end: line.text.len(), tone })
+                    }
+                    if i < text.len() { lines.push(std.mem.replace(mut line, CodeLine { text: "", tones: [] })) }
+                    from = i + 1
+                }
+            }
+        }
+    }
+    if line.text.len() > 0 { lines.push(move line) }
+    lines
+}
+
+priv fn tone_of(class: str, outer: syntax.Tone) -> syntax.Tone {
+    match class {
+        "pl-c" | "pl-c pl-c1" => .Comment
+        "pl-c1" => .Constant
+        "pl-en" | "pl-e" => .Function
+        "pl-ent" => .Property
+        "pl-k" => .Keyword
+        "pl-s" | "pl-pds" | "pl-s1 pl-pds" => .StringLit
+        "pl-v" => .Type
+        "pl-mi1" => .Addition
+        "pl-md" => .Deletion
+        "pl-s1" | "pl-smi" => .Plain
+        _ => outer
+    }
+}
+
+/// Inline content being gathered. White space runs collapse to one space, as in a browser.
+priv struct Flow { text: Vec<Inline> = [], spaced: bool = true }
+
+priv fn Flow.put(mut f: Flow, raw: str, marks: u8, link: str) {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            if !f.spaced { out.push_byte(' ') }
+            f.spaced = true
+        } else {
+            out.push_byte(c)
+            f.spaced = false
+        }
+    }
+    let s = out.to_str() ?? ""
+    if s.is_empty() { return }
+    let n = f.text.len()
+    if n > 0 {
+        if f.text[n - 1] is .Text { marks: m, link: l, .. } && m == marks && l == link {
+            let joined = "${plain_of(f.text[n - 1])}$s"
+            f.text[n - 1] = .Text { text: joined, marks, link: link.clone() }
+            return
+        }
+    }
+    f.text.push(.Text { text: s, marks, link: link.clone() })
+}
+
+priv fn plain_of(t: Inline) -> str {
+    if t is .Text { text, .. } { text.clone() } else { "" }
+}
+
+priv fn Flow.words(mut f: Flow, raw: str) { f.put(raw, 0, "") }
+
+priv fn Flow.trim(mut f: Flow) {
+    while f.text.len() > 0 {
+        let n = f.text.len()
+        let blank = match f.text[n - 1] {
+            .Text { text, .. } => text.trim().is_empty()
+            .Break => true
+            .Image { .. } | .Chip { .. } => false
+        }
+        if !blank { break }
+        f.text.truncate(n - 1)
+    }
+}
+
+priv fn Flow.finish(mut f: Flow, mut out: Vec<Block>, side: Side) {
+    f.trim()
+    f.spaced = true
+    if f.text.len() == 0 { return }
+    out.push(.Para { side, text: std.mem.take(mut f.text) })
+}
+
+priv fn is_inline(name: str) -> bool {
+    match name {
+        "a" | "b" | "strong" | "i" | "em" | "code" | "tt" | "del" | "s" | "strike" | "kbd" | "span" | "img" | "br" | "sub" | "sup"
+            | "small" | "input" | "g-emoji" | "picture" | "source" | "u" | "ins" | "mark" | "font" | "samp" | "var" | "q" | "abbr"
+            | "time" | "cite" | "wbr" | "tool-tip" | "label" | "bdi" => true
+        _ => false
+    }
+}
+
+/// Reads inline content up to the close of `until`. Called at an inline element inside blocks, it
+/// stops before the first block or closing tag that isn't its own, and leaves it to the caller.
+priv fn read_inline(mut p: Reader, mut f: Flow, marks0: u8, link0: str, until: str) {
+    let names: Vec<str> = []
+    let marks: Vec<u8> = [marks0]
+    let links: Vec<str> = [link0.clone()]
+    loop {
+        let back = p.at
+        let m = marks[marks.len() - 1]
+        let l = links[links.len() - 1].clone()
+        match next(mut p) {
+            .End => return
+            .Words { text } => f.put(text, m, l)
+            .Close { name } => {
+                if name == until && names.len() == 0 {
+                    // Inside blocks the caller sees this close too; at a leaf it is spent here.
+                    if is_leaf(until) { return }
+                    p.at = back
+                    return
+                }
+                let at = names.len()
+                while at > 0 && names[at - 1] != name { at -= 1 }
+                if at == 0 {
+                    if is_leaf(until) { continue }
+                    p.at = back
+                    return
+                }
+                names.truncate(at - 1)
+                marks.truncate(at)
+                links.truncate(at)
+            }
+            .Open { name, attrs, alone } => {
+                match name {
+                    "br" => { f.trim_space(); f.text.push(.Break); f.spaced = true; continue }
+                    "img" => {
+                        let url = attr(attrs, "data-canonical-src") ?? ""
+                        let src = attr(attrs, "src") ?? ""
+                        if !src.is_empty() || !url.is_empty() {
+                            f.text.push(.Image {
+                                url: if src.is_empty() { url } else { src }, alt: attr(attrs, "alt") ?? "", link: l,
+                                width: number(attrs, "width"), height: number(attrs, "height"),
+                            })
+                            f.spaced = false
+                        }
+                        continue
+                    }
+                    "svg" | "style" | "script" | "template" | "math-renderer" | "tool-tip" => { if !alone { skip(mut p, name) }; continue }
+                    _ => {}
+                }
+                if alone { continue }
+                if !is_inline(name) {
+                    if !is_leaf(until) {
+                        p.at = back
+                        return
+                    }
+                    // A block inside a heading or a cell: keep its words, on their own line.
+                    if f.text.len() > 0 && !f.spaced { f.text.push(.Break); f.spaced = true }
+                }
+                let more: u8 = match name {
+                    "b" | "strong" => BOLD
+                    "i" | "em" | "var" | "cite" => ITALIC
+                    "code" | "tt" | "samp" => CODE
+                    "del" | "s" | "strike" => STRIKE
+                    "kbd" => KBD
+                    "sub" | "sup" | "small" => SMALL
+                    _ => 0
+                }
+                // The permalink beside a heading has no words, and an anchor with no address isn't a link.
+                let href = if name == "a" { attr(attrs, "href") ?? "" } else { "" }
+                names.push(name)
+                marks.push(m | more)
+                links.push(if href.is_empty() { l } else { href })
+            }
+        }
+    }
+}
+
+priv fn Flow.trim_space(mut f: Flow) {
+    let n = f.text.len()
+    if n == 0 { return }
+    if f.text[n - 1] is .Text { text, marks, link } && text.ends_with(" ") {
+        let cut = text[0..(text.len() - 1)].clone()
+        f.text[n - 1] = .Text { text: cut, marks, link: link.clone() }
+    }
+}
+
+/// Elements that hold only inline content.
+priv fn is_leaf(name: str) -> bool {
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "td" | "th" | "summary" => true
+        _ => false
+    }
+}

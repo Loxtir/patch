@@ -17,11 +17,14 @@ export const hostOf = (branch) => (branch === "main" ? HOST : `${alias(branch)}-
 /** What SST keeps it under. No branch can be named so that it takes the place of the real site. */
 export const stageOf = (branch) => (branch === "main" ? "production" : `branch-${alias(branch)}`)
 
+/** The release that has its apps. The real site has the newest one of main, which has no fixed name. */
+export const releaseOf = (branch) => (branch === "main" ? "" : `preview-${alias(branch)}`)
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const branch = process.argv[2]
   if (!branch) {
     console.error("Which branch?")
     process.exit(1)
   }
-  console.log(`host=${hostOf(branch)}\nstage=${stageOf(branch)}`)
+  console.log(`host=${hostOf(branch)}\nstage=${stageOf(branch)}\nrelease=${releaseOf(branch)}`)
 }

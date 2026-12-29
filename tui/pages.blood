@@ -1,0 +1,902 @@
+/// Each page as lines: what is in the middle, and what is beside it.
+namespace patch_tui
+
+/// Everything a page needs to become lines.
+@derive(Copy)
+pub struct Room { pub w: u64, pub side: u64 }
+
+pub fn main_lines(s: State, l: Look, w: u64) -> Vec<Line> {
+    if s.store.error(.Me) is .Some(e) && e is .NoCli | .SignedOut {
+        return [Line.new(), text_line(if e is .NoCli { "Get the GitHub CLI" } else { "Sign in with the GitHub CLI" }, l.bold), text_line(e.message(), l.muted), Line.new(), text_line("Then press r.", l.muted)]
+    }
+    match s.page {
+        .Home { search } => home(s, l, w, search)
+        .Code { repo, rev, path } => folder(s, l, w, repo, rev, path)
+        .File { repo, rev, path } => file(s, l, w, repo, rev, path)
+        .Commits { repo, rev, path, page } => commits(s, l, w, repo, rev, path, page)
+        .Commit { repo, sha } => commit(s, l, w, repo, sha)
+        .Releases { repo, page } => releases(s, l, w, repo, page)
+        .Tickets { repo, pulls, search, page } => tickets(s, l, w, repo, pulls, search, page)
+        .Thread { repo, number, tab } => thread(s, l, w, repo, number, tab)
+        .Actions { repo, workflow, page } => actions(s, l, w, repo, workflow, page)
+        .Run { repo, id, job } => run_lines(s, l, w, repo, id, job)
+    }
+}
+
+/// Beside the page on a wide terminal, and after it on a narrow one.
+pub fn side_lines(s: State, l: Look, w: u64) -> Vec<Line> {
+    match s.page {
+        .Code { repo, path, .. } => if path.is_empty() { about_repo(s, l, w, repo) } else { [] }
+        .Thread { repo, number, tab } => match tab { .Talk => thread_side(s, l, w, repo, number), .Files => file_tree(s, l, w), _ => [] }
+        .Actions { repo, workflow, .. } => workflows(s, l, w, repo, workflow)
+        .Run { repo, id, job } => jobs(s, l, w, repo, id, job)
+        _ => []
+    }
+}
+
+/// `Loading…`, or why there is nothing.
+priv fn waiting(s: State, l: Look, q: patch.Query) -> Vec<Line> {
+    if s.store.error(q) is .Some(e) { return [Line.new(), text_line(if e is .NotFound { "Not found" } else { "Couldn't load this" }, l.bold), text_line(e.message(), l.muted)] }
+    [Line.new(), text_line("Loading…", l.muted)]
+}
+
+priv fn put_all(mut out: Vec<Line>, move more: Vec<Line>) { for x in move more { out.push(move x) } }
+
+priv fn row(move act: Do) -> Line {
+    let x = Line.new()
+    x.act = .Some(move act)
+    x
+}
+
+priv fn head(name: str, n: u64, l: Look) -> Line {
+    let x = text_line(name, l.bold)
+    if n > 0 { x.put("  ${patch.commas(n)}", l.muted) }
+    x
+}
+
+priv fn pager(mut out: Vec<Line>, l: Look, page: u64, more: bool, to: u64 -> patch.Page from { to }) {
+    if page <= 1 && !more { return }
+    out.push(Line.new())
+    if more { let x = row(.Go { page: to(page + 1) }); x.put("Next page →", l.accent); x.key = "next"; out.push(move x) }
+    if page > 1 { let x = row(.Go { page: to(page - 1) }); x.put("← Previous page", l.accent); x.key = "previous"; out.push(move x) }
+}
+
+priv fn home(s: State, l: Look, w: u64, search: str) -> Vec<Line> {
+    let q = if search.is_empty() { patch.Query.MyRepos } else { patch.Query.FindRepos { text: search.clone() } }
+    let out: Vec<Line> = [text_line(if search.is_empty() { "Your repositories" } else { "Repositories matching “$search”" }, l.bold), Line.new()]
+    let .Some(answer) = s.store.look(q) else { put_all(mut out, waiting(s, l, q)); return out }
+    let .Repos { repos } = answer else { return out }
+    if repos.len() == 0 { out.push(text_line(if search.is_empty() { "None yet. Press : to go to any repository." } else { "Nothing matches." }, l.muted)) }
+    for r in repos {
+        let x = row(.Go { page: .Code { repo: r.id.clone(), rev: "", path: "" } })
+        x.put("${r.id.owner}/", l.accent)
+        x.put(r.id.name, strong(l.accent))
+        if r.is_private { x.put("  Private", l.muted) }
+        if r.is_archived { x.put("  Archived", l.warn) }
+        x.end_with(w, patch.ago(r.pushed, l.now), l.faint)
+        out.push(move x)
+        if !r.about.is_empty() { let y = text_line("  ${r.about}", l.muted); y.cut(w); out.push(move y) }
+        let f = Line.new()
+        f.put("  ", l.muted)
+        if !r.language.is_empty() { f.put("● ", tui.Style { foreground: hex(r.language_color) }); f.put("${r.language}  ", l.muted) }
+        if r.stars > 0 { f.put("★ ${patch.commas(r.stars)}  ", l.muted) }
+        if r.forks > 0 { f.put("${patch.commas(r.forks)} forks", l.muted) }
+        if f.spans.len() > 1 { out.push(move f) }
+        out.push(Line.new())
+    }
+    out
+}
+
+/// A commit in one line: how it went, who, what, which and when.
+priv fn commit_line(l: Look, w: u64, repo: patch.RepoId, c: patch.Commit) -> Line {
+    let x = row(.Go { page: .Commit { repo: repo.clone(), sha: c.sha.clone() } })
+    if c.check != .None { let (sign, style) = l.check(c.check); x.put("$sign ", style) }
+    x.put("${c.author.login} ", l.bold)
+    x.put(c.title, l.muted)
+    x.end_with(w, "${patch.short_sha(c.sha)} · ${patch.ago(c.at, l.now)}", l.faint)
+    x
+}
+
+priv fn folder(s: State, l: Look, w: u64, repo: patch.RepoId, rev: str, path: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let shown = if !rev.is_empty() { rev.clone() } else if s.store.repo(repo) is .Some(i) { i.branch.clone() } else { "HEAD" }
+    let b = row(.Ask { what: .Refs })
+    b.put(shown, l.bold)
+    if s.store.repo(repo) is .Some(i) { b.put("   ${patch.plural(i.branches, "branch", "branches")}  ${patch.plural(i.tags, "tag", "tags")}", l.muted) }
+    if !path.is_empty() { b.put("   $path/", l.accent) }
+    out.push(move b)
+    let q = patch.Query.Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() }
+    let .Some(entries) = s.store.dir(repo, rev, path) else { put_all(mut out, waiting(s, l, q)); return out }
+    if s.store.look(patch.latest_query(repo, rev, path, entries, 0)) is .Some(.Latest { newest, all, .. }) {
+        if newest is .Some(c) { out.push(commit_line(l, w, repo, c)) }
+        let h = row(.Go { page: .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: 1 } })
+        h.put(if path.is_empty() { patch.plural(all, "commit", "commits") } else { "History" }, l.muted)
+        out.push(move h)
+    }
+    out.push(text_line(repeat("─", w), l.edge))
+    if !path.is_empty() { let u = row(.Go { page: .Code { repo: repo.clone(), rev: rev.clone(), path: patch.dir_name(path) } }); u.put("  ..", l.accent); out.push(move u) }
+    let nw = if w > 90 { w * 3 / 10 } else { w * 4 / 10 }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let is_file = e.kind == .File || e.kind == .Link
+        let to = if is_file { patch.Page.File { repo: repo.clone(), rev: rev.clone(), path: e.path.clone() } } else { patch.Page.Code { repo: repo.clone(), rev: rev.clone(), path: e.path.clone() } }
+        let x = row(.Go { page: to })
+        x.key = e.path.clone()
+        match e.kind {
+            .Dir => { x.put("▸ ", l.accent); x.put("${e.name}/", l.accent) }
+            .File => x.put("  ${e.name}", l.fg)
+            .Link => x.put("↪ ${e.name}", l.fg)
+            .Submodule => x.put("◆ ${e.name}", l.done)
+        }
+        let answer = s.store.look(patch.latest_query(repo, rev, path, entries, i / patch.LATEST_PART))
+        if answer is .Some(.Latest { each, .. }) && i % patch.LATEST_PART < each.len() {
+            if each[i % patch.LATEST_PART] is .Some(c) {
+                x.cut(nw)
+                x.put(blanks(nw + 2 - x.width()), tui.Style {})
+                x.put(c.title, l.muted)
+                x.end_with(w, patch.ago(c.at, l.now), l.faint)
+            }
+        }
+        x.cut(w)
+        out.push(move x)
+    }
+    if s.store.look(.Readme { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) is .Some(.Page { doc }) {
+        out.push(Line.new())
+        out.push(text_line("── README ${repeat("─", if w > 10 { w - 10 } else { 0 })}", l.edge))
+        out.push(Line.new())
+        put_all(mut out, doc_lines(doc, prose_w(w), l, s.open, "page"))
+    }
+    out
+}
+
+/// Text is easier to read when its lines aren't as long as a wide terminal's.
+priv fn prose_w(w: u64) -> u64 { if w > 104 { 104 } else { w } }
+
+priv fn about_repo(s: State, l: Look, w: u64, repo: patch.RepoId) -> Vec<Line> {
+    let .Some(i) = s.store.repo(repo) else { return [] }
+    let out: Vec<Line> = [text_line("About", l.bold)]
+    let about = patch.Doc.from_text(if i.about.is_empty() { "No description" } else { i.about })
+    put_all(mut out, doc_lines(about, w, l, s.open, "about"))
+    if !i.homepage.is_empty() { let x = row(.Browse { url: i.homepage.clone() }); x.put(i.homepage.replace("https://", ""), l.accent); x.cut(w); out.push(move x) }
+    if i.is_fork && !i.parent.is_empty() && patch.RepoId.parse(i.parent) is .Some(p) { let x = row(.Go { page: .Code { repo: p, rev: "", path: "" } }); x.put("Forked from ", l.muted); x.put(i.parent, l.accent); x.cut(w); out.push(move x) }
+    out.push(Line.new())
+    let f = Line.new()
+    f.put(if i.starred { "★ " } else { "☆ " }, if i.starred { l.warn } else { l.muted })
+    f.put("${patch.short_count(i.stars)}  ", l.bold)
+    f.put("${patch.short_count(i.forks)}", l.bold)
+    f.put(" forks  ", l.muted)
+    f.put(patch.short_count(i.watchers), l.bold)
+    f.put(" watching", l.muted)
+    f.cut(w)
+    out.push(move f)
+    if !i.license.is_empty() { out.push(text_line(i.license, l.muted)) }
+    if i.topics.len() > 0 {
+        let words: Vec<patch.Inline> = []
+        for t in i.topics { words.push(.Text { text: "#$t ", marks: 0, link: "" }) }
+        put_all(mut out, flow(words, w, l.accent, l))
+    }
+    out.push(Line.new())
+    let r = row(.Go { page: .Releases { repo: repo.clone(), page: 1 } })
+    r.put("Releases", l.bold)
+    if i.releases > 0 { r.put("  ${patch.commas(i.releases)}", l.muted) }
+    out.push(move r)
+    if i.latest is .Some(x) {
+        let y = text_line(x.name, l.good)
+        y.end_with(w, patch.ago(x.at, l.now), l.faint)
+        out.push(move y)
+    } else { out.push(text_line("None published", l.muted)) }
+    let total: u64 = 0
+    for x in i.languages { total += x.size }
+    if total > 0 {
+        out.push(Line.new())
+        out.push(text_line("Languages", l.bold))
+        let bar = Line.new()
+        let used: u64 = 0
+        for k in 0..i.languages.len() {
+            let x = i.languages[k]
+            let n = (x.size * w + total / 2) / total
+            if k + 1 == i.languages.len() || used + n > w { n = w - used }
+            bar.put(repeat("━", n), tui.Style { foreground: hex(x.color) })
+            used += n
+        }
+        out.push(move bar)
+        for k in 0..i.languages.len() {
+            if k >= 6 { break }
+            let x = i.languages[k]
+            let t = (x.size * 1000 + total / 2) / total
+            let y = text_line("● ", tui.Style { foreground: hex(x.color) })
+            y.put(x.name, l.fg)
+            y.end_with(w, "${t / 10}.${t % 10}%", l.muted)
+            out.push(move y)
+        }
+    }
+    if s.store.look(.Contributors { repo: repo.clone() }) is .Some(.People { people, total: n }) && people.len() > 0 {
+        out.push(Line.new())
+        out.push(head("Contributors", n, l))
+        let words: Vec<patch.Inline> = []
+        for p in people { words.push(.Text { text: "${p.login} ", marks: 0, link: "https://github.com/${p.login}" }) }
+        put_all(mut out, flow(words, w, l.muted, l))
+    }
+    out
+}
+
+priv fn file(s: State, l: Look, w: u64, repo: patch.RepoId, rev: str, path: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let b = row(.Go { page: .Code { repo: repo.clone(), rev: rev.clone(), path: patch.dir_name(path) } })
+    b.put(if patch.dir_name(path).is_empty() { "" } else { "${patch.dir_name(path)}/" }, l.accent)
+    b.put(patch.base_name(path), l.bold)
+    if !rev.is_empty() { b.put("  ${if rev.len() == 40 { patch.short_sha(rev) } else { rev.clone() }}", l.muted) }
+    b.cut(w)
+    out.push(move b)
+    if s.store.look(.Latest { repo: repo.clone(), rev: rev.clone(), path: path.clone(), names: [], part: 0 }) is .Some(.Latest { newest, .. }) && newest is .Some(c) { out.push(commit_line(l, w, repo, c)) }
+    let q = patch.Query.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() }
+    let .Some(answer) = s.store.look(q) else { put_all(mut out, waiting(s, l, q)); return out }
+    let .Blob { blob } = answer else { return out }
+    out.push(text_line(if blob.is_binary { patch.file_size(blob.size) } else { "${patch.plural(blob.lines.len(), "line", "lines")} · ${patch.file_size(blob.size)}${if patch.is_markdown(path) { if s.raw { " · v shows it as a document" } else { " · v shows the source" } } else { "" }}" }, l.muted))
+    out.push(text_line(repeat("─", w), l.edge))
+    if blob.is_binary { out.push(text_line("This file is binary. o opens it on github.com.", l.muted)); return out }
+    if patch.is_markdown(path) && !s.raw {
+        let p = patch.Query.Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }
+        if s.store.look(p) is .Some(.Page { doc }) { put_all(mut out, doc_lines(doc, prose_w(w), l, s.open, "page")) } else { put_all(mut out, waiting(s, l, p)) }
+        return out
+    }
+    let pad = "${blob.lines.len()}".len()
+    for i in 0..blob.lines.len() {
+        let c = blob.lines[i]
+        put_all(mut out, indent(code_lines(c.text, c.tones, less(w, pad + 2), l), ("${right("${i + 1}", pad)}  ", l.faint), (blanks(pad + 2), tui.Style {})))
+    }
+    out
+}
+
+/// A number at the right of its column.
+pub fn right(s: str, w: u64) -> str { if s.len() >= w { s.clone() } else { "${blanks(w - s.len())}$s" } }
+
+priv fn commits(s: State, l: Look, w: u64, repo: patch.RepoId, rev: str, path: str, page: u64) -> Vec<Line> {
+    let out: Vec<Line> = [text_line(if path.is_empty() { "Commits" } else { "History of $path" }, l.bold)]
+    let q = patch.Query.Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page }
+    let .Some(answer) = s.store.look(q) else { put_all(mut out, waiting(s, l, q)); return out }
+    let .Commits { commits: list, more } = answer else { return out }
+    put_all(mut out, commit_list(l, w, repo, list))
+    pager(mut out, l, page, more, { n => .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: n } })
+    out
+}
+
+priv fn commit_list(l: Look, w: u64, repo: patch.RepoId, list: Vec<patch.Commit>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let day = ""
+    for c in list {
+        let d = patch.full_day(c.at)
+        if d != day { out.push(Line.new()); out.push(text_line("Commits on $d", l.muted)); day = d }
+        let x = row(.Go { page: .Commit { repo: repo.clone(), sha: c.sha.clone() } })
+        if c.check != .None { let (sign, style) = l.check(c.check); x.put("$sign ", style) }
+        x.put(c.title, l.fg)
+        x.put("  ${c.author.login}", l.muted)
+        x.end_with(w, "${patch.short_sha(c.sha)} · ${patch.ago(c.at, l.now)}", l.faint)
+        out.push(move x)
+    }
+    out
+}
+
+priv fn commit(s: State, l: Look, w: u64, repo: patch.RepoId, sha: str) -> Vec<Line> {
+    let q = patch.Query.Commit { repo: repo.clone(), sha: sha.clone() }
+    let .Some(answer) = s.store.look(q) else { return waiting(s, l, q) }
+    let .Commit { commit: c, files, additions, deletions } = answer else { return [] }
+    let out = flow([.Text { text: c.title.clone(), marks: patch.BOLD, link: "" }], w, l.bold, l)
+    if !c.body.is_empty() { put_all(mut out, doc_lines(patch.Doc.from_text(c.body), w, Look { fg: l.muted, ..l }, s.open, "body")) }
+    let by = text_line(c.author.login, l.bold)
+    by.put(" committed ${patch.when(c.at, l.now)}   ${patch.short_sha(c.sha)}", l.muted)
+    for p in c.parents { by.put("   parent ", l.muted); by.link(patch.short_sha(p.clone()), l.accent, .Go { page: .Commit { repo: repo.clone(), sha: p.clone() } }) }
+    out.push(move by)
+    out.push(changed(l, files.len(), additions, deletions))
+    put_all(mut out, diff_lines(s, l, w))
+    out
+}
+
+priv fn changed(l: Look, n: u64, a: u64, d: u64) -> Line {
+    let x = text_line("${patch.plural(n, "file", "files")} changed  ", l.muted)
+    x.put("+${patch.commas(a)} ", l.good)
+    x.put("−${patch.commas(d)}", l.bad)
+    x
+}
+
+priv fn releases(s: State, l: Look, w: u64, repo: patch.RepoId, page: u64) -> Vec<Line> {
+    let q = patch.Query.Releases { repo: repo.clone(), page }
+    let .Some(answer) = s.store.look(q) else { return waiting(s, l, q) }
+    let .Releases { releases: list, more } = answer else { return [] }
+    if list.len() == 0 { return [text_line("No releases", l.muted)] }
+    let latest = if s.store.repo(repo) is .Some(info) && info.latest is .Some(r) { r.tag.clone() } else { "" }
+    let out: Vec<Line> = []
+    for i in 0..list.len() {
+        let r = list[i]
+        // The newest starts open.
+        let open = s.open.contains("release/${r.tag}") != (i == 0)
+        let x = row(.Flip { key: "release/${r.tag}" })
+        x.key = "release/${r.tag}"
+        x.put(if open { "▾ " } else { "▸ " }, l.muted)
+        x.put(r.name, l.bold)
+        if r.tag == latest { x.put("  Latest", l.good) }
+        if r.is_pre { x.put("  Pre-release", l.warn) }
+        if r.is_draft { x.put("  Draft", l.muted) }
+        x.end_with(w, "${r.tag} · ${r.author.login} · ${patch.when(r.at, l.now)}", l.faint)
+        out.push(move x)
+        if !open { continue }
+        out.push(Line.new())
+        put_all(mut out, indent(doc_lines(r.body, less(prose_w(w), 2), l, s.open, "release/${r.tag}"), ("  ", tui.Style {}), ("  ", tui.Style {})))
+        if r.assets.len() > 0 {
+            out.push(Line.new())
+            out.push(text_line("  Assets  ${r.assets.len()}", l.bold))
+            for a in r.assets {
+                let y = row(.Browse { url: a.url.clone() })
+                y.put("    ${a.name}", l.accent)
+                y.end_with(prose_w(w), if a.size > 0 { patch.file_size(a.size) } else { "" }, l.faint)
+                out.push(move y)
+            }
+        }
+        out.push(Line.new())
+    }
+    pager(mut out, l, page, more, { n => .Releases { repo: repo.clone(), page: n } })
+    out
+}
+
+priv fn tickets(s: State, l: Look, w: u64, repo: patch.RepoId, pulls: bool, search: str, page: u64) -> Vec<Line> {
+    let q = patch.Query.Tickets { repo: repo.clone(), pulls, search: search.clone(), page }
+    let top = text_line(if pulls { "Pull requests " } else { "Issues " }, l.bold)
+    top.put(search, l.accent)
+    let out: Vec<Line> = [move top]
+    let .Some(answer) = s.store.look(q) else { put_all(mut out, waiting(s, l, q)); return out }
+    let .Tickets { tickets: list, total, open, closed } = answer else { return out }
+    let counts = Line.new()
+    counts.link("${patch.commas(open)} open", l.muted, .Go { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:open"), page: 1 } })
+    counts.put("  ·  ", l.faint)
+    counts.link("${patch.commas(closed)} closed", l.muted, .Go { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:closed"), page: 1 } })
+    out.push(move counts)
+    out.push(text_line(repeat("─", w), l.edge))
+    if list.len() == 0 { out.push(text_line(if pulls { "No pull requests match." } else { "No issues match." }, l.muted)) }
+    for t in list {
+        let x = row(.Go { page: .Thread { repo: repo.clone(), number: t.number, tab: .Talk } })
+        x.key = "#${t.number}"
+        let (sign, style) = l.ticket(t.state, t.is_pull)
+        x.put("$sign ", style)
+        x.put(t.title, l.bold)
+        for y in t.labels { x.put(" ", tui.Style {}); x.put(" ${y.name} ", l.label(y.color)) }
+        if t.comments > 0 { x.end_with(w, "${t.comments} ✉", l.faint) } else { x.cut(w) }
+        out.push(move x)
+        let y = text_line("  ${t.about(l.now)}", l.muted)
+        y.cut(w)
+        out.push(move y)
+    }
+    pager(mut out, l, page, total > page * 25, { n => .Tickets { repo: repo.clone(), pulls, search: search.clone(), page: n } })
+    out
+}
+
+priv fn thread(s: State, l: Look, w: u64, repo: patch.RepoId, number: u64, tab: patch.ThreadTab) -> Vec<Line> {
+    let q = patch.Query.Thread { repo: repo.clone(), number }
+    let .Some(t) = s.store.thread(repo, number) else { return waiting(s, l, q) }
+    let out = flow([.Text { text: "${t.title} ", marks: patch.BOLD, link: "" }, .Text { text: "#$number", marks: 0, link: "" }], w, l.fg, l)
+    let (sign, style) = l.ticket(t.state, t.pull is .Some(_))
+    let st = text_line(" $sign ${t.state.word()} ", tui.Style { reverse: true, bold: true, ..style })
+    if t.pull is .Some(p) {
+        let who = if t.state == .Merged && !p.merged_by.is_empty() { p.merged_by.clone() } else { t.opening.by.login.clone() }
+        st.put("  $who", l.bold)
+        st.put(if t.state == .Merged { " merged ${patch.plural(p.commits, "commit", "commits")} into " } else { " wants to merge ${patch.plural(p.commits, "commit", "commits")} into " }, l.muted)
+        st.put(p.base, l.accent)
+        st.put(" from ", l.muted)
+        st.put(if p.head_owner == repo.owner || p.head_owner.is_empty() { p.head.clone() } else { "${p.head_owner}:${p.head}" }, l.accent)
+        if t.state == .Merged { st.put(" ${patch.when(p.merged_at, l.now)}", l.muted) }
+    } else {
+        st.put("  ${t.opening.by.login}", l.bold)
+        st.put(" opened ${patch.when(t.opening.at, l.now)} · ${patch.plural(t.comments, "comment", "comments")}", l.muted)
+    }
+    st.cut(w)
+    out.push(move st)
+    match tab {
+        .Talk => put_all(mut out, timeline(s, l, prose_w(w), repo, t))
+        .Commits => {
+            let q = patch.Query.PullCommits { repo: repo.clone(), number }
+            if s.store.look(q) is .Some(.Commits { commits: list, .. }) { put_all(mut out, commit_list(l, w, repo, list)) } else { put_all(mut out, waiting(s, l, q)) }
+        }
+        .Checks => put_all(mut out, checks(s, l, w, repo, number))
+        .Files => {
+            if t.pull is .Some(p) { out.push(changed(l, p.files, p.additions, p.deletions)) }
+            let q = patch.Query.PullFiles { repo: repo.clone(), number, page: 1 }
+            if s.store.look(q) is .None { put_all(mut out, waiting(s, l, q)) } else { put_all(mut out, diff_lines(s, l, w)) }
+        }
+    }
+    out
+}
+
+/// Someone's words under their name.
+priv fn comment(s: State, l: Look, w: u64, key: str, c: patch.Comment, verb: str) -> Vec<Line> {
+    let h = text_line("╭ ", l.edge)
+    h.put(c.by.login, l.bold)
+    h.put(" $verb ${patch.when(c.at, l.now)}", l.muted)
+    if !c.role.is_empty() { h.end_with(w, c.role, l.faint) }
+    let inner: Vec<Line> = if c.body.is_empty() { [text_line("No description provided.", tui.Style { italic: true, ..l.muted })] } else { doc_lines(c.body, less(w, 2), l, s.open, key) }
+    if c.reactions.len() > 0 {
+        inner.push(Line.new())
+        let r = Line.new()
+        for x in c.reactions { r.put("${x.emoji} ${x.count}   ", l.muted) }
+        inner.push(move r)
+    }
+    let out: Vec<Line> = [move h]
+    put_all(mut out, indent(move inner, ("│ ", l.edge), ("│ ", l.edge)))
+    out.push(text_line("╰${repeat("─", if w > 1 { w - 1 } else { 0 })}", l.edge))
+    out
+}
+
+priv fn note_sign(l: Look, s: patch.Sign) -> (str, tui.Style) {
+    match s {
+        .Closed => ("✓", l.done)
+        .NotPlanned => ("⊘", l.muted)
+        .Reopened => ("⊙", l.good)
+        .Merged => ("✓", l.done)
+        .Draft => ("⇄", l.muted)
+        .Push | .Branch => ("↑", l.muted)
+        .Link => ("↪", l.muted)
+        .Eye => ("◉", l.muted)
+        .Tag | .Person | .Pencil | .Milestone | .Lock | .Pin | .Dot => ("•", l.muted)
+    }
+}
+
+priv fn timeline(s: State, l: Look, w: u64, repo: patch.RepoId, t: patch.Thread) -> Vec<Line> {
+    let out: Vec<Line> = [Line.new()]
+    put_all(mut out, comment(s, l, w, "c0", t.opening, "commented"))
+    s.store.each_event(repo, t.number) { i, e =>
+        match e {
+            .Comment { comment: c } => { out.push(Line.new()); put_all(mut out, comment(s, l, w, "e$i", c, "commented")) }
+            .Commit { commit: c } => {
+                let x = row(.Go { page: .Commit { repo: repo.clone(), sha: c.sha.clone() } })
+                x.put("  ○ ", l.muted)
+                if c.check != .None { let (sign, style) = l.check(c.check); x.put("$sign ", style) }
+                x.put(c.title, l.muted)
+                x.end_with(w, patch.short_sha(c.sha), l.faint)
+                out.push(move x)
+            }
+            .Note { sign, by, at, text } => {
+                let (mark, style) = note_sign(l, sign)
+                put_all(mut out, indent(flow(patch.note_words(by, text, at, l.now), less(w, 4), l.muted, l), ("  $mark ", style), ("    ", tui.Style {})))
+            }
+            .Review { id, state, comment: c } => {
+                let (mark, style, words) = match state {
+                    .Approved => ("✓", l.good, "approved these changes")
+                    .ChangesRequested => ("✗", l.bad, "requested changes")
+                    .Dismissed => ("◉", l.muted, "left a review that was dismissed")
+                    .Pending => ("◉", l.muted, "started a review")
+                    .Commented => ("◉", l.muted, "reviewed")
+                }
+                let x = text_line("  $mark ", style)
+                x.put(c.by.login, l.bold)
+                x.put(" $words ${patch.when(c.at, l.now)}", l.muted)
+                out.push(move x)
+                if !c.body.is_empty() { put_all(mut out, comment(s, l, w, "e$i", c, "left a comment")) }
+                if s.store.look(.ReviewThreads { repo: repo.clone(), number: t.number }) is .Some(.ReviewThreads { threads }) {
+                    for k in 0..threads.len() { if threads[k].review == id { put_all(mut out, indent(talk(s, l, less(w, 4), k, threads[k], true), ("    ", tui.Style {}), ("    ", tui.Style {}))) } }
+                }
+            }
+        }
+    }
+    if t.pull is .Some(p) && (t.state is .Open | .Draft) {
+        out.push(Line.new())
+        let sum = row(.Go { page: .Thread { repo: repo.clone(), number: t.number, tab: .Checks } })
+        if s.store.look(.PullChecks { repo: repo.clone(), number: t.number }) is .Some(.Checks { checks: list }) && list.len() > 0 {
+            let (good, bad, live, other) = patch.tally_checks(list)
+            let (sign, style) = l.check(if bad > 0 { .Failed } else if live > 0 { .Running } else { .Passed })
+            sum.put("$sign ", style)
+            sum.put(patch.checks_words(good, bad, live, other), l.fg)
+            out.push(move sum)
+        }
+        match p.decision {
+            "APPROVED" => out.push(text_line("✓ Changes approved", l.good))
+            "CHANGES_REQUESTED" => out.push(text_line("✗ Changes requested", l.bad))
+            "REVIEW_REQUIRED" => out.push(text_line("● Review required", l.warn))
+            _ => {}
+        }
+        match p.mergeable {
+            "CONFLICTING" => out.push(text_line("✗ This branch has conflicts that must be resolved", l.warn))
+            "MERGEABLE" => out.push(text_line("✓ No conflicts with the base branch", l.good))
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A conversation on a line of a diff; with `quote`, under the lines it is about.
+priv fn talk(s: State, l: Look, w: u64, k: u64, t: patch.ReviewThread, quote: bool) -> Vec<Line> {
+    let open = s.open.contains("talk/$k") == t.is_resolved
+    let h = row(.Flip { key: "talk/$k" })
+    h.put(if open { "▾ " } else { "▸ " }, l.muted)
+    if quote { h.put(t.path, l.fg) } else { h.put(patch.plural(t.comments.len(), "comment", "comments"), l.fg) }
+    if t.is_resolved { h.put("  Resolved", l.good) }
+    if t.is_outdated { h.put("  Outdated", l.warn) }
+    if quote && !open { h.put("  ${patch.plural(t.comments.len(), "comment", "comments")}", l.muted) }
+    h.cut(w)
+    let out: Vec<Line> = [move h]
+    if !open { return out }
+    if quote {
+        let first = if t.hunk.len() > 4 { t.hunk.len() - 4 } else { 0 }
+        for i in first..t.hunk.len() { put_all(mut out, unified(l, w, t.hunk[i])) }
+    }
+    for i in 0..t.comments.len() { put_all(mut out, comment(s, l, w, "t$k/$i", t.comments[i], "commented")) }
+    out
+}
+
+priv fn thread_side(s: State, l: Look, w: u64, repo: patch.RepoId, number: u64) -> Vec<Line> {
+    let .Some(t) = s.store.thread(repo, number) else { return [] }
+    let out: Vec<Line> = []
+    if t.pull is .Some(p) {
+        out.push(text_line("Reviewers", l.bold))
+        if p.reviewers.len() == 0 { out.push(text_line("No reviews", l.muted)) }
+        for r in p.reviewers {
+            let (sign, style) = match r.state { .Some(.Approved) => ("✓", l.good), .Some(.ChangesRequested) => ("✗", l.bad), .Some(_) => ("◉", l.muted), .None => ("○", l.warn) }
+            let x = text_line("$sign ", style)
+            x.put(r.who.login, l.fg)
+            out.push(move x)
+        }
+        out.push(Line.new())
+    }
+    out.push(text_line("Assignees", l.bold))
+    if t.assignees.len() == 0 { out.push(text_line("No one", l.muted)) }
+    for a in t.assignees { out.push(text_line(a.login, l.fg)) }
+    out.push(Line.new())
+    out.push(text_line("Labels", l.bold))
+    if t.labels.len() == 0 { out.push(text_line("None", l.muted)) }
+    let chips: Vec<patch.Inline> = []
+    for x in t.labels { chips.push(.Chip { name: x.name.clone(), color: x.color }); chips.push(.Text { text: " ", marks: 0, link: "" }) }
+    if chips.len() > 0 { put_all(mut out, flow(chips, w, l.fg, l)) }
+    if !t.milestone.is_empty() {
+        out.push(Line.new())
+        out.push(text_line("Milestone", l.bold))
+        let done = t.milestone_done * w / 100
+        let bar = text_line(repeat("━", done), l.good)
+        bar.put(repeat("━", w - done), l.edge)
+        out.push(move bar)
+        out.push(text_line(t.milestone, l.fg))
+    }
+    if t.linked.len() > 0 {
+        out.push(Line.new())
+        out.push(text_line("Development", l.bold))
+        for x in t.linked {
+            let y = row(.Go { page: .Thread { repo: repo.clone(), number: x.number, tab: .Talk } })
+            let (sign, style) = l.ticket(x.state, x.is_pull)
+            y.put("$sign ", style)
+            y.put("#${x.number} ${x.title}", l.accent)
+            y.cut(w)
+            out.push(move y)
+        }
+    }
+    out.push(Line.new())
+    out.push(head("Participants", t.participant_count, l))
+    let names: Vec<patch.Inline> = []
+    for p in t.participants { names.push(.Text { text: "${p.login} ", marks: 0, link: "" }) }
+    put_all(mut out, flow(names, w, l.muted, l))
+    out
+}
+
+priv fn checks(s: State, l: Look, w: u64, repo: patch.RepoId, number: u64) -> Vec<Line> {
+    let q = patch.Query.PullChecks { repo: repo.clone(), number }
+    let .Some(answer) = s.store.look(q) else { return waiting(s, l, q) }
+    let .Checks { checks: list } = answer else { return [] }
+    if list.len() == 0 { return [Line.new(), text_line("No checks on the latest commit", l.muted)] }
+    let (good, bad, live, other) = patch.tally_checks(list)
+    let out: Vec<Line> = [text_line(patch.checks_words(good, bad, live, other), l.muted)]
+    let groups: Vec<str> = []
+    for c in list { if !groups.contains(c.group) { groups.push(c.group.clone()) } }
+    for g in groups {
+        out.push(Line.new())
+        out.push(text_line(if g.is_empty() { "Other checks" } else { g }, l.bold))
+        for c in list {
+            if c.group != g { continue }
+            let x = row(if c.run != 0 { Do.Go { page: .Run { repo: repo.clone(), id: c.run, job: c.job } } } else { Do.Browse { url: c.url.clone() } })
+            let (sign, style) = l.check(c.check)
+            x.put("$sign ", style)
+            x.put(c.name, l.fg)
+            x.put("  ${if c.about.is_empty() { c.check.word() } else { c.about.clone() }}", l.muted)
+            if c.ended > c.started && c.started > 0 { x.end_with(w, patch.duration(c.ended - c.started), l.faint) } else { x.cut(w) }
+            out.push(move x)
+        }
+    }
+    out
+}
+
+/// The changed files as folders; opening one goes to its diff.
+priv fn file_tree(s: State, l: Look, w: u64) -> Vec<Line> {
+    let files: Vec<(str, patch.FileStatus)> = []
+    s.store.each_file(s.page) { f => files.push((f.path.clone(), f.status)) }
+    let out: Vec<Line> = [text_line("Files", l.bold)]
+    for x in patch.diff_leaves(files, s.open) {
+        let y = row(if x.is_dir { Do.Flip { key: "dtree/${x.path}" } } else { Do.Jump { key: "file/${x.path}" } })
+        y.put(blanks(x.depth * 2), tui.Style {})
+        if x.is_dir { y.put(if s.open.contains("dtree/${x.path}") { "▸ " } else { "▾ " }, l.muted); y.put(x.name, l.muted) } else {
+            let (sign, style) = match x.status { .Added => ("+ ", l.good), .Removed => ("− ", l.bad), .Renamed => ("→ ", l.muted), .Modified => ("• ", l.warn) }
+            y.put(sign, style)
+            y.put(x.name, l.fg)
+        }
+        y.cut(w)
+        out.push(move y)
+    }
+    out
+}
+
+/// Every changed file of the page, line by line.
+priv fn diff_lines(s: State, l: Look, w: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    s.store.each_file(s.page) { f => put_all(mut out, one_diff(s, l, w, f)) }
+    out
+}
+
+priv fn one_diff(s: State, l: Look, w: u64, f: patch.FileDiff) -> Vec<Line> {
+    let shut = s.open.contains("file/${f.path}")
+    let h = row(.Flip { key: "file/${f.path}" })
+    h.key = "file/${f.path}"
+    h.fill = l.raised
+    h.put(if shut { "▸ " } else { "▾ " }, l.muted)
+    h.put(if f.status == .Renamed && !f.old_path.is_empty() { "${f.old_path} → ${f.path}" } else { f.path.clone() }, l.bold)
+    if f.status == .Added { h.put("  Added", l.good) } else if f.status == .Removed { h.put("  Deleted", l.bad) }
+    h.end_with(w, "+${patch.commas(f.additions)} −${patch.commas(f.deletions)}", l.muted)
+    let out: Vec<Line> = [Line.new(), move h]
+    if shut { return out }
+    if f.rows.len() == 0 { out.push(text_line(if f.note.is_empty() { "Nothing to show" } else { f.note }, l.muted)); return out }
+    let on: Vec<(u64, u64)> = []
+    if s.page is .Thread { repo, number, .. } && s.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
+        for k in 0..threads.len() { if threads[k].path == f.path && !threads[k].is_outdated && threads[k].line != 0 { on.push((k, threads[k].line)) } }
+    }
+    if s.split && w >= 100 { put_all(mut out, split_rows(l, w, f.rows)) } else {
+        for r in f.rows {
+            put_all(mut out, unified(l, w, r))
+            if on.len() == 0 { continue }
+            if s.page is .Thread { repo, number, .. } && s.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
+                for x in on {
+                    let t = threads[x.0]
+                    let here = if t.is_old { r.old == x.1 && r.kind != .Added } else { r.new == x.1 && r.kind != .Removed }
+                    if here { put_all(mut out, indent(talk(s, l, less(if w > 100 { 100 } else { w }, 12), x.0, t, false), (blanks(12), tui.Style {}), (blanks(12), tui.Style {}))) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn shade(l: Look, k: patch.RowKind) -> (ui.tokens.PackedColor, ui.tokens.PackedColor) {
+    match k {
+        .Added => (l.added, l.added_word)
+        .Removed => (l.removed, l.removed_word)
+        .Hunk => (l.hunk, l.hunk)
+        .Same | .NoNewline => (ui.tokens.PackedColor.default(), ui.tokens.PackedColor.default())
+    }
+}
+
+/// The text of a diff's line, coloured, with what changed in it stressed, in rows `w` wide.
+priv fn changed_text(l: Look, r: patch.DiffRow, w: u64) -> Vec<Line> {
+    let (fill, word) = shade(l, r.kind)
+    if r.kind == .Hunk || r.kind == .NoNewline {
+        let x = text_line(r.text, tui.Style { background: fill, ..l.muted })
+        x.cut(w)
+        return [move x]
+    }
+    let made = code_lines(r.text, r.tones, w, l)
+    let from = patch.cells(r.text[0..r.from].clone())
+    let to = from + patch.cells(r.text[r.from..r.to].clone())
+    let out: Vec<Line> = []
+    let at: u64 = 0
+    for x in move made {
+        let line = Line.new()
+        for s in x.spans {
+            // A run is cut where the change starts and ends.
+            let c = at
+            let start: u64 = 0
+            let inside = c >= from && c < to
+            for i in 1..=s.text.len() {
+                if !s.text.is_char_boundary(i) { continue }
+                let next = at + patch.cells(s.text[0..i].clone())
+                let now_in = next >= from && next < to
+                if i == s.text.len() || now_in != inside {
+                    line.put(s.text[start..i].clone(), tui.Style { background: if inside { word } else { fill }, ..s.style })
+                    start = i
+                    inside = now_in
+                }
+            }
+            at += patch.cells(s.text)
+        }
+        out.push(move line)
+    }
+    out
+}
+
+priv fn line_no(n: u64) -> str { if n == 0 { "     " } else { right("$n", 5) } }
+
+priv fn unified(l: Look, w: u64, r: patch.DiffRow) -> Vec<Line> {
+    let (fill, _) = shade(l, r.kind)
+    let sign = match r.kind { .Added => "+ ", .Removed => "- ", _ => "  " }
+    let out = indent(changed_text(l, r, less(w, 14)), ("${line_no(r.old)} ${line_no(r.new)} $sign", tui.Style { background: fill, ..l.faint }), (blanks(14), tui.Style { background: fill }))
+    for i in 0..out.len() { out[i].fill = fill }
+    out
+}
+
+priv fn split_rows(l: Look, w: u64, rows: Vec<patch.DiffRow>) -> Vec<Line> {
+    let half = (w - 1) / 2
+    let out: Vec<Line> = []
+    for p in patch.side_by_side(rows) {
+        match p {
+            .Wide { row: i } => put_all(mut out, unified(l, w, rows[i]))
+            .Both { left, right: r } => {
+                let a = half_rows(l, half, rows, left, true)
+                let b = half_rows(l, half, rows, r, false)
+                let tall = if a.len() > b.len() { a.len() } else { b.len() }
+                for i in 0..tall {
+                    let x = Line.new()
+                    copy_half(mut x, a, i, half)
+                    x.put("│", l.edge)
+                    copy_half(mut x, b, i, half)
+                    out.push(move x)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn copy_half(mut x: Line, half: Vec<Line>, i: u64, w: u64) {
+    if i >= half.len() { x.put(blanks(w), tui.Style { background: if half.len() > 0 { half[0].fill } else { ui.tokens.PackedColor.default() } }); return }
+    let used: u64 = 0
+    for s in half[i].spans { used += s.text.str_width(); x.spans.push(Span { text: s.text.clone(), style: s.style, link: 0 }) }
+    x.put(blanks(if w > used { w - used } else { 0 }), tui.Style { background: half[i].fill })
+}
+
+priv fn half_rows(l: Look, w: u64, rows: Vec<patch.DiffRow>, which: Option<u64>, is_old: bool) -> Vec<Line> {
+    let .Some(i) = which else { return [] }
+    let r = rows[i]
+    let (fill, _) = shade(l, r.kind)
+    let n = if is_old { r.old } else { r.new }
+    let sign = match r.kind { .Added => "+ ", .Removed => "- ", _ => "  " }
+    let out = indent(changed_text(l, r, less(w, 8)), ("${line_no(n)} $sign", tui.Style { background: fill, ..l.faint }), (blanks(8), tui.Style { background: fill }))
+    for k in 0..out.len() { out[k].fill = fill }
+    out
+}
+
+priv fn workflows(s: State, l: Look, w: u64, repo: patch.RepoId, chosen: u64) -> Vec<Line> {
+    let .Some(answer) = s.store.look(.Workflows { repo: repo.clone() }) else { return [] }
+    let .Workflows { workflows: list } = answer else { return [] }
+    let out: Vec<Line> = [text_line("Workflows", l.bold)]
+    let all = row(.Go { page: .Actions { repo: repo.clone(), workflow: 0, page: 1 } })
+    all.put("All workflows", if chosen == 0 { strong(l.accent) } else { l.fg })
+    out.push(move all)
+    for f in list {
+        if !f.is_on { continue }
+        let x = row(.Go { page: .Actions { repo: repo.clone(), workflow: f.id, page: 1 } })
+        x.put(f.name, if chosen == f.id { strong(l.accent) } else { l.fg })
+        x.cut(w)
+        out.push(move x)
+    }
+    out
+}
+
+priv fn actions(s: State, l: Look, w: u64, repo: patch.RepoId, workflow: u64, page: u64) -> Vec<Line> {
+    let q = patch.Query.Runs { repo: repo.clone(), workflow, page }
+    let .Some(answer) = s.store.look(q) else { return waiting(s, l, q) }
+    let .Runs { runs, total } = answer else { return [] }
+    let out: Vec<Line> = [head("Workflow runs", total, l), text_line(repeat("─", w), l.edge)]
+    if runs.len() == 0 { out.push(text_line("No runs yet", l.muted)) }
+    for r in runs {
+        let x = row(.Go { page: .Run { repo: repo.clone(), id: r.id, job: 0 } })
+        x.key = "${r.id}"
+        let (sign, style) = l.check(r.check)
+        x.put("$sign ", style)
+        x.put(r.title, l.bold)
+        x.end_with(w, "${patch.ago(r.created, l.now)} · ${if r.check.is_live() { r.check.word() } else { patch.duration(r.updated - r.started) }}", l.faint)
+        out.push(move x)
+        let y = text_line("  ${r.workflow} ", l.muted)
+        y.put(r.about(), l.faint)
+        if !r.branch.is_empty() { y.put("  ${r.branch}", l.accent) }
+        y.cut(w)
+        out.push(move y)
+    }
+    pager(mut out, l, page, total > page * 25, { n => .Actions { repo: repo.clone(), workflow, page: n } })
+    out
+}
+
+priv fn jobs(s: State, l: Look, w: u64, repo: patch.RepoId, id: u64, job: u64) -> Vec<Line> {
+    let .Some(d) = s.store.run(repo, id) else { return [] }
+    let sum = row(.Go { page: .Run { repo: repo.clone(), id, job: 0 } })
+    sum.put("Summary", if job == 0 { strong(l.accent) } else { l.fg })
+    let out: Vec<Line> = [move sum, Line.new(), text_line("Jobs", l.bold)]
+    for j in d.jobs {
+        let x = row(.Go { page: .Run { repo: repo.clone(), id, job: j.id } })
+        let (sign, style) = l.check(j.check)
+        x.put("$sign ", style)
+        x.put(j.name, if job == j.id { strong(l.accent) } else { l.fg })
+        x.cut(w)
+        out.push(move x)
+    }
+    out
+}
+
+priv fn run_lines(s: State, l: Look, w: u64, repo: patch.RepoId, id: u64, job: u64) -> Vec<Line> {
+    let q = patch.Query.Run { repo: repo.clone(), id }
+    let .Some(d) = s.store.run(repo, id) else { return waiting(s, l, q) }
+    let r = d.run
+    let (sign, style) = l.check(r.check)
+    let t = text_line("$sign ", style)
+    t.put(r.title, l.bold)
+    t.put("  ${r.workflow} #${r.number}", l.muted)
+    t.cut(w)
+    let out: Vec<Line> = [move t]
+    for j in d.jobs { if j.id == job { put_all(mut out, log(s, l, w, repo, j)); return out } }
+    let f = text_line("${r.check.word()} · ${if r.check.is_live() { "started ${patch.when(r.started, l.now)}" } else { patch.duration(r.updated - r.started) }} · ${r.about()} ${patch.when(r.created, l.now)}", l.muted)
+    f.cut(w)
+    out.push(move f)
+    let g = Line.new()
+    if !r.branch.is_empty() { g.link(r.branch, l.accent, .Go { page: .Code { repo: repo.clone(), rev: r.branch.clone(), path: "" } }); g.put("  ", l.muted) }
+    g.link(patch.short_sha(r.sha), l.accent, .Go { page: .Commit { repo: repo.clone(), sha: r.sha.clone() } })
+    if r.pull > 0 { g.put("  ", l.muted); g.link("#${r.pull}", l.accent, .Go { page: .Thread { repo: repo.clone(), number: r.pull, tab: .Talk } }) }
+    out.push(move g)
+    out.push(Line.new())
+    out.push(text_line("Jobs", l.bold))
+    if d.jobs.len() == 0 { out.push(text_line("No jobs ran", l.muted)) }
+    for j in d.jobs {
+        let x = row(.Go { page: .Run { repo: repo.clone(), id, job: j.id } })
+        x.key = "job${j.id}"
+        let (sign, style) = l.check(j.check)
+        x.put("$sign ", style)
+        x.put(j.name, l.fg)
+        x.end_with(w, if j.ended > j.started && j.started > 0 { patch.duration(j.ended - j.started) } else { j.check.word() }, l.faint)
+        out.push(move x)
+    }
+    let any = false
+    for j in d.jobs {
+        if s.store.look(.Annotations { repo: repo.clone(), job: j.id, name: j.name.clone() }) is .Some(.Annotations { notes }) {
+            for n in notes {
+                if !any { out.push(Line.new()); out.push(text_line("Annotations", l.bold)); any = true }
+                let (mark, st) = if n.is_error { ("✗ ", l.bad) } else if n.is_warning { ("! ", l.warn) } else { ("• ", l.muted) }
+                put_all(mut out, indent(flow([.Text { text: if n.title.is_empty() { n.job.clone() } else { n.title.clone() }, marks: patch.BOLD, link: "" }], less(w, 2), l.fg, l), (mark, st), ("  ", tui.Style {})))
+                put_all(mut out, indent(doc_lines(patch.Doc.from_text(n.text), less(w, 2), Look { fg: l.muted, ..l }, s.open, "note"), ("  ", tui.Style {}), ("  ", tui.Style {})))
+            }
+        }
+    }
+    if d.artifacts.len() > 0 {
+        out.push(Line.new())
+        out.push(head("Artifacts", d.artifacts.len(), l))
+        for a in d.artifacts { let x = text_line(a.name, l.fg); x.end_with(w, if a.expired { "Expired" } else { patch.file_size(a.size) }, l.faint); out.push(move x) }
+    }
+    out
+}
+
+/// A job's steps, each folding out to its part of the log. The failed one starts open.
+priv fn log(s: State, l: Look, w: u64, repo: patch.RepoId, j: patch.Job) -> Vec<Line> {
+    let out: Vec<Line> = [text_line("${j.name} ${j.about(l.now)}", l.muted), Line.new()]
+    let q = patch.Query.Log { repo: repo.clone(), job: j.id }
+    let got = s.store.look(q)
+    if s.store.error(q) is .Some(e) { out.push(text_line(if e is .NotFound { "GitHub no longer has this log." } else { e.message() }, l.muted)) }
+    if j.check.is_live() { out.push(text_line("GitHub has the log once the job ends.", l.muted)) }
+    let parts: Vec<(u64, u64)> = if got is .Some(.Log { lines }) { patch.step_lines(lines, j.steps) } else { [] }
+    for k in 0..j.steps.len() {
+        let st = j.steps[k]
+        let key = "step/${j.id}/${st.number}"
+        let has = k < parts.len() && parts[k].1 > parts[k].0
+        let open = has && s.open.contains(key) != (st.check == .Failed)
+        let x = if has { row(.Flip { key: key.clone() }) } else { Line.new() }
+        x.key = key
+        x.put(if !has { "  " } else if open { "▾ " } else { "▸ " }, l.muted)
+        let (sign, style) = l.check(st.check)
+        x.put("$sign ", style)
+        x.put(st.name, if st.check == .Skipped { l.muted } else { l.fg })
+        x.end_with(w, if st.started > 0 && st.ended >= st.started { patch.duration(st.ended - st.started) } else { "" }, l.faint)
+        out.push(move x)
+        if !open { continue }
+        if got is .Some(.Log { lines }) {
+            for i in parts[k].0..parts[k].1 {
+                let y = lines[i]
+                if y.group != 0 && !s.open.contains("group/${y.group - 1}") { continue }
+                let ink = match y.tone { .Error => l.bad, .Warning => l.warn, .Command => l.accent, .Notice | .Debug => l.muted, .Plain | .Group => l.fg }
+                let sub = if y.tone == .Group { if s.open.contains("group/$i") { "▾ " } else { "▸ " } } else if y.group != 0 { "  " } else { "" }
+                let made: Vec<Line> = [Line.new()]
+                patch.each_run("$sub${y.text}", [], less(w, 8), { (_c: u64, r: u64, part: str, _t: syntax.Tone) -> () =>
+                    while made.len() <= r { made.push(Line.new()) }
+                    made[r].put(part, ink)
+                })
+                if y.tone == .Group { made[0].act = .Some(.Flip { key: "group/$i" }) }
+                put_all(mut out, indent(move made, ("${right("${i - parts[k].0 + 1}", 6)}  ", l.faint), (blanks(8), tui.Style {})))
+            }
+        }
+    }
+    out
+}

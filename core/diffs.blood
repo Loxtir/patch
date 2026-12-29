@@ -1,0 +1,203 @@
+/// Diffs, ready to draw: numbered lines with syntax tones and the words that changed.
+namespace patch
+
+@derive(Copy, Eq, Show)
+pub enum FileStatus { Added, Modified, Removed, Renamed }
+
+pub struct FileDiff {
+    pub path: str
+    /// The path before a rename; otherwise empty.
+    pub old_path: str
+    pub status: FileStatus
+    pub additions: u64
+    pub deletions: u64
+    pub rows: Vec<DiffRow>
+    /// Why there are no lines: binary, too large, or only renamed.
+    pub note: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum RowKind { Hunk, Same, Added, Removed, NoNewline }
+
+pub struct DiffRow {
+    pub kind: RowKind
+    /// Line numbers from 1; 0 where the line isn't in that file.
+    pub old: u64
+    pub new: u64
+    pub text: str
+    pub tones: Vec<syntax.Span>
+    /// The bytes that changed within a changed line; `from == to` when all of it, or none, stands out.
+    pub from: u64
+    pub to: u64
+}
+
+/// Reads one file's patch.
+pub fn read_patch(patch: str, path: str) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    // The two files each have their own lexer: a string or comment left open in one isn't in the other.
+    let old = syntax.start(language_of(path))
+    let new = syntax.start(language_of(path))
+    let it = diff.patch_rows(patch)
+    while it.next() is .Some(r) {
+        match r {
+            .HunkHeader { raw, .. } => {
+                old.reset()
+                new.reset()
+                rows.push(DiffRow { kind: .Hunk, old: 0, new: 0, text: cut(patch, raw), tones: [], from: 0, to: 0 })
+            }
+            .Context { old_line, new_line, text, .. } => {
+                let s = cut(patch, text)
+                let skip: Vec<syntax.Span> = []
+                syntax.lex_line(mut old, s, mut skip)
+                let tones: Vec<syntax.Span> = []
+                syntax.lex_line(mut new, s, mut tones)
+                rows.push(DiffRow { kind: .Same, old: old_line, new: new_line, text: s, tones, from: 0, to: 0 })
+            }
+            .Add { new_line, text, .. } => {
+                let s = cut(patch, text)
+                let tones: Vec<syntax.Span> = []
+                syntax.lex_line(mut new, s, mut tones)
+                rows.push(DiffRow { kind: .Added, old: 0, new: new_line, text: s, tones, from: 0, to: 0 })
+            }
+            .Delete { old_line, text, .. } => {
+                let s = cut(patch, text)
+                let tones: Vec<syntax.Span> = []
+                syntax.lex_line(mut old, s, mut tones)
+                rows.push(DiffRow { kind: .Removed, old: old_line, new: 0, text: s, tones, from: 0, to: 0 })
+            }
+            .NoNewline { .. } => rows.push(DiffRow { kind: .NoNewline, old: 0, new: 0, text: "No newline at end of file", tones: [], from: 0, to: 0 })
+            .OldFile { .. } | .NewFile { .. } | .Meta { .. } => {}
+        }
+    }
+    mark_words(mut rows)
+    rows
+}
+
+priv fn cut(patch: str, s: diff.Span) -> str {
+    let end = s.end
+    while end > s.start && (patch.byte(end - 1) == '\n' || patch.byte(end - 1) == '\r') { end -= 1 }
+    untab(patch[s.start..end].clone(), 0)
+}
+
+/// Pairs each run of removed lines with the added lines after it, when there are as many of each,
+/// and marks what differs between the two.
+priv fn mark_words(mut rows: Vec<DiffRow>) {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].kind != .Removed { i += 1; continue }
+        let mid = i
+        while mid < rows.len() && rows[mid].kind == .Removed { mid += 1 }
+        let end = mid
+        while end < rows.len() && rows[end].kind == .Added { end += 1 }
+        let n = mid - i
+        if end - mid == n {
+            for k in 0..n {
+                let (from, old_to, new_to) = differ(rows[i + k].text, rows[mid + k].text)
+                rows[i + k].from = from
+                rows[i + k].to = old_to
+                rows[mid + k].from = from
+                rows[mid + k].to = new_to
+            }
+        }
+        i = end
+    }
+}
+
+/// Where two lines differ: a common start, then the end in each. Nothing when they share too little
+/// for the mark to help.
+pub fn differ(a: str, b: str) -> (u64, u64, u64) {
+    let least = if a.len() < b.len() { a.len() } else { b.len() }
+    let head: u64 = 0
+    while head < least && a.byte(head) == b.byte(head) { head += 1 }
+    head = a.floor_char_boundary(head)
+    let tail: u64 = 0
+    while tail < least - head && a.byte(a.len() - 1 - tail) == b.byte(b.len() - 1 - tail) { tail += 1 }
+    while tail > 0 && !(a.is_char_boundary(a.len() - tail) && b.is_char_boundary(b.len() - tail)) { tail -= 1 }
+    let indent: u64 = 0
+    while indent < head && a.byte(indent) == ' ' { indent += 1 }
+    let most = if a.len() > b.len() { a.len() } else { b.len() }
+    if (head - indent + tail) * 3 < most - indent { return (0, 0, 0) }
+    (head, a.len() - tail, b.len() - tail)
+}
+
+/// A line of a side-by-side view: rows of the diff, by index.
+@derive(Copy, Eq, Show)
+pub enum Pair {
+    /// A hunk's heading, across both sides.
+    Wide { row: u64 }
+    Both { left: Option<u64>, right: Option<u64> }
+}
+
+pub fn side_by_side(rows: Vec<DiffRow>) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        match rows[i].kind {
+            .Hunk | .NoNewline => { out.push(.Wide { row: i }); i += 1 }
+            .Same => { out.push(.Both { left: .Some(i), right: .Some(i) }); i += 1 }
+            .Removed | .Added => {
+                let mid = i
+                while mid < rows.len() && rows[mid].kind == .Removed { mid += 1 }
+                let end = mid
+                while end < rows.len() && rows[end].kind == .Added { end += 1 }
+                let n = if mid - i > end - mid { mid - i } else { end - mid }
+                for k in 0..n {
+                    out.push(.Both {
+                        left: if i + k < mid { Option.Some(i + k) } else { .None },
+                        right: if mid + k < end { Option.Some(mid + k) } else { .None },
+                    })
+                }
+                i = end
+            }
+        }
+    }
+    out
+}
+
+/// A row of the changed files shown as folders.
+pub struct Leaf { pub depth: u64, pub name: str, pub path: str, pub is_dir: bool, pub status: FileStatus }
+
+/// The changed files as folders. A folder that only holds one other folder shares its row. `shut`
+/// has `dtree/path/` for each folder that is folded.
+pub fn diff_leaves(files: Vec<(str, FileStatus)>, shut: Set<str>) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    grow(files, "", 0, shut, mut out)
+    out
+}
+
+priv fn grow(files: Vec<(str, FileStatus)>, dir: str, depth: u64, shut: Set<str>, mut out: Vec<Leaf>) {
+    let i: u64 = 0
+    while i < files.len() {
+        let p = files[i].0.clone()
+        if !p.starts_with(dir) { i += 1; continue }
+        let slash = dir.len()
+        while slash < p.len() && p.byte(slash) != '/' { slash += 1 }
+        if slash == p.len() {
+            out.push(Leaf { depth, name: p[dir.len()..p.len()].clone(), path: p, is_dir: false, status: files[i].1 })
+            i += 1
+            continue
+        }
+        // The files of one folder follow each other, so the ones that share this start are it.
+        let start = p[0..(slash + 1)].clone()
+        let next = i
+        while next < files.len() && files[next].0.starts_with(start) { next += 1 }
+        let joined = start.clone()
+        loop {
+            let j = joined.len()
+            while j < p.len() && p.byte(j) != '/' { j += 1 }
+            if j == p.len() { break }
+            let longer = p[0..(j + 1)].clone()
+            let all = true
+            for k in i..next { if !files[k].0.starts_with(longer) { all = false } }
+            if !all { break }
+            joined = longer
+        }
+        out.push(Leaf { depth, name: joined[dir.len()..(joined.len() - 1)].clone(), path: joined.clone(), is_dir: true, status: .Modified })
+        if !shut.contains("dtree/$joined") {
+            let inside: Vec<(str, FileStatus)> = []
+            for k in i..next { inside.push((files[k].0.clone(), files[k].1)) }
+            grow(inside, joined, depth + 1, shut, mut out)
+        }
+        i = next
+    }
+}

@@ -1,0 +1,203 @@
+/// A folder below the root, and a file: both beside the folder tree.
+namespace patch_gui
+
+pub fn folder(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures } {
+    beside_tree(a, l, repo, rev, path, mut v) { mut v =>
+        files_box(a, l, repo, rev, path, mut v)
+        if a.laid.contains("page") {
+            let st = frame(mut v, l)
+            v.col("readme", ui.Box { style: st }) { mut v =>
+                v.row("bar", ui.Box { h: .Fixed(48.0), pad: ui.Insets.xy(8.0, 0.0) }) { mut v => tab(mut v, l, "README", .Book, 0, true, .Shut) }
+                rule(mut v, "r", l.border)
+                v.col("doc", ui.Box { pad: ui.Insets.all(32.0) }) { mut v => paper(a, l, mut v, "page") }
+            }
+        }
+    }
+}
+
+pub fn file(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures } {
+    beside_tree(a, l, repo, rev, path, mut v) { mut v =>
+        let latest = patch.Query.Latest { repo: repo.clone(), rev: rev.clone(), path: path.clone(), names: [], part: 0 }
+        if a.store.look(latest) is .Some(.Latest { newest, .. }) && newest is .Some(c) {
+            let st = frame(mut v, l)
+            v.row("latest", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: st }) { mut v =>
+                commit_line(a, l, repo, c, mut v)
+                button(mut v, l, "History", .Some(.History), "History", .None, .Ghost, .Go { page: .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: 1 } })
+            }
+        } else {
+            v.spacer("latest", .Fill, .Fixed(48.0))
+        }
+        let q = patch.Query.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() }
+        let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 16); return }
+        let .Blob { blob } = answer else { return }
+        let st = frame(mut v, l)
+        let as_doc = patch.is_markdown(path) && !a.raw
+        v.col("file", ui.Box { style: st }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(48.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+                if patch.is_markdown(path) {
+                    v.row("as", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                        button(mut v, l, "Preview", .None, "Preview", .None, if as_doc { .Small } else { .Ghost }, .Raw { on: false })
+                        button(mut v, l, "Code", .None, "Code", .None, if as_doc { .Ghost } else { .Small }, .Raw { on: true })
+                    }
+                }
+                say(mut v, if blob.is_binary { patch.file_size(blob.size) } else { "${patch.plural(blob.lines.len(), "line", "lines")} · ${patch.file_size(blob.size)}" }, mono(12.0), l.muted)
+                v.space()
+                if !blob.is_binary { button(mut v, l, "Copy file", .Some(if a.copied.len() > 0 { .Check } else { .Copy }), "Copy", .None, .Small, .Copy { text: whole_text(blob) }) }
+                button(mut v, l, "Raw", .Some(.LinkExternal), "Raw", .None, .Small, .Browse { url: "https://github.com/${repo.slug()}/raw/${if rev.is_empty() { "HEAD" } else { patch.encoded(rev) }}/${patch.encoded(path)}" })
+            }
+            rule(mut v, "r", l.border)
+            if as_doc && !a.laid.contains("page") { waiting(a, l, mut v, .Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }, 12) }
+            else if as_doc { v.col("doc", ui.Box { pad: ui.Insets.all(32.0) }) { mut v => paper(a, l, mut v, "page") } }
+            else if blob.is_binary { v.col("bin", ui.Box { align: .Center, pad: ui.Insets.all(48.0) }) { mut v => say(mut v, "This file is binary. Open it on github.com to see or download it.", regular(14.0), l.muted) } }
+            else { code_lines(a, l, blob.lines, mut v) }
+        }
+    }
+}
+
+priv fn whole_text(b: patch.Blob) -> str {
+    let out = ""
+    for x in b.lines { out.push(x.text); out.push("\n") }
+    out
+}
+
+pub const ROW: f32 = 20.0
+
+/// The rows near the window, of `total`, starting `top` down the page.
+pub fn near(a: App, top: f32, total: u64) -> (u64, u64) {
+    let from = (a.scroll - top - STRIDE) / ROW
+    let to = (a.scroll - top + a.h + STRIDE * 2.0) / ROW
+    let first: u64 = if from > 0.0 { from.to_u64() } else { 0 }
+    let last: u64 = if to > 0.0 { to.to_u64() } else { 0 }
+    (if first > total { total } else { first }, if last > total { total } else { last })
+}
+
+priv fn code_lines(a: App, l: Look, lines: Vec<patch.CodeLine>, mut v: ui.View<Do>) needs { Pictures } {
+    let .Some(rows) = a.rows.get_view("blob") else { return }
+    let (from, to) = near(a, a.long_top, rows.total())
+    let font = mono(12.0)
+    v.stack("long", ui.Box { h: .Fixed(rows.total().to_f32() * ROW + 16.0) }) { mut v =>
+        let i = rows.at(from)
+        while i < lines.len() && rows.tops[i].to_u64() < to {
+            let y = 8.0 + rows.tops[i].to_f32() * ROW
+            let _ = v.paint_text("${i + 1}", ui.PaintText { at: ui.Rect { x: 0.0, y: y + 2.0, w: 50.0, h: 18.0 }, color: l.muted, font: ui.Font { align: .Right, ..font } })
+            paint_code(mut v, l, lines[i].text, lines[i].tones, CODE_GUTTER, y, rows.cols, a.adv)
+            i += 1
+        }
+    }
+}
+
+/// Paints one line of code, wrapped at `cols`.
+pub fn paint_code(mut v: ui.View<Do>, l: Look, s: str, tones: Vec<syntax.Span>, x: f32, y: f32, cols: u64, adv: f32) needs { Pictures } {
+    let font = mono(12.0)
+    patch.each_run(s, tones, cols, { (col: u64, row: u64, part: str, tone: syntax.Tone) -> () =>
+        let _ = v.paint_text(part, ui.PaintText {
+            at: ui.Rect { x: x + col.to_f32() * adv, y: y + row.to_f32() * ROW + 2.0, w: (patch.cells(part) + 2).to_f32() * adv, h: 18.0 }, color: l.tone(tone), font,
+        })
+    })
+}
+
+/// The same in one colour.
+pub fn paint_plain(mut v: ui.View<Do>, s: str, x: f32, y: f32, cols: u64, adv: f32, ink: ui.Color) needs { Pictures } {
+    let font = mono(12.0)
+    patch.each_run(s, [], cols, { (col: u64, row: u64, part: str, _t: syntax.Tone) -> () =>
+        let _ = v.paint_text(part, ui.PaintText { at: ui.Rect { x: x + col.to_f32() * adv, y: y + row.to_f32() * ROW + 2.0, w: (patch.cells(part) + 2).to_f32() * adv, h: 18.0 }, color: ink, font })
+    })
+}
+
+/// The folder tree on the left, the path on top, and the rest from `body`.
+priv fn beside_tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+    let g = v.open_row("beside", ui.Box { gap: 16.0, align: .Start, pad: ui.Insets.xy(0.0, 16.0) })
+    defer v.end(move g)
+    if a.is_wide() { v.col("tree", ui.Box { w: .Fixed(TREE), gap: 12.0 }) { mut v => tree(a, l, repo, rev, path, mut v) } }
+    let m = v.open_col("main", ui.Box { w: .Fixed(a.file_w()), gap: 16.0 })
+    defer v.end(move m)
+    crumbs(l, repo, rev, path, mut v)
+    body(mut v)
+}
+
+/// `patch / core / github.blood`, each part a link.
+priv fn crumbs(l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures } {
+    v.row("crumbs", ui.Box { h: .Fixed(32.0), gap: 4.0, align: .Center }) { mut v =>
+        link(mut v, "root", repo.name, bold(16.0), l.accent, l.accent, .Hug, .Go { page: .Code { repo: repo.clone(), rev: rev.clone(), path: "" } })
+        let parts = path.split("/")
+        let so_far = ""
+        for i in 0..parts.len() {
+            say(mut v, "/", regular(16.0), l.muted)
+            if i > 0 { so_far.push("/") }
+            so_far.push(parts[i])
+            if i + 1 == parts.len() { say(mut v, parts[i], bold(16.0), l.fg) }
+            else { link(mut v, "c$i", parts[i], regular(16.0), l.accent, l.accent, .Hug, .Go { page: .Code { repo: repo.clone(), rev: rev.clone(), path: so_far.clone() } }) }
+        }
+        round_button(mut v, l, "Copy path", .Copy, true, .Copy { text: path.clone() })
+    }
+}
+
+priv fn tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures } {
+    v.row("h", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+        icon(mut v, .SidebarCollapse, 16.0, l.muted)
+        say(mut v, "Files", bold(16.0), l.fg)
+    }
+    let shown = if rev.is_empty() { if a.store.repo(repo) is .Some(i) { i.branch.clone() } else { "HEAD" } } else { rev.clone() }
+    ref_button(a, l, repo, shown, mut v)
+    v.col("find", ui.Box { h: .Fixed(32.0) }) { mut v =>
+        search_field(mut v, l, "files", "Go to file", a.file_words, 0.0, .File)
+        found_files(a, l, 420.0, mut v)
+    }
+    let q = patch.Query.Paths { repo: repo.clone(), rev: rev.clone() }
+    let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 8); return }
+    let .Paths { paths, .. } = answer else { return }
+    // Shown: what is in the root, and in each folder that is open. The folders above the page's own
+    // start open; a flip closes them, or opens another.
+    v.col("t", ui.Box {}) { mut v =>
+        let n: u64 = 0
+        for p in in_tree_order(paths, "", path, a.open) {
+            let is_dir = p.ends_with("/")
+            let bare = if is_dir { p[0..(p.len() - 1)].clone() } else { p.clone() }
+            let depth: u64 = 0
+            for i in 0..bare.len() { if bare.byte(i) == '/' { depth += 1 } }
+            let here = bare == path
+            let st = v.style(ui.Style { bg: .Some(if here { l.hover } else { ui.Color.clear() }), hover_bg: .Some(l.hover), radius: 6.0 })
+            v.row_ix(n, ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0 + depth.to_f32() * 12.0, right: 8.0, top: 0.0, bottom: 0.0, specified: true }, style: st }) { mut v =>
+                if is_dir {
+                    let open = is_unfolded(p, path, a.open)
+                    let arrow = v.style(ui.Style { font: ui.Font.sized(12.0, ICONS), color: .Some(l.muted) })
+                    v.text("a", if open { Icon.ChevronDown.text() } else { Icon.ChevronRight.text() }, arrow)
+                    v.on_click(.Flip { key: "tree/$p" })
+                    icon(mut v, if open { .FileDirectoryOpenFill } else { .FileDirectoryFill }, 16.0, if l.dark { l.muted } else { rgb(0x54AEFF) })
+                } else {
+                    v.spacer("a", .Fixed(12.0), .Hug)
+                    icon(mut v, .File, 16.0, l.muted)
+                }
+                line(mut v, "n", patch.base_name(bare), regular(14.0), l.fg, .Fill)
+            }
+            v.on_click(.Go { page: if is_dir { patch.Page.Code { repo: repo.clone(), rev: rev.clone(), path: bare } } else { patch.Page.File { repo: repo.clone(), rev: rev.clone(), path: bare } } })
+            n += 1
+            if n > 1500 { break }
+        }
+    }
+}
+
+/// Whether a folder (ending in `/`) shows its contents.
+pub fn is_unfolded(dir: str, path: str, open: Set<str>) -> bool {
+    let above = "$path/".starts_with(dir)
+    if open.contains("tree/$dir") { !above } else { above }
+}
+
+/// The visible part of the tree under `dir`: folders before files, each open folder's contents after it.
+pub fn in_tree_order(paths: Vec<str>, dir: str, path: str, open: Set<str>) -> Vec<str> {
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    for p in paths {
+        if !p.starts_with(dir) || p.len() == dir.len() { continue }
+        let end = dir.len()
+        while end < p.len() && p.byte(end) != '/' { end += 1 }
+        if end == p.len() { files.push(p.clone()) } else if end + 1 == p.len() { dirs.push(p.clone()) }
+    }
+    let out: Vec<str> = []
+    for d in dirs {
+        out.push(d.clone())
+        if is_unfolded(d, path, open) { for x in in_tree_order(paths, d, path, open) { out.push(x.clone()) } }
+    }
+    for f in move files { out.push(move f) }
+    out
+}

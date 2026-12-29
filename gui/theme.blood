@@ -1,0 +1,153 @@
+/// GitHub's colours (the light and dark themes of Primer) and type sizes.
+namespace patch_gui
+
+@derive(Copy)
+pub struct Look {
+    pub dark: bool
+    /// Seconds since 1970, for "3 days ago".
+    pub now: i64
+    pub canvas: ui.Color
+    pub subtle: ui.Color
+    /// The header behind the repository's tabs.
+    pub inset: ui.Color
+    pub fg: ui.Color
+    pub muted: ui.Color
+    pub border: ui.Color
+    pub soft: ui.Color
+    pub accent: ui.Color
+    pub accent_fill: ui.Color
+    pub accent_tint: ui.Color
+    pub success: ui.Color
+    pub success_fill: ui.Color
+    pub success_tint: ui.Color
+    pub danger: ui.Color
+    pub danger_fill: ui.Color
+    pub danger_tint: ui.Color
+    pub done: ui.Color
+    pub done_fill: ui.Color
+    pub done_tint: ui.Color
+    pub warn: ui.Color
+    pub warn_tint: ui.Color
+    pub tab_line: ui.Color
+    pub button: ui.Color
+    pub button_hover: ui.Color
+    pub hover: ui.Color
+    pub counter: ui.Color
+    pub code: ui.Color
+    pub add_line: ui.Color
+    pub add_num: ui.Color
+    pub add_word: ui.Color
+    pub del_line: ui.Color
+    pub del_num: ui.Color
+    pub del_word: ui.Color
+    pub hunk: ui.Color
+    pub hunk_num: ui.Color
+}
+
+pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+pub fn tint(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+pub fn Look.of(dark: bool, now: i64) -> Look { if dark { night(now) } else { day(now) } }
+
+priv const DAY: u32 = 0xFFFFFF
+priv const NIGHT: u32 = 0x0D1117
+
+/// A see-through colour as it looks on a page. The toolkit blends in linear light, which makes
+/// tints heavier than a browser's, so they are mixed the browser's way beforehand.
+pub fn wash(page: u32, hex: u32, a: f32) -> ui.Color { ui.Color.over_srgb(rgb(page), rgb(hex), a) }
+
+priv fn day(now: i64) -> Look {
+    Look {
+        dark: false, now, canvas: rgb(0xFFFFFF), subtle: rgb(0xF6F8FA), inset: rgb(0xF6F8FA), fg: rgb(0x1F2328), muted: rgb(0x59636E),
+        border: rgb(0xD1D9E0), soft: wash(DAY, 0xD1D9E0, 0.7), accent: rgb(0x0969DA), accent_fill: rgb(0x0969DA), accent_tint: rgb(0xDDF4FF),
+        success: rgb(0x1A7F37), success_fill: rgb(0x1F883D), success_tint: rgb(0xDAFBE1), danger: rgb(0xD1242F), danger_fill: rgb(0xCF222E),
+        danger_tint: rgb(0xFFEBE9), done: rgb(0x8250DF), done_fill: rgb(0x8250DF), done_tint: rgb(0xFBEFFF), warn: rgb(0x9A6700),
+        warn_tint: rgb(0xFFF8C5), tab_line: rgb(0xFD8C73), button: rgb(0xF6F8FA), button_hover: rgb(0xEFF2F5), hover: wash(DAY, 0x818B98, 0.12),
+        counter: wash(DAY, 0x818B98, 0.2), code: wash(DAY, 0x818B98, 0.12), add_line: rgb(0xDAFBE1), add_num: rgb(0xACEEBB), add_word: rgb(0xACEEBB),
+        del_line: rgb(0xFFEBE9), del_num: rgb(0xFFCECB), del_word: rgb(0xFFCECB), hunk: rgb(0xDDF4FF), hunk_num: rgb(0xB6E3FF),
+    }
+}
+
+priv fn night(now: i64) -> Look {
+    Look {
+        dark: true, now, canvas: rgb(0x0D1117), subtle: rgb(0x151B23), inset: rgb(0x010409), fg: rgb(0xF0F6FC), muted: rgb(0x9198A1),
+        border: rgb(0x3D444D), soft: wash(NIGHT, 0x3D444D, 0.7), accent: rgb(0x4493F8), accent_fill: rgb(0x1F6FEB), accent_tint: wash(NIGHT, 0x388BFD, 0.1),
+        success: rgb(0x3FB950), success_fill: rgb(0x238636), success_tint: wash(NIGHT, 0x2EA043, 0.15), danger: rgb(0xF85149), danger_fill: rgb(0xDA3633),
+        danger_tint: wash(NIGHT, 0xF85149, 0.1), done: rgb(0xAB7DF8), done_fill: rgb(0x8957E5), done_tint: wash(NIGHT, 0xAB7DF8, 0.15), warn: rgb(0xD29922),
+        warn_tint: wash(NIGHT, 0xBB8009, 0.15), tab_line: rgb(0xF78166), button: rgb(0x212830), button_hover: rgb(0x262C36), hover: wash(NIGHT, 0x656C76, 0.2),
+        counter: wash(NIGHT, 0x656C76, 0.4), code: wash(NIGHT, 0x656C76, 0.2), add_line: wash(NIGHT, 0x2EA043, 0.15), add_num: wash(NIGHT, 0x3FB950, 0.3),
+        add_word: wash(NIGHT, 0x2EA043, 0.4), del_line: wash(NIGHT, 0xF85149, 0.1), del_num: wash(NIGHT, 0xF85149, 0.3), del_word: wash(NIGHT, 0xF85149, 0.4),
+        hunk: wash(NIGHT, 0x388BFD, 0.1), hunk_num: wash(NIGHT, 0x388BFD, 0.4),
+    }
+}
+
+/// The colour of highlighted code.
+pub fn Look.tone(l: Look, t: syntax.Tone) -> ui.Color {
+    match t {
+        .Comment | .Info => l.muted
+        .Keyword => if l.dark { rgb(0xFF7B72) } else { rgb(0xCF222E) }
+        .StringLit => if l.dark { rgb(0xA5D6FF) } else { rgb(0x0A3069) }
+        .Number | .Constant | .Operator => if l.dark { rgb(0x79C0FF) } else { rgb(0x0550AE) }
+        .Function => if l.dark { rgb(0xD2A8FF) } else { rgb(0x6639BA) }
+        .Property => if l.dark { rgb(0x7EE787) } else { rgb(0x0550AE) }
+        .Type => if l.dark { rgb(0xFFA657) } else { rgb(0x953800) }
+        .Addition => if l.dark { rgb(0xAFF5B4) } else { rgb(0x116329) }
+        .Deletion => if l.dark { rgb(0xFFDCD7) } else { rgb(0x82071E) }
+        .Plain | .Space | .Parameter | .Variable | .Punctuation => l.fg
+    }
+}
+
+/// The face the icon font is loaded in.
+pub const ICONS: u8 = ui.FACE_USER
+
+pub fn regular(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+pub fn medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+pub fn bold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
+pub fn mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+
+/// A label's three colours: fill, text and outline. In the dark theme GitHub thins the fill and
+/// lightens the text until it reads; in the light one the text is black or white.
+pub fn label_colors(l: Look, hex: u32) -> (ui.Color, ui.Color, ui.Color) {
+    let r = ((hex >> 16) & 0xFF).to_f32()
+    let g = ((hex >> 8) & 0xFF).to_f32()
+    let b = (hex & 0xFF).to_f32()
+    let seen = (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255.0
+    if !l.dark {
+        let text = if seen < 0.453 { rgb(0xFFFFFF) } else { rgb(0x000000) }
+        return (rgb(hex), text, if seen > 0.96 { l.border } else { rgb(hex) })
+    }
+    let (h, s, lum) = to_hsl(r / 255.0, g / 255.0, b / 255.0)
+    let more = if seen < 0.6 { 0.6 - seen } else { 0.0 }
+    let bright = std.num.min(lum + more, 1.0)
+    let (tr, tg, tb) = from_hsl(h, s, bright)
+    let text = (byte_of(tr) << 16) | (byte_of(tg) << 8) | byte_of(tb)
+    (wash(NIGHT, hex, 0.18), rgb(text), wash(NIGHT, text, 0.3))
+}
+
+priv fn byte_of(x: f32) -> u32 { std.f32.round(std.num.clamp(x, 0.0, 1.0) * 255.0).to_u32() }
+
+priv fn to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let hi = std.num.max(r, std.num.max(g, b))
+    let lo = std.num.min(r, std.num.min(g, b))
+    let lum = (hi + lo) / 2.0
+    let d = hi - lo
+    if d < 0.00001 { return (0.0, 0.0, lum) }
+    let s = if lum > 0.5 { d / (2.0 - hi - lo) } else { d / (hi + lo) }
+    let h = if hi == r { (g - b) / d + (if g < b { 6.0 } else { 0.0 }) } else if hi == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    (h / 6.0, s, lum)
+}
+
+priv fn from_hsl(h: f32, s: f32, lum: f32) -> (f32, f32, f32) {
+    if s < 0.00001 { return (lum, lum, lum) }
+    let q = if lum < 0.5 { lum * (1.0 + s) } else { lum + s - lum * s }
+    let p = 2.0 * lum - q
+    (channel(p, q, h + 1.0 / 3.0), channel(p, q, h), channel(p, q, h - 1.0 / 3.0))
+}
+
+priv fn channel(p: f32, q: f32, t0: f32) -> f32 {
+    let t = if t0 < 0.0 { t0 + 1.0 } else if t0 > 1.0 { t0 - 1.0 } else { t0 }
+    if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
+    if t < 0.5 { return q }
+    if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    p
+}

@@ -1,0 +1,100 @@
+/// The lists of issues and pull requests.
+namespace patch_gui
+
+pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, page: u64, mut v: ui.View<Do>) needs { Pictures } {
+    v.col("tickets", ui.Box { w: .Fixed(a.full()), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+        v.row("find", ui.Box { gap: 8.0 }) { mut v =>
+            search_field(mut v, l, "q", if pulls { "Search pull requests" } else { "Search issues" }, a.search_words, 0.0, .Search)
+            button(mut v, l, "new", .None, if pulls { "New pull request" } else { "New issue" }, .None, .Primary,
+                .Browse { url: "https://github.com/${repo.slug()}/${if pulls { "compare" } else { "issues/new/choose" }}" })
+        }
+        let q = patch.Query.Tickets { repo: repo.clone(), pulls, search: search.clone(), page }
+        let answer = a.store.look(q)
+        v.col("list", ui.Box { style: frame(mut v, l) }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(48.0), gap: 16.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+                let words = search.split(" ")
+                let has_closed = false
+                for w in words { if w == "is:closed" || w == "is:merged" || w == "state:closed" { has_closed = true } }
+                let has_open = false
+                for w in words { if w == "is:open" || w == "state:open" { has_open = true } }
+                let (open, closed): (str, str) = if answer is .Some(.Tickets { open: o, closed: c, .. }) { (patch.commas(o), patch.commas(c)) } else { ("", "") }
+                state_link(mut v, l, "Open", open, has_open, .Go { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:open"), page: 1 } })
+                state_link(mut v, l, "Closed", closed, has_closed, .Go { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:closed"), page: 1 } })
+            }
+            let .Some(found) = answer else {
+                rule(mut v, "r", l.border)
+                waiting(a, l, mut v, q, 10)
+                return
+            }
+            let .Tickets { tickets: list, .. } = found else { return }
+            if list.len() == 0 {
+                rule(mut v, "r", l.border)
+                v.col("none", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(32.0, 64.0) }) { mut v =>
+                    icon(mut v, if pulls { .GitPullRequest } else { .IssueOpened }, 24.0, l.muted)
+                    say(mut v, "No results", bold(20.0), l.fg)
+                    say(mut v, if pulls { "No pull requests match this search." } else { "No issues match this search." }, regular(14.0), l.muted)
+                }
+            }
+            for i in 0..list.len() {
+                rule(mut v, "r$i", l.border)
+                ticket_row(l, repo, i, list[i], mut v)
+            }
+        }
+        if answer is .Some(.Tickets { total, .. }) { pager(mut v, l, page, total > page * 25, "Previous", "Next", { n => .Go { page: .Tickets { repo: repo.clone(), pulls, search: search.clone(), page: n } } }) }
+    }
+}
+
+priv fn state_link(mut v: ui.View<Do>, l: Look, word: str, n: str, on: bool, move act: Do) needs { Pictures } {
+    v.row(word, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        let font = if on { bold(14.0) } else { regular(14.0) }
+        let st = v.style(ui.Style { font, color: .Some(if on { l.fg } else { l.muted }), hover_color: .Some(l.fg), inherit_hover: true })
+        v.text("w", word, st)
+        if !n.is_empty() { counter(mut v, l, "n", n) }
+    }
+    v.on_click(move act)
+}
+
+priv fn ticket_row(l: Look, repo: patch.RepoId, i: u64, t: patch.Ticket, mut v: ui.View<Do>) needs { Pictures } {
+    let to = patch.Page.Thread { repo: repo.clone(), number: t.number, tab: .Talk }
+    v.row_ix(i, ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.xy(16.0, 10.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) }) }) { mut v =>
+        let (sign, ink) = ticket_sign(l, t.state, t.is_pull)
+        v.col("s", ui.Box { w: .Fixed(16.0), pad: ui.Insets { left: 0.0, right: 0.0, top: 3.0, bottom: 0.0, specified: true } }) { mut v => icon(mut v, sign, 16.0, ink) }
+        v.col("t", ui.Box { gap: 4.0 }) { mut v =>
+            title_line(l, t, to, mut v)
+            say(mut v, t.about(l.now), regular(12.0), l.muted)
+        }
+        v.row("side", ui.Box { w: .Hug, gap: 16.0, align: .Center, pad: ui.Insets { left: 8.0, right: 0.0, top: 3.0, bottom: 0.0, specified: true } }) { mut v =>
+            if t.assignees.len() > 0 {
+                v.row("who", ui.Box { w: .Hug, gap: 2.0 }) { mut v => for k in 0..t.assignees.len() { if k < 3 { avatar(mut v, l, "a$k", t.assignees[k], 20.0) } } }
+            }
+            if t.linked > 0 { small_fact(mut v, l, "l", .GitPullRequest, "${t.linked}") }
+            if t.comments > 0 { small_fact(mut v, l, "c", .Comment, "${t.comments}") }
+        }
+    }
+}
+
+/// The title and, after it, its labels: on the same line as far as they fit, then on more.
+priv fn title_line(l: Look, t: patch.Ticket, to: patch.Page, mut v: ui.View<Do>) needs { Pictures } {
+    let font = ui.Font { line_height: 22.0, trim_line_height: false, ..bold(16.0) }
+    let ink = v.style(ui.Style { font, color: .Some(l.fg), hover_color: .Some(l.accent) })
+    let act = Do.Go { page: to.clone() }
+    let wide = v.measure_text(t.title, bold(16.0))
+    let chips: f32 = 0.0
+    for x in t.labels { chips += v.measure_text(x.name, medium(12.0)) + 20.0 }
+    if t.labels.len() == 0 || wide + chips > 760.0 {
+        if !code_title(mut v, l, "title", t.title, bold(16.0), l.accent, 760.0, .Some(act.clone())) {
+            v.text_box("title", t.title, .Fill, .Hug, ink)
+            v.on_click(move act)
+        }
+        if t.labels.len() > 0 { v.row("labels", ui.Box { gap: 4.0 }) { mut v => for x in t.labels { chip(mut v, l, x.name, x) } } }
+        return
+    }
+    v.row("line", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        if !code_title(mut v, l, "title", t.title, bold(16.0), l.accent, 760.0, .Some(act.clone())) {
+            v.text_box("title", t.title, .Hug, .Hug, ink)
+            v.on_click(move act)
+        }
+        for x in t.labels { chip(mut v, l, x.name, x) }
+    }
+}
+

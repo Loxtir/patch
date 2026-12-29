@@ -1,0 +1,73 @@
+namespace patch.page_tests
+
+fn at(url: str) -> str {
+    let home = patch.Page.Home { search: "" }
+    match home.follow(url) {
+        .Some(p) => p.url()
+        .None => "browser"
+    }
+}
+
+fn go(from: patch.Page, href: str) -> str {
+    match from.follow(href) {
+        .Some(p) => p.url()
+        .None => "browser"
+    }
+}
+
+fn typed(words: str) -> str {
+    match patch.Page.typed(words) {
+        .Some(p) => p.url()
+        .None => "search"
+    }
+}
+
+test "addresses lead to pages and back" {
+    for same in ["https://github.com/a/b", "https://github.com/a/b/tree/main/src/x", "https://github.com/a/b/blob/main/src/x.rs", "https://github.com/a/b/commit/abc123",
+        "https://github.com/a/b/pull/12/files", "https://github.com/a/b/actions/runs/99/job/7", "https://github.com/a/b/releases", "https://github.com/a/b/actions"] {
+        assert at(same) == same
+    }
+    assert at("https://github.com/a/b/issues/3#issuecomment-1") == "https://github.com/a/b/issues/3"
+    assert at("https://github.com/a/b/pull/3") == "https://github.com/a/b/issues/3"
+    assert at("https://github.com/orgs/x") == "browser"
+    assert at("https://example.com/a/b") == "browser"
+    assert at("https://github.com/a/b/wiki") == "browser"
+}
+
+test "a document's links stay in its repository" {
+    let repo = patch.RepoId { owner: "a", name: "b" }
+    let from = patch.Page.File { repo, rev: "dev", path: "docs/guide/README.md" }
+    assert go(from, "../img/x.png") == "https://github.com/a/b/blob/dev/docs/img/x.png"
+    assert go(from, "./setup.md#linux") == "https://github.com/a/b/blob/dev/docs/guide/setup.md"
+    assert go(from, "/LICENSE") == "https://github.com/a/b/blob/dev/LICENSE"
+    assert go(from, "/src") == "https://github.com/a/b/tree/dev/src"
+    assert go(from, "#12") == "https://github.com/a/b/issues/12"
+    assert patch.is_section("#usage") && !patch.is_section("#12")
+}
+
+test "what people type" {
+    assert typed("cli/cli") == "https://github.com/cli/cli"
+    assert typed(" cli/cli#12 ") == "https://github.com/cli/cli/issues/12"
+    assert typed("github.com/cli/cli/pulls") == "https://github.com/cli/cli/pulls?q=is%3Apr%20is%3Aopen&page=1"
+    assert typed("cli/cli/actions/runs/7") == "https://github.com/cli/cli/actions/runs/7"
+    assert typed("terminal emulator") == "search"
+    assert typed("read / write / seek") == "search"
+}
+
+test "a page asks for more once it knows more" {
+    let repo = patch.RepoId { owner: "a", name: "b" }
+    let page = patch.Page.Code { repo: repo.clone(), rev: "", path: "" }
+    let s = patch.Store.new()
+    s.want(page.wants(s))
+    let first = s.take_jobs().len()
+    assert s.flying == first
+    s.want(page.wants(s))
+    assert s.take_jobs().len() == 0
+    let e = patch.TreeEntry { name: "x", path: "x", kind: .File, size: 1 }
+    s.land(patch.Landed { key: patch.Query.Dir { repo: repo.clone(), rev: "", path: "" }.key(), result: .Ok(.Dir { entries: [e] }) })
+    s.want(page.wants(s))
+    let more = s.take_jobs()
+    assert more.len() == 1 && more[0] is .Latest { .. }
+    s.land(patch.Landed { key: patch.Query.Repo { repo: repo.clone() }.key(), result: .Err(.NotFound) })
+    assert s.error(.Repo { repo }) is .Some(.NotFound)
+}

@@ -1,0 +1,306 @@
+/// Where the person is. Both apps move between the same pages, and each page has the address it
+/// has on github.com, so links work both ways.
+namespace patch
+
+@derive(Copy, Eq, Show)
+pub enum ThreadTab { Talk, Commits, Checks, Files }
+
+@derive(Eq)
+pub enum Page {
+    Home { search: str }
+    /// A folder. `rev` empty means the default branch.
+    Code { repo: RepoId, rev: str, path: str }
+    File { repo: RepoId, rev: str, path: str }
+    Commits { repo: RepoId, rev: str, path: str, page: u64 }
+    Commit { repo: RepoId, sha: str }
+    Releases { repo: RepoId, page: u64 }
+    Tickets { repo: RepoId, pulls: bool, search: str, page: u64 }
+    Thread { repo: RepoId, number: u64, tab: ThreadTab }
+    Actions { repo: RepoId, workflow: u64, page: u64 }
+    /// A run; `job` 0 is its summary.
+    Run { repo: RepoId, id: u64, job: u64 }
+}
+
+pub fn Page.repo(p: Page) -> Option<RepoId> {
+    match p {
+        .Home { .. } => .None
+        .Code { repo, .. } | .File { repo, .. } | .Commits { repo, .. } | .Commit { repo, .. } | .Releases { repo, .. } | .Tickets { repo, .. }
+            | .Thread { repo, .. } | .Actions { repo, .. } | .Run { repo, .. } => .Some(repo.clone())
+    }
+}
+
+/// Its address on github.com.
+pub fn Page.url(p: Page) -> str {
+    let site = "https://github.com"
+    match p {
+        .Home { search } => if search.is_empty() { site } else {
+            let q = ""
+            std.url.encode_component(mut q, search)
+            "$site/search?type=repositories&q=$q"
+        }
+        .Code { repo, rev, path } => {
+            if rev.is_empty() && path.is_empty() { return "$site/${repo.slug()}" }
+            "$site/${repo.slug()}/tree/${encoded(if rev.is_empty() { "HEAD" } else { rev })}${if path.is_empty() { "" } else { "/${encoded(path)}" }}"
+        }
+        .File { repo, rev, path } => "$site/${repo.slug()}/blob/${encoded(if rev.is_empty() { "HEAD" } else { rev })}/${encoded(path)}"
+        .Commits { repo, rev, path, .. } => "$site/${repo.slug()}/commits/${encoded(if rev.is_empty() { "HEAD" } else { rev })}${if path.is_empty() { "" } else { "/${encoded(path)}" }}"
+        .Commit { repo, sha } => "$site/${repo.slug()}/commit/$sha"
+        .Releases { repo, page } => if page > 1 { "$site/${repo.slug()}/releases?page=$page" } else { "$site/${repo.slug()}/releases" }
+        .Tickets { repo, pulls, search, page } => {
+            let q = ""
+            std.url.encode_component(mut q, "${if pulls { "is:pr" } else { "is:issue" }} $search")
+            "$site/${repo.slug()}/${if pulls { "pulls" } else { "issues" }}?q=$q&page=$page"
+        }
+        .Thread { repo, number, tab } => {
+            let sub = match tab {
+                .Talk => return "$site/${repo.slug()}/issues/$number"
+                .Commits => "commits"
+                .Checks => "checks"
+                .Files => "files"
+            }
+            "$site/${repo.slug()}/pull/$number/$sub"
+        }
+        .Actions { repo, .. } => "$site/${repo.slug()}/actions"
+        .Run { repo, id, job } => if job == 0 { "$site/${repo.slug()}/actions/runs/$id" } else { "$site/${repo.slug()}/actions/runs/$id/job/$job" }
+    }
+}
+
+/// Where a link on page `from` leads: to a page here, or `.None` for the browser. `#section` links
+/// are neither, so ask `is_section` first.
+pub fn Page.follow(from: Page, href: str) -> Option<Page> {
+    if href.starts_with("#") {
+        let .Some(repo) = from.repo() else { return .None }
+        return .Some(.Thread { repo, number: std.num.parse_u64(href[1..href.len()].clone()) catch { _ => return .None }, tab: .Talk })
+    }
+    if href.starts_with("https://github.com/") { return read_address(href[19..href.len()].clone()) }
+    if href.starts_with("http://github.com/") { return read_address(href[18..href.len()].clone()) }
+    if href.contains("://") || href.starts_with("mailto:") || href.is_empty() { return .None }
+    // A link inside the repository, from a document in it.
+    match from {
+        .Code { repo, rev, path } => in_repo(repo, rev, path, href)
+        .File { repo, rev, path } => in_repo(repo, rev, dir_name(path), href)
+        _ => {
+            // Elsewhere GitHub writes whole addresses, sometimes without the site.
+            if href.starts_with("/") { read_address(href[1..href.len()].clone()) } else { .None }
+        }
+    }
+}
+
+/// Whether a link only scrolls the page it is on.
+pub fn is_section(href: str) -> bool { href.starts_with("#") && (href.len() == 1 || href.byte(1) < '0' || href.byte(1) > '9') }
+
+pub fn dir_name(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    if end == 0 { "" } else { path[0..(end - 1)].clone() }
+}
+
+priv fn in_repo(repo: RepoId, rev: str, dir: str, href: str) -> Option<Page> {
+    let bare = without_query(href)
+    let start = if bare.starts_with("/") || dir.is_empty() { "" } else { dir.clone() }
+    let parts: Vec<str> = [p.clone() for p in start.split("/") if !p.is_empty()]
+    for p in bare.split("/") {
+        match p {
+            "" | "." => {}
+            ".." => { if parts.len() > 0 { parts.truncate(parts.len() - 1) } }
+            _ => parts.push(decoded(p))
+        }
+    }
+    let path = std.text.join(parts, "/")
+    if path.is_empty() { return .Some(.Code { repo: repo.clone(), rev: rev.clone(), path }) }
+    let is_dir = bare.ends_with("/") || !looks_like_file(base_name(path))
+    if is_dir { .Some(.Code { repo: repo.clone(), rev: rev.clone(), path }) } else { .Some(.File { repo: repo.clone(), rev: rev.clone(), path }) }
+}
+
+/// A link doesn't say whether it leads to a file. A dot after the start, or a name in capitals
+/// (`LICENSE`), means one.
+priv fn looks_like_file(name: str) -> bool {
+    let upper = true
+    for i in 0..name.len() {
+        if i > 0 && name.byte(i) == '.' { return true }
+        if name.byte(i) >= 'a' && name.byte(i) <= 'z' { upper = false }
+    }
+    upper || name == "Makefile" || name == "Dockerfile"
+}
+
+priv fn without_query(s: str) -> str {
+    let end: u64 = 0
+    while end < s.len() && s.byte(end) != '?' && s.byte(end) != '#' { end += 1 }
+    s[0..end].clone()
+}
+
+priv fn decoded(s: str) -> str {
+    let out = ""
+    std.url.decode_component(s, mut out) catch { _ => return s.clone() }
+    out
+}
+
+/// Reads an address after `https://github.com/`.
+priv fn read_address(tail: str) -> Option<Page> {
+    let p = [decoded(x) for x in without_query(tail).split("/") if !x.is_empty()]
+    if p.len() < 2 { return .None }
+    match p[0] {
+        "orgs" | "settings" | "marketplace" | "apps" | "features" | "topics" | "sponsors" | "users" | "search" | "login" | "about" | "notifications" => return .None
+        _ => {}
+    }
+    let repo = RepoId { owner: p[0].clone(), name: p[1].clone() }
+    if p.len() == 2 { return .Some(.Code { repo, rev: "", path: "" }) }
+    let rev = if p.len() > 3 { if p[3] == "HEAD" { "" } else { p[3].clone() } } else { "" }
+    let path = if p.len() > 4 { std.text.join(p.slice(4, p.len()), "/") } else { "" }
+    let number = if p.len() > 3 { std.num.parse_u64(p[3]) ?? 0 } else { 0 }
+    match p[2] {
+        "tree" => .Some(.Code { repo, rev, path })
+        "blob" => if path.is_empty() { .None } else { Option.Some(Page.File { repo, rev, path }) }
+        "commits" => .Some(.Commits { repo, rev, path, page: 1 })
+        "commit" => if p.len() == 4 { Option.Some(Page.Commit { repo, sha: rev }) } else { .None }
+        "releases" => if p.len() == 3 { Option.Some(Page.Releases { repo, page: 1 }) } else { .None }
+        "issues" => {
+            if p.len() == 3 { return .Some(.Tickets { repo, pulls: false, search: OPEN, page: 1 }) }
+            if number == 0 { .None } else { Option.Some(Page.Thread { repo, number, tab: .Talk }) }
+        }
+        "pulls" => if p.len() == 3 { Option.Some(Page.Tickets { repo, pulls: true, search: OPEN, page: 1 }) } else { .None }
+        "pull" => {
+            if number == 0 { return .None }
+            let tab: ThreadTab = if p.len() < 5 { .Talk } else {
+                match p[4] {
+                    "files" | "changes" => .Files
+                    "commits" => .Commits
+                    "checks" => .Checks
+                    _ => .Talk
+                }
+            }
+            .Some(.Thread { repo, number, tab })
+        }
+        "actions" => {
+            if p.len() == 3 { return .Some(.Actions { repo, workflow: 0, page: 1 }) }
+            if p[3] != "runs" || p.len() < 5 { return .None }
+            let id = std.num.parse_u64(p[4]) catch { _ => return .None }
+            let job = if p.len() > 6 && p[5] == "job" { std.num.parse_u64(p[6]) ?? 0 } else { 0 }
+            .Some(.Run { repo, id, job })
+        }
+        _ => .None
+    }
+}
+
+pub const OPEN: str = "is:open"
+
+/// What to type to go somewhere: `owner/name`, `owner/name#12`, or an address, whole or from
+/// `owner` on.
+pub fn Page.typed(words: str) -> Option<Page> {
+    let s = words.trim()
+    if s.starts_with("https://github.com/") || s.starts_with("http://github.com/") { return Page.Home { search: "" }.follow(s) }
+    if s.starts_with("github.com/") { return read_address(s[11..s.len()].clone()) }
+    if s.split("/").len() > 2 && !s.contains(" ") { return read_address(s.clone()) }
+    let parts = s.split("#")
+    let .Some(repo) = RepoId.parse(parts[0]) else { return .None }
+    if parts.len() == 2 {
+        if (try std.num.parse_u64(parts[1])).ok() is .Some(number) { return .Some(.Thread { repo, number, tab: .Talk }) }
+    }
+    .Some(.Code { repo, rev: "", path: "" })
+}
+
+/// What the page needs from GitHub, given what the store already holds: some questions can only
+/// be asked once another is answered.
+pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
+    let out: Vec<Query> = [.Me]
+    if p.repo() is .Some(repo) { out.push(.Repo { repo }) }
+    match p {
+        .Home { search } => out.push(if search.is_empty() { Query.MyRepos } else { .FindRepos { text: search.clone() } })
+        .Code { repo, rev, path } => {
+            out.push(.Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
+            if path.is_empty() {
+                out.push(.Readme { repo: repo.clone(), rev: rev.clone(), path: "" })
+                out.push(.Contributors { repo: repo.clone() })
+            }
+            if s.dir(repo, rev, path) is .Some(entries) {
+                if !path.is_empty() {
+                    out.push(.Paths { repo: repo.clone(), rev: rev.clone() })
+                    if readme_of(entries) is .Some(_) { out.push(.Readme { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) }
+                }
+                for part in 0..latest_parts(entries.len()) { out.push(latest_query(repo, rev, path, entries, part)) }
+            }
+        }
+        .File { repo, rev, path } => {
+            out.push(.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
+            if is_markdown(path) { out.push(.Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) }
+            out.push(.Latest { repo: repo.clone(), rev: rev.clone(), path: path.clone(), names: [], part: 0 })
+            out.push(.Paths { repo: repo.clone(), rev: rev.clone() })
+        }
+        .Commits { repo, rev, path, page } => out.push(.Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page })
+        .Commit { repo, sha } => out.push(.Commit { repo: repo.clone(), sha: sha.clone() })
+        .Releases { repo, page } => out.push(.Releases { repo: repo.clone(), page })
+        .Tickets { repo, pulls, search, page } => out.push(.Tickets { repo: repo.clone(), pulls, search: search.clone(), page })
+        .Thread { repo, number, tab } => {
+            out.push(.Thread { repo: repo.clone(), number })
+            let .Some(t) = s.thread(repo, number) else { return out }
+            let after = t.more.clone()
+            while !after.is_empty() {
+                let q = Query.Events { repo: repo.clone(), number, after: after.clone() }
+                let next = if s.look(q) is .Some(.Events { more, .. }) { more.clone() } else { "" }
+                out.push(q)
+                after = next
+            }
+            let .Some(pull) = t.pull else { return out }
+            out.push(.ReviewThreads { repo: repo.clone(), number })
+            match tab {
+                .Talk => if t.state == .Open || t.state == .Draft { out.push(.PullChecks { repo: repo.clone(), number }) }
+                .Commits => out.push(.PullCommits { repo: repo.clone(), number })
+                .Checks => out.push(.PullChecks { repo: repo.clone(), number })
+                .Files => { for page in 1..=file_pages(pull) { out.push(.PullFiles { repo: repo.clone(), number, page }) } }
+            }
+        }
+        .Actions { repo, workflow, page } => {
+            out.push(.Workflows { repo: repo.clone() })
+            out.push(.Runs { repo: repo.clone(), workflow, page })
+        }
+        .Run { repo, id, job } => {
+            out.push(.Run { repo: repo.clone(), id })
+            let .Some(d) = s.run(repo, id) else { return out }
+            for j in d.jobs {
+                if job == 0 && j.check != .Skipped && !j.check.is_live() && (d.jobs.len() <= 12 || j.check == .Failed) {
+                    out.push(.Annotations { repo: repo.clone(), job: j.id, name: j.name.clone() })
+                }
+                // GitHub only has a job's log once the job has ended.
+                if job == j.id && !j.check.is_live() && j.check != .Skipped { out.push(.Log { repo: repo.clone(), job }) }
+            }
+        }
+    }
+    out
+}
+
+/// GitHub serves at most 3,000 files of a pull request.
+pub fn file_pages(p: Pull) -> u64 {
+    let n = (p.files + 99) / 100
+    if n > 30 { 30 } else { n }
+}
+
+pub fn latest_parts(entries: u64) -> u64 { if entries == 0 { 1 } else { (entries + LATEST_PART - 1) / LATEST_PART } }
+
+pub fn latest_query(repo: RepoId, rev: str, path: str, entries: Vec<TreeEntry>, part: u64) -> Query {
+    let names: Vec<str> = []
+    for i in (part * LATEST_PART)..((part + 1) * LATEST_PART) { if i < entries.len() { names.push(entries[i].name.clone()) } }
+    .Latest { repo: repo.clone(), rev: rev.clone(), path: path.clone(), names, part }
+}
+
+/// A folder's README, if it has one.
+pub fn readme_of(entries: Vec<TreeEntry>) -> Option<str> {
+    for e in entries {
+        if e.kind == .File && std.text.ascii_lower_str(e.name).starts_with("readme") { return .Some(e.name.clone()) }
+    }
+    .None
+}
+
+pub fn is_markdown(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".mdx") || low.ends_with(".rst") || low.ends_with(".adoc") || low.ends_with(".org")
+}
+
+/// The question whose answer changes by itself while something runs.
+pub fn Page.live(p: Page) -> Option<Query> {
+    match p {
+        .Run { repo, id, .. } => .Some(.Run { repo: repo.clone(), id })
+        .Actions { repo, workflow, page } => .Some(.Runs { repo: repo.clone(), workflow, page })
+        .Thread { repo, number, .. } => .Some(.PullChecks { repo: repo.clone(), number })
+        _ => .None
+    }
+}

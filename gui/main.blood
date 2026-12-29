@@ -1,0 +1,248 @@
+/// Patch on the desktop.
+///
+/// `patch-gui [owner/name | address]` opens there. `--light` and `--dark` pick a theme, and
+/// `--shot FILE` saves a picture of the page once it has loaded, then quits.
+namespace patch_gui
+
+priv struct Flags { page: patch.Page, dark: bool, shot: str, w: f32, h: f32, down: f32, flips: Vec<str>, split: bool, menu: Menu }
+
+priv fn read_flags(args: Vec<str>, was_dark: bool) -> Flags {
+    let f = Flags { page: .Home { search: "" }, dark: was_dark, shot: "", w: 1280.0, h: 860.0, down: 0.0, flips: [], split: false, menu: .None }
+    let i: u64 = 0
+    while i < args.len() {
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match args[i] {
+            "--light" => f.dark = false
+            "--dark" => f.dark = true
+            "--split" => f.split = true
+            "--menu" => { f.menu = if next == "clone" { .Clone } else { .Refs }; i += 1 }
+            "--shot" => { f.shot = next; i += 1 }
+            "--down" => { f.down = (std.num.parse_u64(next) ?? 0).to_f32(); i += 1 }
+            "--flip" => { f.flips.push(next); i += 1 }
+            "--size" => {
+                let wh = next.split("x")
+                if wh.len() == 2 {
+                    f.w = (std.num.parse_u64(wh[0]) ?? 1280).to_f32()
+                    f.h = (std.num.parse_u64(wh[1]) ?? 860).to_f32()
+                }
+                i += 1
+            }
+            _ => { if patch.Page.typed(args[i]) is .Some(p) { f.page = p } }
+        }
+        i += 1
+    }
+    f
+}
+
+/// Writes the icon font where the window can load it from.
+priv fn save_icons() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.path.join(std.sys.cache_dir() ?? std.sys.temp_dir(), "patch")
+    let at = std.path.join(dir, "icons-1.ttf")
+    std.sys.Fs.make_dir_all(dir) catch { _ => return at }
+    std.sys.Fs.write(at, icon_font()) catch { _ => {} }
+    at
+}
+
+/// Where the chosen theme is remembered.
+priv fn theme_file() -> str needs { std.sys.Env } { std.path.join(std.path.join(std.sys.config_dir() ?? std.sys.temp_dir(), "patch"), "theme") }
+
+priv fn kept_theme() -> str needs { std.sys.Env, std.sys.Fs } {
+    let words: Option<str> = try std.sys.Fs.read_text(theme_file())
+    words ?? ""
+}
+
+priv const WORKERS: u64 = 6
+priv const PAINTERS: u64 = 6
+
+/// Once this many pictures are loaded, the next page lets go of them.
+priv const PICTURES: u64 = 120
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--version" { let _ = try std.sys.Stdio.write_out("${patch.VERSION}\n"); return 0 }
+        let flags = read_flags(args, kept_theme() != "light")
+        let gh = patch.find_gh()
+        let icons = save_icons()
+        provide { patch.GitHub.Cli(move gh) } { run(flags, icons) }
+    }
+}
+
+priv fn now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let jobs = std.sync.Channel.new<patch.Query>(0)
+    defer std.sync.Channel.release(move jobs)
+    let landed = std.sync.Channel.new<patch.Landed>(0)
+    defer std.sync.Channel.release(move landed)
+    let wishes = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move wishes)
+    let wanted = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move wanted)
+    let art = std.sync.Channel.new<Art>(0)
+    defer std.sync.Channel.release(move art)
+    let news = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move news)
+    let status: u8 = 0
+    // Another place to update from, for trying a release out.
+    let site = std.sys.Env.var("PATCH_SITE") ?? ""
+    let avatars = std.path.join(std.sys.cache_dir() ?? std.sys.temp_dir(), "patch/avatars")
+    let _ = try std.sys.Fs.make_dir_all(avatars)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS { let t = fork { patch.work(jobs, landed) { => {} } }; tasks.push_linear(move t) }
+        for _ in 0..PAINTERS { let t = fork { paint_worker(avatars, wanted, art) }; tasks.push_linear(move t) }
+        if flags.shot.is_empty() {
+            let t = fork { patch.keep_updated(site, news) }
+            tasks.push_linear(move t)
+        }
+        status = window(flags.clone(), icons, jobs, landed, wishes, wanted, art, news)
+        // A cancelled task still waits for its `gh`, and nobody is waiting for the answer.
+        std.os.exit(status)
+        jobs.close()
+        wanted.close()
+        news.close()
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.cancel<(), std.tasks.NoError>(move t) }
+    }
+    status
+}
+
+/// The window's own thread: draw, take what has arrived, ask for what is missing.
+priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query>, landed: std.sync.Channel<patch.Landed>, wishes: std.sync.Channel<str>,
+    wanted: std.sync.Channel<str>, art: std.sync.Channel<Art>, news: std.sync.Channel<str>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let a = App.new(flags.page.clone(), flags.dark, now())
+    a.w = flags.w
+    a.h = flags.h
+    a.split = flags.split
+    if flags.menu != .None { a.act(.Pop { menu: flags.menu }) }
+    for f in flags.flips { let _ = a.open.insert(f.clone()) }
+    let ruler = Ruler.new()
+    let r = ui.app.Runner.open<ui.app.Main, Do>()
+    defer r.close()
+    r.font(ICONS, icons)
+    let asked: Set<str> = Set.new()
+    let visit = a.visit
+    let named = false
+    let painting: u64 = 0
+    let quiet: u64 = 0
+    let going = true
+    while going {
+        a.now = now()
+        going = r.next(mut a,
+            { s, mut sh =>
+                // Linux names the app after the window's first title.
+                sh.window_with(ui.app.MAIN, if named { s.title() } else { "Patch GUI" }, ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.Size { w: flags.w, h: flags.h }, min: .Some(ui.Size { w: 640.0, h: 400.0 }) },
+                    theme: if s.dark { .Dark } else { .Light },
+                })
+                sh.on_change { info => .Sized { w: info.w, h: info.h } }
+                // Answers come from other threads, so while any are due the window looks for them.
+                if s.store.flying > 0 || painting > 0 || !flags.shot.is_empty() { sh.every("net", std.time.millis(40), .Tick) }
+                if s.is_live() { sh.every("live", std.time.seconds(5), .Poll) }
+            },
+            { _, s, mut v => provide { Pictures.Loaded(s.pictures, wishes) } { draw(s, mut v) } },
+            { mut s, move act, mut _c => s.act(move act) })
+        let changed = !named
+        named = true
+        while move (news.try_recv()) is .Ok(v) { a.update = v; changed = true }
+        while move (landed.try_recv()) is .Ok(x) { a.land(move x); changed = true }
+        for q in move a.store.take_jobs() { let _ = jobs.try_send(move q) }
+        while move (wishes.try_recv()) is .Ok(url) {
+            if asked.insert(url.clone()) { let _ = wanted.try_send(url); painting += 1 }
+        }
+        // The window has room for 256 pictures, so a new page starts without the old ones.
+        if a.visit != visit && painting == 0 && a.pictures.len() > PICTURES {
+            visit = a.visit
+            let old = std.mem.replace(mut a.pictures, Map.new())
+            let _ = r.with_window(ui.app.MAIN) { mut w => old.for_each { _, p => if !p.id.is_none() { w.release_image(p.id) } } }
+            asked.clear()
+            changed = true
+        }
+        let _ = r.with_window(ui.app.MAIN) { mut w =>
+            while move (art.try_recv()) is .Ok(x) {
+                painting -= 1
+                let Art { url, w: aw, h: ah, rgba } = move x
+                let id = if aw == 0 { ui.ImageId.none() } else { w.upload_image(rgba, aw.to_u64(), ah.to_u64()) }
+                a.show(url, Picture { id, w: aw.to_f32(), h: ah.to_f32() })
+                changed = true
+            }
+            if a.prepare(mut ruler, w) { changed = true }
+        }
+        for c in move std.mem.take(mut a.chores) {
+            match move c {
+                .Copy { text } => { let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.clipboard_write(text) } }
+                .Browse { url } => patch.browse(url)
+                .KeepTheme { dark } => {
+                    let at = theme_file()
+                    let _ = try std.sys.Fs.make_dir_all(std.path.parent(at) ?? "")
+                    let _ = try std.sys.write_text(at, if dark { "dark" } else { "light" })
+                }
+                .Top { offset } => { scroll_to(mut r, a.visit, offset); changed = true }
+            }
+        }
+        if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to(mut r, a.visit, flags.down); flags.down = 0.0; changed = true }
+        if measure(mut r, mut a) { changed = true }
+        if changed { r.invalidate(ui.app.MAIN) }
+        if !flags.shot.is_empty() {
+            quiet = if changed || a.store.flying > 0 || painting > 0 { 0 } else { quiet + 1 }
+            if quiet == 6 {
+                let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.screenshot(flags.shot) }
+                return 0
+            }
+        }
+    }
+    if r.has_open_error(ui.app.MAIN) { 2 } else { 0 }
+}
+
+/// The scrolling part of the window, on the page that is shown.
+priv fn pane(visit: u64) -> ui.Id { ui.key("root").child("page$visit") }
+
+priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, y: f32) {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    if move (r.take_slot(ix)) is .Some(lw) {
+        let id = pane(visit)
+        let now_ns = lw.session.scene.now_ns
+        let most: f32 = if content_h(lw.session.scene, id) is .Some(m) { m } else { 0.0 }
+        let by = std.num.min(y, most) - lw.session.scene.eph.scroll_of(id)
+        if lw.session.scene.eph.scroll_by(id, by, most, now_ns) { lw.session.scene.scroll_moved = true }
+        lw.session.scene.invalidate()
+        r.restore_slot(ix, move lw)
+    }
+}
+
+/// How far a pane can scroll.
+priv fn content_h(w: ui.Scene<Do>, id: ui.Id) -> Option<f32> {
+    let port = w.slab.v.decl.find(id)?
+    let all = w.slab.v.decl.find(id.child("in"))?
+    .Some(std.num.max(w.slab.laid.target[all.to_u64()].h - w.slab.laid.target[port.to_u64()].h, 0.0))
+}
+
+/// Learns how far the page is scrolled and where its long text starts. True when it has to be
+/// drawn again for that.
+priv fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let at = a.scroll
+    let top = a.long_top
+    if move (r.take_slot(ix)) is .Some(lw) {
+        let id = pane(a.visit)
+        at = lw.session.scene.eph.scroll_of(id)
+        let inner = id.child("in")
+        if lw.session.scene.slab.v.decl.find(inner) is .Some(all) && lw.session.scene.slab.v.decl.find(a.long_id(inner)) is .Some(long) {
+            top = lw.session.scene.slab.laid.target[long.to_u64()].y - lw.session.scene.slab.laid.target[all.to_u64()].y
+        }
+        r.restore_slot(ix, move lw)
+    }
+    a.scrolled = at
+    let near = std.f32.floor(at / STRIDE) * STRIDE
+    let moved = near != a.scroll || top != a.long_top
+    a.scroll = near
+    a.long_top = top
+    moved
+}
+
+pub fn App.title(a: App) -> str {
+    match a.page.repo() {
+        .Some(repo) => "${repo.slug()} · Patch"
+        .None => "Patch"
+    }
+}

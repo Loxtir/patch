@@ -1,0 +1,107 @@
+/// Patch in the terminal.
+///
+/// `patch-tui [owner/name | address]` opens there.
+namespace patch_tui
+
+priv const WORKERS: u64 = 6
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
+        let page: patch.Page = .Home { search: "" }
+        for a in std.os.args() {
+            if a == "--version" { let _ = try std.sys.Stdio.write_out("${patch.VERSION}\n"); return 0 }
+            if a == "--help" || a == "-h" {
+                let _ = try std.sys.Stdio.write_out("patch-tui [owner/name | owner/name#number | github.com address]\n")
+                return 0
+            }
+            if patch.Page.typed(a) is .Some(p) { page = p } else { page = .Home { search: a.clone() } }
+        }
+        let gh = patch.find_gh()
+        provide { patch.GitHub.Cli(move gh) } { run(page) }
+    }
+}
+
+priv fn now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+priv fn run(page: patch.Page) -> u8 needs { patch.GitHub, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    let config = tui.RunConfig { title: "Patch" }
+    let rt = tui.Runtime.new<Do>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    rt.set_ground_follow(true)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<Do>(0)
+    defer std.sync.Channel.release(move inbox)
+    let jobs = std.sync.Channel.new<patch.Query>(0)
+    defer std.sync.Channel.release(move jobs)
+    let landed = std.sync.Channel.new<patch.Landed>(0)
+    defer std.sync.Channel.release(move landed)
+    let news = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move news)
+    let s = State.new(page, true, now())
+    let status: i32 = 0
+    // Another place to update from, for trying a release out.
+    let site = std.sys.Env.var("PATCH_SITE") ?? ""
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS {
+            let t = fork { patch.work(jobs, landed) { => let _ = inbox.try_send(.Landed); let _ = waker.wake() } }
+            tasks.push_linear(move t)
+        }
+        let updates = fork { patch.keep_updated(site, news) }
+        tasks.push_linear(move updates)
+        let clock = fork {
+            let on = true
+            while on {
+                let _ = try std.tasks.sleep(std.time.seconds(5))
+                on = inbox.try_send(.Tick) is .Ok(_)
+                let _ = waker.wake()
+            }
+        }
+        tasks.push_linear(move clock)
+        for q in move s.store.take_jobs() { let _ = jobs.try_send(move q) }
+        status = tui.run(
+            mut rt, mut s, config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move d =>
+                s.now = now()
+                while move (landed.try_recv()) is .Ok(x) { s.store.land(move x) }
+                while move (news.try_recv()) is .Ok(v) { s.update = v; s.stale = true }
+                s.act(move d)
+                after(mut s, jobs)
+                .Redraw
+            },
+            { mut s, ev, _ =>
+                match ev {
+                    .Key { code, mods, kind, .. } => {
+                        if kind == terminal.KEY_RELEASE { return .None }
+                        if s.ask == .None && code == 'q' && mods == 0 { return .Quit }
+                        if !s.key(code, mods) { return .None }
+                    }
+                    .Mouse { kind, button, col, row, .. } => match kind {
+                        terminal.MOUSE_SCROLL_UP => s.scroll(0 - 3)
+                        terminal.MOUSE_SCROLL_DOWN => s.scroll(3)
+                        terminal.MOUSE_PRESS => { if button == 0 { s.click(col.to_u64(), row.to_u64()) } else { return .None } }
+                        _ => return .None
+                    }
+                    _ => return .None
+                }
+                after(mut s, jobs)
+                .Redraw
+            },
+        )
+        // A cancelled task still waits for its `gh`, and nobody is waiting for the answer.
+        std.os.exit(if status == 0 { 0 } else { 1 })
+        jobs.close()
+        inbox.close()
+        news.close()
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.cancel<(), std.tasks.NoError>(move t) }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+/// Hands on what the last key or answer asked for.
+priv fn after(mut s: State, jobs: std.sync.Channel<patch.Query>) needs { std.sys.Process } {
+    for q in move s.store.take_jobs() { let _ = jobs.try_send(move q) }
+    for url in move std.mem.take(mut s.browse) { patch.browse(url) }
+}

@@ -1,0 +1,430 @@
+/// An issue or a pull request, opened.
+namespace patch_gui
+
+pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.ThreadTab, mut v: ui.View<Do>) needs { Pictures } {
+    let q = patch.Query.Thread { repo: repo.clone(), number }
+    // A diff takes the whole width; everything else is read more easily in a column.
+    let full = if tab == .Files { a.w - 48.0 } else { a.full() }
+    v.col("thread", ui.Box { w: .Fixed(full), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+        let .Some(t) = a.store.thread(repo, number) else { waiting(a, l, mut v, q, 10); return }
+        thread_title(l, full - 200.0, repo, t, mut v)
+        if t.pull is .Some(p) { thread_tabs(a, l, repo, t, p, tab, mut v) } else { rule(mut v, "r", l.border) }
+        match tab {
+            .Talk => {
+                v.row("cols", ui.Box { gap: 24.0, align: .Start }) { mut v =>
+                    v.col("main", ui.Box { w: .Fixed(a.main_w()) }) { mut v => timeline(a, l, repo, t, mut v) }
+                    if a.is_wide() { v.col("side", ui.Box { w: .Fixed(SIDE) }) { mut v => thread_side(l, repo, t, mut v) } }
+                }
+            }
+            .Commits => {
+                let q = patch.Query.PullCommits { repo: repo.clone(), number }
+                let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 8); return }
+                if answer is .Commits { commits: list, .. } { commit_list(a, l, repo, list, mut v) }
+            }
+            .Checks => checks(a, l, repo, number, mut v)
+            .Files => {
+                v.row("cols", ui.Box { gap: 16.0, align: .Start }) { mut v =>
+                    if a.w >= 1100.0 {
+                        v.col("side", ui.Box { w: .Fixed(TREE), gap: 8.0 }) { mut v =>
+                            say(mut v, "Files", bold(14.0), l.fg)
+                            diff_tree(a, l, mut v)
+                        }
+                    }
+                    v.col("diffs", ui.Box { w: .Fixed(a.diff_w()), gap: 16.0 }) { mut v =>
+                        if t.pull is .Some(p) { changed_bar(a, l, p.files, p.additions, p.deletions, mut v) }
+                        let first = patch.Query.PullFiles { repo: repo.clone(), number, page: 1 }
+                        if a.store.look(first) is .None { waiting(a, l, mut v, first, 12) } else { diffs(a, l, mut v) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn thread_title(l: Look, room: f32, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures } {
+    v.row("title", ui.Box { gap: 16.0, align: .Start }) { mut v =>
+        let font = ui.Font { line_height: 40.0, trim_line_height: false, ..bold(30.0) }
+        let st = v.style(ui.Style { font, color: .Some(l.fg) })
+        if !code_title(mut v, l, "t", "${t.title} #${t.number}", bold(30.0), l.fg, room, .None) { v.text_box("t", "${t.title} #${t.number}", .Fill, .Hug, st) } else { v.space() }
+        button(mut v, l, "reply", .Some(.LinkExternal), "Reply on GitHub", .None, .Plain, .Browse { url: "https://github.com/${repo.slug()}/issues/${t.number}" })
+    }
+    v.row("state", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        state_pill(mut v, l, t.state, t.pull is .Some(_))
+        if t.pull is .Some(p) {
+            let who = if t.state == .Merged && !p.merged_by.is_empty() { p.merged_by.clone() } else { t.opening.by.login.clone() }
+            say(mut v, who, bold(14.0), l.muted)
+            let n = patch.plural(p.commits, "commit", "commits")
+            say(mut v, if t.state == .Merged { "merged $n into" } else { "wants to merge $n into" }, regular(14.0), l.muted)
+            branch(mut v, l, "base", p.base, repo, "")
+            say(mut v, "from", regular(14.0), l.muted)
+            branch(mut v, l, "head", if p.head_owner == repo.owner || p.head_owner.is_empty() { p.head.clone() } else { "${p.head_owner}:${p.head}" }, repo, p.head)
+            if t.state == .Merged { say(mut v, patch.when(p.merged_at, l.now), regular(14.0), l.muted) }
+        } else {
+            say(mut v, t.opening.by.login, bold(14.0), l.muted)
+            say(mut v, "opened ${patch.when(t.opening.at, l.now)} · ${patch.plural(t.comments, "comment", "comments")}", regular(14.0), l.muted)
+        }
+    }
+}
+
+/// A branch's name on blue, which copies it.
+pub fn branch(mut v: ui.View<Do>, l: Look, key: str, name: str, repo: patch.RepoId, copy: str) needs { Pictures } {
+    let st = v.style(ui.Style { bg: .Some(l.accent_tint), radius: 6.0 })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+        let ink = v.style(ui.Style { font: mono(12.0), color: .Some(l.accent) })
+        v.text_box("n", name, .Hug, .Fixed(17.0), ink)
+    }
+    if copy.is_empty() { v.on_click(.Go { page: .Code { repo: repo.clone(), rev: name.clone(), path: "" } }) } else { v.on_click(.Copy { text: copy.clone() }) }
+}
+
+priv fn thread_tabs(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, at: patch.ThreadTab, mut v: ui.View<Do>) needs { Pictures } {
+    let checks: u64 = if a.store.look(.PullChecks { repo: repo.clone(), number: t.number }) is .Some(.Checks { checks: c }) { c.len() } else { 0 }
+    v.col("tabs", ui.Box {}) { mut v =>
+        v.row("b", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Start }) { mut v =>
+            for x in [
+                ("Conversation", Icon.CommentDiscussion, t.comments, patch.ThreadTab.Talk), ("Commits", Icon.GitCommit, p.commits, patch.ThreadTab.Commits),
+                ("Checks", Icon.Checklist, checks, patch.ThreadTab.Checks), ("Files changed", Icon.FileDiff, p.files, patch.ThreadTab.Files),
+            ] {
+                tab(mut v, l, x.0, x.1, x.2, x.3 == at, .Go { page: .Thread { repo: repo.clone(), number: t.number, tab: x.3 } })
+            }
+            v.space()
+            v.col("st", ui.Box { w: .Hug, h: .Fixed(48.0), justify: .Center }) { mut v => stat(l, p.additions, p.deletions, true, mut v) }
+        }
+        rule(mut v, "r", l.border)
+    }
+}
+
+/// The line that joins a thread's events.
+priv fn thread_line(mut v: ui.View<Do>, l: Look, key: str, h: f32) needs { Pictures } {
+    v.stack(key, ui.Box { h: .Fixed(h) }) { mut v => let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 71.0, y: 0.0, w: 2.0, h }, fill: l.soft }) }
+}
+
+priv fn timeline(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures } {
+    comment_box(a, l, "c0", t.opening, "commented", mut v)
+    let last: u64 = 0
+    a.store.each_event(repo, t.number) { i, e =>
+        thread_line(mut v, l, "l$i", if e is .Comment { .. } { 16.0 } else { 8.0 })
+        match e {
+            .Comment { comment } => comment_box(a, l, "e$i", comment, "commented", mut v)
+            .Review { id, state, comment } => review(a, l, repo, t.number, i, id, state, comment, mut v)
+            .Commit { commit: c } => commit_event(l, repo, i, c, mut v)
+            .Note { sign, .. } => {
+                let (icon_, ink, fill) = note_sign(l, sign)
+                let h = if a.laid.get_view("e$i") is .Some(d) { d.h } else { 21.0 }
+                event_row(mut v, l, "n$i", icon_, ink, fill, std.num.max(h + 11.0, 32.0)) { mut v => paper(a, l, mut v, "e$i") }
+            }
+        }
+        last = i + 1
+    }
+    if t.pull is .Some(p) && (t.state is .Open | .Draft) {
+        thread_line(mut v, l, "end", 16.0)
+        merge_box(a, l, repo, t.number, t.state, p, mut v)
+    }
+}
+
+/// A round sign on the thread's line, and what happened beside it.
+priv fn event_row(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, ink: ui.Color, fill: ui.Color, h: f32, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+    let g = v.open_row(key, ui.Box { h: .Fixed(h), gap: 12.0, align: .Start, pad: ui.Insets { left: 56.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } })
+    defer v.end(move g)
+    let st = v.style(ui.Style { bg: .Some(fill), radius: 16.0, border: .Some(l.canvas), border_w: 2.0 })
+    v.row("sign", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, sign, 16.0, ink) }
+    let c = v.open_col("what", ui.Box { pad: ui.Insets { left: 0.0, right: 0.0, top: 5.0, bottom: 0.0, specified: true } })
+    defer v.end(move c)
+    body(mut v)
+}
+
+priv fn note_sign(l: Look, s: patch.Sign) -> (Icon, ui.Color, ui.Color) {
+    let white = rgb(0xFFFFFF)
+    let gray = if l.dark { rgb(0x212830) } else { rgb(0xE6EAEF) }
+    match s {
+        .Closed => (.IssueClosed, white, l.done_fill)
+        .NotPlanned => (.Skip, white, if l.dark { rgb(0x656C76) } else { rgb(0x59636E) })
+        .Reopened => (.IssueReopened, white, l.success_fill)
+        .Merged => (.GitMerge, white, l.done_fill)
+        .Tag => (.Tag, l.muted, gray)
+        .Person => (.Person, l.muted, gray)
+        .Link => (.CrossReference, l.muted, gray)
+        .Pencil => (.Pencil, l.muted, gray)
+        .Milestone => (.Milestone, l.muted, gray)
+        .Push => (.RepoPush, l.muted, gray)
+        .Branch => (.GitBranch, l.muted, gray)
+        .Eye => (.Eye, l.muted, gray)
+        .Draft => (.GitPullRequestDraft, l.muted, gray)
+        .Lock => (.Lock, l.muted, gray)
+        .Pin => (.Pin, l.muted, gray)
+        .Dot => (.DotFill, l.muted, gray)
+    }
+}
+
+/// Someone's comment: their picture on the left, and the box.
+priv fn comment_box(a: App, l: Look, key: str, c: patch.Comment, verb: str, mut v: ui.View<Do>) needs { Pictures } {
+    v.row("row-$key", ui.Box { gap: 16.0, align: .Start }) { mut v =>
+        avatar(mut v, l, "p", c.by, 40.0)
+        v.col("box", ui.Box { style: frame(mut v, l) }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(38.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+                link(mut v, "n", c.by.login, bold(14.0), l.fg, l.accent, .Hug, .Browse { url: "https://github.com/${c.by.login}" })
+                say(mut v, "$verb ${patch.when(c.at, l.now)}", regular(14.0), l.muted)
+                v.space()
+                if !c.role.is_empty() { outline_pill(mut v, "role", c.role, l.muted, l.border) }
+            }
+            rule(mut v, "r", l.border)
+            v.col("body", ui.Box { gap: 16.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                if c.body.is_empty() { say(mut v, "No description provided.", regular(14.0), l.muted) } else { paper(a, l, mut v, key) }
+                if c.reactions.len() > 0 { reactions(l, c.reactions, mut v) }
+            }
+        }
+    }
+}
+
+priv fn reactions(l: Look, all: Vec<patch.Reaction>, mut v: ui.View<Do>) needs { Pictures } {
+    let st = v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 13.0 })
+    v.row("reactions", ui.Box { gap: 6.0 }) { mut v =>
+        for x in all {
+            v.row(x.emoji, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+                say(mut v, x.emoji, regular(14.0), l.fg)
+                say(mut v, patch.commas(x.count), regular(12.0), l.muted)
+            }
+        }
+    }
+}
+
+priv fn review(a: App, l: Look, repo: patch.RepoId, number: u64, i: u64, id: u64, state: patch.ReviewState, c: patch.Comment, mut v: ui.View<Do>) needs { Pictures } {
+    let white = rgb(0xFFFFFF)
+    let gray = if l.dark { rgb(0x212830) } else { rgb(0xE6EAEF) }
+    let (sign, ink, fill, words): (Icon, ui.Color, ui.Color, str) = match state {
+        .Approved => (.Check, white, l.success_fill, "approved these changes")
+        .ChangesRequested => (.FileDiff, white, l.danger_fill, "requested changes")
+        .Dismissed => (.Eye, l.muted, gray, "left a review that was dismissed")
+        .Pending => (.Eye, l.muted, gray, "started a review")
+        .Commented => (.Eye, l.muted, gray, "reviewed")
+    }
+    event_row(mut v, l, "n$i", sign, ink, fill, 32.0) { mut v =>
+        v.row("w", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            avatar(mut v, l, "p", c.by, 20.0)
+            say(mut v, c.by.login, bold(14.0), l.fg)
+            say(mut v, "$words ${patch.when(c.at, l.now)}", regular(14.0), l.muted)
+        }
+    }
+    if !c.body.is_empty() {
+        thread_line(mut v, l, "m$i", 8.0)
+        comment_box(a, l, "e$i", c, "left a comment", mut v)
+    }
+    let .Some(answer) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return }
+    let .ReviewThreads { threads } = answer else { return }
+    for k in 0..threads.len() {
+        let t = threads[k]
+        if t.review != id { continue }
+        thread_line(mut v, l, "tl$k", 8.0)
+        v.col("t$k", ui.Box { pad: ui.Insets { left: 56.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v => quoted_talk(a, l, k, t, mut v) }
+    }
+}
+
+/// A conversation on the code, under the lines it is about.
+priv fn quoted_talk(a: App, l: Look, k: u64, t: patch.ReviewThread, mut v: ui.View<Do>) needs { Pictures } {
+    if !a.talk_open(k, t) {
+        v.col("shut", ui.Box { style: frame(mut v, l) }) { mut v => talk_head(l, k, t, false, mut v) }
+        return
+    }
+    let w = a.main_w() - 56.0 - 2.0
+    let cols = columns(w - DIFF_GUTTER - 10.0, a.adv)
+    v.col("open", ui.Box { style: frame(mut v, l) }) { mut v =>
+        talk_head(l, k, t, true, mut v)
+        rule(mut v, "r", l.border)
+        // GitHub shows the last few lines up to the one that is talked about.
+        let first = if t.hunk.len() > 5 { t.hunk.len() - 5 } else { 0 }
+        let rows: u64 = 0
+        for i in first..t.hunk.len() { rows += patch.rows_for(t.hunk[i].text, cols) }
+        if rows > 0 {
+            v.stack("code", ui.Box { h: .Fixed(rows.to_f32() * ROW) }) { mut v =>
+                let y: f32 = 0.0
+                for i in first..t.hunk.len() {
+                    let h = patch.rows_for(t.hunk[i].text, cols).to_f32() * ROW
+                    whole_line(a, l, t.hunk[i], y, h, cols, w, mut v)
+                    y += h
+                }
+            }
+            rule(mut v, "r2", l.border)
+        }
+        for i in 0..t.comments.len() {
+            let c = t.comments[i]
+            v.row("h$i", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => who_said(l, c, mut v) }
+            v.col("b$i", ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 16.0, specified: true } }) { mut v =>
+                paper(a, l, mut v, "t$k/$i")
+                if c.reactions.len() > 0 { reactions(l, c.reactions, mut v) }
+            }
+        }
+    }
+}
+
+priv fn talk_head(l: Look, k: u64, t: patch.ReviewThread, open: bool, mut v: ui.View<Do>) needs { Pictures } {
+    v.row("head", ui.Box { h: .Fixed(38.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), hover_bg: .Some(l.hover) }) }) { mut v =>
+        icon(mut v, if open { .ChevronDown } else { .ChevronRight }, 16.0, l.muted)
+        line(mut v, "p", t.path, mono(12.0), l.fg, .Fill)
+        if t.is_outdated { outline_pill(mut v, "old", "Outdated", l.warn, l.warn) }
+        if t.is_resolved { outline_pill(mut v, "done", "Resolved", l.muted, l.border) }
+        if !open { say(mut v, patch.plural(t.comments.len(), "comment", "comments"), regular(12.0), l.muted) }
+    }
+    v.on_click(.Flip { key: "talk/$k" })
+}
+
+priv fn commit_event(l: Look, repo: patch.RepoId, i: u64, c: patch.Commit, mut v: ui.View<Do>) needs { Pictures } {
+    let to = patch.Page.Commit { repo: repo.clone(), sha: c.sha.clone() }
+    v.row("n$i", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 64.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.row("dot", ui.Box { w: .Fixed(16.0), h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { bg: .Some(l.canvas) }) }) { mut v => icon(mut v, .GitCommit, 16.0, l.muted) }
+        v.spacer("g", .Fixed(12.0), .Hug)
+        avatar(mut v, l, "p", c.author, 20.0)
+        link(mut v, "t", c.title, regular(14.0), l.muted, l.accent, .Fill, .Go { page: to.clone() })
+        if c.check != .None {
+            let (sign, ink) = check_sign(l, c.check)
+            icon(mut v, sign, 14.0, ink)
+        }
+        link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.muted, l.accent, .Hug, .Go { page: to })
+    }
+}
+
+/// How the checks stand and whether it can merge, at the end of an open pull request.
+priv fn merge_box(a: App, l: Look, repo: patch.RepoId, number: u64, state: patch.TicketState, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures } {
+    v.row("merge", ui.Box { gap: 16.0, align: .Start }) { mut v =>
+        let ok = p.check == .Passed || p.check == .None
+        let fill = if state == .Draft { if l.dark { rgb(0x656C76) } else { rgb(0x59636E) } } else if p.check == .Failed { l.danger_fill } else if ok { l.success_fill } else { l.warn }
+        v.row("sign", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(fill), radius: 6.0 }) }) { mut v => icon(mut v, .GitMerge, 24.0, rgb(0xFFFFFF)) }
+        v.col("box", ui.Box { style: frame(mut v, l) }) { mut v =>
+            match p.decision {
+                "APPROVED" => merge_row(mut v, l, "d", .CheckCircleFill, l.success, "Changes approved", "")
+                "CHANGES_REQUESTED" => merge_row(mut v, l, "d", .XCircleFill, l.danger, "Changes requested", "Someone with write access asked for changes.")
+                "REVIEW_REQUIRED" => merge_row(mut v, l, "d", .Alert, l.warn, "Review required", "At least one approving review is needed to merge.")
+                _ => {}
+            }
+            if a.store.look(.PullChecks { repo: repo.clone(), number }) is .Some(.Checks { checks: list }) && list.len() > 0 {
+                let (good, bad, live, other) = patch.tally_checks(list)
+                let (sign, ink, title): (Icon, ui.Color, str) = if bad > 0 { (.XCircleFill, l.danger, "Some checks were not successful") } else if live > 0 { (.DotFill, l.warn, "Some checks haven’t completed yet") } else { (.CheckCircleFill, l.success, "All checks have passed") }
+                rule(mut v, "r1", l.border)
+                merge_row(mut v, l, "c", sign, ink, title, patch.checks_words(good, bad, live, other))
+                v.on_click(.Go { page: .Thread { repo: repo.clone(), number, tab: .Checks } })
+            }
+            rule(mut v, "r2", l.border)
+            match p.mergeable {
+                "CONFLICTING" => merge_row(mut v, l, "m", .Alert, l.warn, "This branch has conflicts that must be resolved", "")
+                "MERGEABLE" => merge_row(mut v, l, "m", .CheckCircleFill, l.success, if state == .Draft { "This pull request is still a work in progress" } else { "No conflicts with the base branch" }, "")
+                _ => merge_row(mut v, l, "m", .DotFill, l.muted, "GitHub is still checking whether this can merge", "")
+            }
+        }
+    }
+}
+
+priv fn merge_row(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, ink: ui.Color, title: str, about: str) needs { Pictures } {
+    v.row(key, ui.Box { gap: 12.0, align: .Start, pad: ui.Insets.all(16.0) }) { mut v =>
+        icon(mut v, sign, 20.0, ink)
+        v.col("w", ui.Box { gap: 4.0 }) { mut v =>
+            say(mut v, title, bold(16.0), l.fg)
+            if !about.is_empty() { say(mut v, about, regular(14.0), l.muted) }
+        }
+    }
+}
+
+/// Who, what and where, beside the conversation.
+priv fn thread_side(l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures } {
+    if t.pull is .Some(p) {
+        side_part(mut v, l, "Reviewers", false) { mut v =>
+            if p.reviewers.len() == 0 { say(mut v, "No reviews", regular(12.0), l.muted) }
+            for r in p.reviewers {
+                v.row(r.who.login, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    person(mut v, l, r.who)
+                    v.space()
+                    let (sign, ink): (Icon, ui.Color) = match r.state {
+                        .Some(.Approved) => (.Check, l.success)
+                        .Some(.ChangesRequested) => (.FileDiff, l.danger)
+                        .Some(_) => (.Comment, l.muted)
+                        .None => (.DotFill, l.warn)
+                    }
+                    icon(mut v, sign, 16.0, ink)
+                }
+            }
+        }
+    }
+    side_part(mut v, l, "Assignees", t.pull is .Some(_)) { mut v =>
+        if t.assignees.len() == 0 { say(mut v, "No one assigned", regular(12.0), l.muted) }
+        for x in t.assignees { v.row(x.login, ui.Box { gap: 8.0, align: .Center }) { mut v => person(mut v, l, x) } }
+    }
+    side_part(mut v, l, "Labels", true) { mut v =>
+        if t.labels.len() == 0 { say(mut v, "None yet", regular(12.0), l.muted) }
+        // As many to a row as fit.
+        let rows: Vec<Vec<u64>> = [[]]
+        let used: f32 = 0.0
+        for i in 0..t.labels.len() {
+            let w = v.measure_text(t.labels[i].name, medium(12.0)) + 20.0
+            if used + w > SIDE && rows[rows.len() - 1].len() > 0 { rows.push([]); used = 0.0 }
+            let last = rows.len() - 1
+            rows[last].push(i)
+            used += w
+        }
+        for r in 0..rows.len() { v.row_ix(r, ui.Box { gap: 4.0 }) { mut v => for i in rows[r] { chip(mut v, l, t.labels[i].name, t.labels[i]) } } }
+    }
+    side_part(mut v, l, "Milestone", true) { mut v =>
+        if t.milestone.is_empty() { say(mut v, "No milestone", regular(12.0), l.muted) } else {
+            v.stack("bar", ui.Box { h: .Fixed(8.0) }) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: SIDE, h: 8.0 }, fill: l.counter, radius: 4.0 })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: SIDE * t.milestone_done.to_f32() / 100.0, h: 8.0 }, fill: l.success_fill, radius: 4.0 })
+            }
+            say(mut v, t.milestone, bold(12.0), l.fg)
+        }
+    }
+    side_part(mut v, l, "Development", true) { mut v =>
+        if t.linked.len() == 0 { say(mut v, if t.pull is .Some(_) { "No linked issues" } else { "No linked pull requests" }, regular(12.0), l.muted) }
+        for x in t.linked {
+            v.row("d${x.number}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let (sign, ink) = ticket_sign(l, x.state, x.is_pull)
+                icon(mut v, sign, 16.0, ink)
+                link(mut v, "t", "${x.title} #${x.number}", regular(12.0), l.fg, l.accent, .Fill, .Go { page: .Thread { repo: repo.clone(), number: x.number, tab: .Talk } })
+            }
+        }
+    }
+    side_part(mut v, l, patch.plural(t.participant_count, "participant", "participants"), true) { mut v =>
+        for r in 0..((t.participants.len() + 8) / 9) {
+            v.row_ix(r, ui.Box { gap: 6.0 }) { mut v => for i in (r * 9)..((r + 1) * 9) { if i < t.participants.len() { avatar(mut v, l, "p$i", t.participants[i], 26.0) } } }
+        }
+    }
+}
+
+priv fn person(mut v: ui.View<Do>, l: Look, who: patch.Actor) needs { Pictures } {
+    avatar(mut v, l, "p", who, 20.0)
+    link(mut v, "n", who.login, bold(12.0), l.fg, l.accent, .Hug, .Browse { url: "https://github.com/${who.login}" })
+}
+
+priv fn side_part(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+    if ruled { rule(mut v, "$name-r", l.soft) }
+    let g = v.open_col(name, ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 16.0) })
+    defer v.end(move g)
+    say(mut v, name, bold(12.0), l.muted)
+    body(mut v)
+}
+
+/// The Checks tab: every check, by what ran it.
+priv fn checks(a: App, l: Look, repo: patch.RepoId, number: u64, mut v: ui.View<Do>) needs { Pictures } {
+    let q = patch.Query.PullChecks { repo: repo.clone(), number }
+    let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 8); return }
+    let .Checks { checks: list } = answer else { return }
+    if list.len() == 0 { blank(mut v, l, "none", .Checklist, "No checks", "Nothing has run on the latest commit."); return }
+    let (good, bad, live, other) = patch.tally_checks(list)
+    say(mut v, patch.checks_words(good, bad, live, other), regular(14.0), l.muted)
+    let groups: Vec<str> = []
+    for c in list { if !groups.contains(c.group) { groups.push(c.group.clone()) } }
+    for g in groups {
+        v.col("g-$g", ui.Box { style: frame(mut v, l) }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v => say(mut v, if g.is_empty() { "Other checks" } else { g }, bold(14.0), l.fg) }
+            for i in 0..list.len() {
+                let c = list[i]
+                if c.group != g { continue }
+                rule(mut v, "r$i", l.border)
+                v.row_ix(i, ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) }) }) { mut v =>
+                    let (sign, ink) = check_sign(l, c.check)
+                    icon(mut v, sign, 16.0, ink)
+                    say(mut v, c.name, bold(14.0), l.fg)
+                    line(mut v, "a", if c.about.is_empty() { c.check.word() } else { c.about }, regular(14.0), l.muted, .Fill)
+                    if c.ended > c.started && c.started > 0 { say(mut v, patch.duration(c.ended - c.started), regular(12.0), l.muted) }
+                    icon(mut v, if c.run != 0 { .ChevronRight } else { .LinkExternal }, 16.0, l.muted)
+                }
+                v.on_click(if c.run != 0 { Do.Go { page: .Run { repo: repo.clone(), id: c.run, job: c.job } } } else { Do.Browse { url: c.url.clone() } })
+            }
+        }
+    }
+}

@@ -1,0 +1,333 @@
+/// The files of a change: line by line, in one column or two, with the conversations on them.
+/// Only what is near the window is drawn, so every height here is known before it is drawn.
+namespace patch_gui
+
+priv const HEAD: f32 = 44.0
+priv const GAP: f32 = 16.0
+
+/// Where the conversations on a file belong: the line each comes after, and which one it is.
+priv fn App.spots(a: App, f: patch.FileDiff) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let .Thread { repo, number, .. } = a.page else { return out }
+    let .Some(answer) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return out }
+    let .ReviewThreads { threads } = answer else { return out }
+    for i in 0..threads.len() {
+        let t = threads[i]
+        if t.is_outdated || t.path != f.path { continue }
+        for k in 0..f.rows.len() {
+            let r = f.rows[k]
+            let here = if t.is_old { r.old == t.line && r.kind != .Added } else { r.new == t.line && r.kind != .Removed }
+            if here && t.line != 0 { out.push((k, i)); break }
+        }
+    }
+    if out.len() == 0 { return out }
+    if a.split {
+        let pairs = patch.side_by_side(f.rows)
+        for i in 0..out.len() {
+            for p in 0..pairs.len() {
+                if pairs[p] is .Both { left, right } && (left == Option.Some(out[i].0) || right == Option.Some(out[i].0)) { out[i] = (p, out[i].1); break }
+            }
+        }
+    }
+    out.sort_by { x, y => x.0.cmp(y.0) }
+    out
+}
+
+/// A conversation starts open unless it is resolved.
+pub fn App.talk_open(a: App, i: u64, t: patch.ReviewThread) -> bool { a.open.contains("talk/$i") == t.is_resolved }
+
+priv fn App.talk_h(a: App, i: u64, t: patch.ReviewThread) -> f32 {
+    if !a.talk_open(i, t) { return 60.0 }
+    let h: f32 = 34.0
+    for k in 0..t.comments.len() { h += 52.0 + (if a.laid.get_view("t$i/$k") is .Some(d) { d.h } else { 40.0 }) }
+    h + 40.0
+}
+
+priv fn App.is_shut(a: App, f: patch.FileDiff) -> bool { a.open.contains("file/${f.path}") }
+
+priv fn App.file_h(a: App, f: patch.FileDiff, spots: Vec<(u64, u64)>) -> f32 {
+    let h = HEAD + 2.0 + GAP
+    if a.is_shut(f) { return h }
+    if f.rows.len() == 0 { return h + 72.0 }
+    let .Some(rows) = a.rows.get_view("d/${f.path}") else { return h + 200.0 }
+    h += rows.total().to_f32() * ROW
+    if spots.len() > 0 && a.page is .Thread { repo, number, .. } {
+        if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
+            for s in spots { h += a.talk_h(s.1, threads[s.1]) }
+        }
+    }
+    h
+}
+
+/// How far down the page a file starts.
+pub fn App.file_top(a: App, path: str) -> Option<f32> {
+    let y = a.long_top
+    let found = false
+    a.store.each_file(a.page) { f =>
+        if f.path == path { found = true }
+        if !found { y += a.file_h(f, a.spots(f)) }
+    }
+    if found { .Some(y) } else { .None }
+}
+
+/// All the files. It has to be the one called `long` on its page: see `App.long_id`.
+pub fn diffs(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+    v.col("long", ui.Box { w: .Fixed(a.diff_w()) }) { mut v => near_files(a, l, mut v) }
+}
+
+priv fn near_files(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+    let top = a.scroll - a.long_top - STRIDE
+    let end = a.scroll - a.long_top + a.h + STRIDE * 2.0
+    let y: f32 = 0.0
+    let skipped: f32 = 0.0
+    let n: u64 = 0
+    a.store.each_file(a.page) { f =>
+        let spots = a.spots(f)
+        let h = a.file_h(f, spots)
+        if y + h < top || y > end { skipped += h } else {
+            if skipped > 0.0 { v.spacer("s$n", .Fill, .Fixed(skipped)); skipped = 0.0 }
+            n += 1
+            diff_file(a, l, f, spots, y, h - GAP, top, end, mut v)
+            v.spacer("g$n", .Fill, .Fixed(GAP))
+        }
+        y += h
+    }
+    if skipped > 0.0 { v.spacer("last", .Fill, .Fixed(skipped)) }
+}
+
+priv fn diff_file(a: App, l: Look, f: patch.FileDiff, spots: Vec<(u64, u64)>, y0: f32, h: f32, top: f32, end: f32, mut v: ui.View<Do>) needs { Pictures } {
+    let shut = a.is_shut(f)
+    v.col(f.path, ui.Box { h: .Fixed(h), style: frame(mut v, l) }) { mut v =>
+        file_head(l, f, shut, mut v)
+        if shut { return }
+        rule(mut v, "r", l.border)
+        if f.rows.len() == 0 {
+            v.col("note", ui.Box { h: .Fixed(71.0), align: .Center, justify: .Center }) { mut v => say(mut v, if f.note.is_empty() { "Nothing to show" } else { f.note }, regular(14.0), l.muted) }
+            return
+        }
+        let .Some(rows) = a.rows.get_view("d/${f.path}") else { bones(mut v, l, "bones", 5); return }
+        let pairs: Vec<patch.Pair> = if a.split { patch.side_by_side(f.rows) } else { [] }
+        let count = rows.tops.len() - 1
+        let y = y0 + HEAD + 2.0
+        let start: u64 = 0
+        for k in 0..=spots.len() {
+            let stop = if k < spots.len() { spots[k].0 + 1 } else { count }
+            if stop > start {
+                let base = rows.tops[start].to_u64()
+                let tall = (rows.tops[stop].to_u64() - base).to_f32() * ROW
+                v.stack("part$start", ui.Box { h: .Fixed(tall) }) { mut v =>
+                    // The first line near the window, and on until past it.
+                    let skip = (top - y) / ROW
+                    let i = if skip > 0.0 { rows.at(base + skip.to_u64()) } else { start }
+                    if i < start { i = start }
+                    while i < stop {
+                        let ly = (rows.tops[i].to_u64() - base).to_f32() * ROW
+                        if y + ly > end { break }
+                        let lh = (rows.tops[i + 1] - rows.tops[i]).to_f32() * ROW
+                        if a.split { split_line(a, l, f.rows, pairs[i], ly, lh, rows.cols, mut v) } else { whole_line(a, l, f.rows[i], ly, lh, rows.cols, a.diff_w() - 2.0, mut v) }
+                        i += 1
+                    }
+                }
+                y += tall
+                start = stop
+            }
+            if k < spots.len() && a.page is .Thread { repo, number, .. } {
+                if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
+                    let i = spots[k].1
+                    let th = a.talk_h(i, threads[i])
+                    if y + th > top && y < end {
+                        v.col("talk$i", ui.Box { h: .Fixed(th), pad: ui.Insets.all(8.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+                            v.col("w", ui.Box { max_w: INLINE_W }) { mut v => talk(a, l, i, threads[i], mut v) }
+                        }
+                    } else { v.spacer("talk$i", .Fill, .Fixed(th)) }
+                    y += th
+                }
+            }
+        }
+    }
+}
+
+priv fn file_head(l: Look, f: patch.FileDiff, shut: bool, mut v: ui.View<Do>) needs { Pictures } {
+    v.row("head", ui.Box { h: .Fixed(HEAD - 1.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+        round_button(mut v, l, if shut { "Show file" } else { "Hide file" }, if shut { .ChevronRight } else { .ChevronDown }, true, .Flip { key: "file/${f.path}" })
+        let name = if f.status == .Renamed && !f.old_path.is_empty() { "${f.old_path} → ${f.path}" } else { f.path.clone() }
+        // Text that hugs its box has the bottom of its underscores cut off, so this isn't `say`.
+        line(mut v, "path", name, mono(12.0), l.fg, .Hug)
+        round_button(mut v, l, "Copy path", .Copy, true, .Copy { text: f.path.clone() })
+        v.space()
+        if f.status != .Modified { outline_pill(mut v, "st", match f.status { .Added => "Added", .Removed => "Deleted", .Renamed => "Renamed", .Modified => "" }, l.muted, l.border) }
+        stat(l, f.additions, f.deletions, true, mut v)
+        v.spacer("end", .Fixed(4.0), .Hug)
+    }
+}
+
+/// `+12 −3`, and the five squares that say how much of each.
+pub fn stat(l: Look, added: u64, removed: u64, squares: bool, mut v: ui.View<Do>) needs { Pictures } {
+    v.row("stat", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        say(mut v, "+${patch.commas(added)}", bold(12.0), l.success)
+        say(mut v, "−${patch.commas(removed)}", bold(12.0), l.danger)
+        if squares {
+            let all = added + removed
+            let (g, r): (u64, u64) = if all == 0 { (0, 0) } else if all <= 5 { (added, removed) } else { ((added * 5 + all / 2) / all, 5 - (added * 5 + all / 2) / all) }
+            v.stack("sq", ui.Box { w: .Fixed(48.0), h: .Fixed(8.0) }) { mut v =>
+                for i in 0..5 {
+                    let fill = if i < g { l.success } else if i < g + r { l.danger } else { l.counter }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: i.to_f32() * 10.0, y: 0.0, w: 8.0, h: 8.0 }, fill, radius: 1.0 })
+                }
+            }
+        }
+    }
+}
+
+priv fn fill(mut v: ui.View<Do>, x: f32, y: f32, w: f32, h: f32, c: ui.Color) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: c }) }
+
+priv fn number(mut v: ui.View<Do>, l: Look, n: u64, x: f32, y: f32) needs { Pictures } {
+    if n == 0 { return }
+    let _ = v.paint_text("$n", ui.PaintText { at: ui.Rect { x, y: y + 2.0, w: 40.0, h: 18.0 }, color: l.muted, font: ui.Font { align: .Right, ..mono(12.0) } })
+}
+
+/// The colours of a line: the line, its number, and the words that changed.
+priv fn shades(l: Look, k: patch.RowKind) -> (ui.Color, ui.Color, ui.Color) {
+    match k {
+        .Added => (l.add_line, l.add_num, l.add_word)
+        .Removed => (l.del_line, l.del_num, l.del_word)
+        .Hunk => (l.hunk, l.hunk_num, l.hunk)
+        .Same | .NoNewline => (l.canvas, l.canvas, l.canvas)
+    }
+}
+
+/// The text of a line from `x`, with what changed in it stressed.
+priv fn line_text(a: App, l: Look, r: patch.DiffRow, x: f32, y: f32, cols: u64, mut v: ui.View<Do>) needs { Pictures } {
+    if r.kind == .Hunk || r.kind == .NoNewline {
+        let _ = v.paint_text(r.text, ui.PaintText { at: ui.Rect { x, y: y + 2.0, w: cols.to_f32() * a.adv, h: 18.0 }, color: l.muted, font: mono(12.0) })
+        return
+    }
+    if r.to > r.from {
+        let (_, _, word) = shades(l, r.kind)
+        let c = patch.cells(r.text[0..r.from].clone())
+        let stop = c + patch.cells(r.text[r.from..r.to].clone())
+        while c < stop {
+            let row = c / cols
+            let to = if (row + 1) * cols < stop { (row + 1) * cols } else { stop }
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: x + (c - row * cols).to_f32() * a.adv, y: y + row.to_f32() * ROW + 1.0, w: (to - c).to_f32() * a.adv, h: ROW - 2.0 }, fill: word, radius: 3.0,
+            })
+            c = to
+        }
+    }
+    let sign = match r.kind { .Added => "+", .Removed => "-", _ => "" }
+    if !sign.is_empty() { let _ = v.paint_text(sign, ui.PaintText { at: ui.Rect { x: x - 15.0, y: y + 2.0, w: 12.0, h: 18.0 }, color: l.fg, font: mono(12.0) }) }
+    paint_code(mut v, l, r.text, r.tones, x, y, cols, a.adv)
+}
+
+/// A line in one column, `w` wide.
+pub fn whole_line(a: App, l: Look, r: patch.DiffRow, y: f32, h: f32, cols: u64, w: f32, mut v: ui.View<Do>) needs { Pictures } {
+    let (line_, num, _) = shades(l, r.kind)
+    if r.kind != .Same && r.kind != .NoNewline {
+        fill(mut v, 0.0, y, 100.0, h, num)
+        fill(mut v, 100.0, y, w - 100.0, h, line_)
+    }
+    number(mut v, l, r.old, 0.0, y)
+    number(mut v, l, r.new, 50.0, y)
+    line_text(a, l, r, DIFF_GUTTER, y, cols, mut v)
+}
+
+priv fn split_line(a: App, l: Look, rows: Vec<patch.DiffRow>, p: patch.Pair, y: f32, h: f32, cols: u64, mut v: ui.View<Do>) needs { Pictures } {
+    let w = a.diff_w() - 2.0
+    let half = w / 2.0
+    match p {
+        .Wide { row } => {
+            let (line_, num, _) = shades(l, rows[row].kind)
+            if rows[row].kind == .Hunk {
+                fill(mut v, 0.0, y, 50.0, h, num)
+                fill(mut v, 50.0, y, w - 50.0, h, line_)
+            }
+            line_text(a, l, rows[row], HALF_GUTTER, y, cols * 2, mut v)
+        }
+        .Both { left, right } => {
+            half_line(a, l, rows, left, true, 0.0, half, y, h, cols, mut v)
+            half_line(a, l, rows, right, false, half, half, y, h, cols, mut v)
+            fill(mut v, half, y, 1.0, h, l.soft)
+        }
+    }
+}
+
+priv fn half_line(a: App, l: Look, rows: Vec<patch.DiffRow>, which: Option<u64>, is_old: bool, x: f32, w: f32, y: f32, h: f32, cols: u64, mut v: ui.View<Do>) needs { Pictures } {
+    let .Some(i) = which else { fill(mut v, x, y, w, h, l.subtle); return }
+    let r = rows[i]
+    let (line_, num, _) = shades(l, r.kind)
+    if r.kind != .Same {
+        fill(mut v, x, y, 50.0, h, num)
+        fill(mut v, x + 50.0, y, w - 50.0, h, line_)
+    }
+    number(mut v, l, if is_old { r.old } else { r.new }, x, y)
+    line_text(a, l, r, x + HALF_GUTTER, y, cols, mut v)
+}
+
+/// A conversation on a line: every comment, or one row that opens it.
+pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) needs { Pictures } {
+    let open = a.talk_open(i, t)
+    let st = v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true })
+    v.col("talk", ui.Box { style: st }) { mut v =>
+        if open {
+            for k in 0..t.comments.len() {
+                let c = t.comments[k]
+                v.row("h$k", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => who_said(l, c, mut v) }
+                v.col("b$k", ui.Box { pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 12.0, specified: true } }) { mut v => paper(a, l, mut v, "t$i/$k") }
+            }
+            rule(mut v, "r", l.soft)
+        }
+        let ghost = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover) })
+        v.row("fold", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: ghost }) { mut v =>
+            icon(mut v, if open { .Fold } else { .Unfold }, 16.0, l.muted)
+            let n = patch.plural(t.comments.len(), "comment", "comments")
+            say(mut v, if t.is_resolved { if open { "Resolved. Hide" } else { "Resolved conversation, $n" } } else if open { "Hide conversation" } else { "Conversation, $n" }, regular(12.0), l.muted)
+        }
+        v.on_click(.Flip { key: "talk/$i" })
+    }
+}
+
+/// The picture, name and time on top of a comment.
+pub fn who_said(l: Look, c: patch.Comment, mut v: ui.View<Do>) needs { Pictures } {
+    avatar(mut v, l, "p", c.by, 24.0)
+    link(mut v, "n", c.by.login, bold(14.0), l.fg, l.accent, .Hug, .Browse { url: "https://github.com/${c.by.login}" })
+    say(mut v, patch.when(c.at, l.now), regular(14.0), l.muted)
+    v.space()
+    if !c.role.is_empty() { outline_pill(mut v, "role", c.role, l.muted, l.border) }
+}
+
+
+/// The changed files as folders. A folder that only holds one other folder shares its row.
+pub fn diff_tree(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+    let files: Vec<(str, patch.FileStatus)> = []
+    a.store.each_file(a.page) { f => files.push((f.path.clone(), f.status)) }
+    let leaves = patch.diff_leaves(files, a.open)
+    let row = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    v.col("tree", ui.Box {}) { mut v =>
+        for i in 0..leaves.len() {
+            if i > 1200 { break }
+            let x = leaves[i]
+            v.row_ix(i, ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0 + x.depth.to_f32() * 12.0, right: 8.0, top: 0.0, bottom: 0.0, specified: true }, style: row }) { mut v =>
+                if x.is_dir {
+                    let shut = a.open.contains("dtree/${x.path}")
+                    icon(mut v, if shut { .ChevronRight } else { .ChevronDown }, 12.0, l.muted)
+                    icon(mut v, .FileDirectoryFill, 16.0, if l.dark { l.muted } else { rgb(0x54AEFF) })
+                    line(mut v, "n", x.name, regular(14.0), l.fg, .Fill)
+                } else {
+                    v.spacer("a", .Fixed(12.0), .Hug)
+                    icon(mut v, .File, 16.0, l.muted)
+                    line(mut v, "n", x.name, regular(14.0), l.fg, .Fill)
+                    let (sign, ink): (Icon, ui.Color) = match x.status {
+                        .Added => (.DiffAdded, l.success)
+                        .Removed => (.DiffRemoved, l.danger)
+                        .Renamed => (.DiffRenamed, l.muted)
+                        .Modified => (.DiffModified, l.warn)
+                    }
+                    icon(mut v, sign, 16.0, ink)
+                }
+            }
+            v.on_click(if x.is_dir { Do.Flip { key: "dtree/${x.path}" } } else { Do.Jump { path: x.path.clone() } })
+        }
+    }
+}
+

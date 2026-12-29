@@ -1,0 +1,90 @@
+/// Avatars and images in documents: fetched and decoded in the background, then given to the window.
+namespace patch_gui
+
+pub struct Art { pub url: str, pub w: u32, pub h: u32, pub rgba: Vec<u8> }
+
+/// The largest side kept, in pixels.
+priv const MOST: u32 = 1400
+
+/// One worker; `dir` is where it keeps avatars. An address that can't be shown comes back empty, so it isn't asked for again.
+pub fn paint_worker(dir: str, jobs: std.sync.Channel<str>, out: std.sync.Channel<Art>) needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
+    while (try jobs.recv()).ok() is .Some(url) {
+        let art = Art { url: url.clone(), w: 0, h: 0, rgba: [] }
+        if url.starts_with(EMOJI) {
+            if emoji_art(url[EMOJI.len()..url.len()].clone()) is .Some(got) { art = Art { url, ..got } }
+            let _ = out.send(move art)
+            continue
+        }
+        // Avatars are on every page and rarely change, so they are kept for a week.
+        let kept = if url.starts_with(AVATARS) { std.path.join(dir, file_name(url[AVATARS.len()..url.len()].clone())) } else { "" }
+        if !kept.is_empty() && fresh(kept) && (try std.sys.Fs.read(kept)) is .Ok(bytes) && decode(bytes) is .Some(got) {
+            let _ = out.send(Art { url, ..got })
+            continue
+        }
+        let q = patch.Query.Picture { url: sized(url) }
+        let result: Result<patch.Answer, patch.ApiError> = try q.run()
+        if result is .Ok(.Picture { bytes }) {
+            if decode(bytes) is .Some(got) {
+                if !kept.is_empty() { let _ = try std.sys.Fs.write(kept, bytes) }
+                art = Art { url, ..got }
+            }
+        }
+        let _ = out.send(move art)
+    }
+}
+
+priv const AVATARS: str = "https://avatars.githubusercontent.com/"
+priv const WEEK_NS: i64 = 604_800_000_000_000
+
+priv fn fresh(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(s) = try std.sys.Fs.stat(path) else { return false }
+    std.time.wall_ns() - s.modified.ns < WEEK_NS
+}
+
+/// An address with only letters and digits, to name a file.
+priv fn file_name(url: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..url.len() { let b = url.byte(i); out.push(if b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' { b } else { '_' }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Avatars come in the size asked for. 80 pixels is sharp at every size drawn.
+priv fn sized(url: str) -> str {
+    if !url.starts_with(AVATARS) || url.contains("s=") { return url.clone() }
+    if url.contains("?") { "$url&s=80" } else { "$url?s=80" }
+}
+
+pub fn decode(bytes: [u8]) -> Option<Art> {
+    if is_svg(bytes) {
+        let port = svg.probe_svg_viewport(bytes, 0, 0) catch { _ => return .None }
+        let (w, h) = (port.width, port.height)
+        if w == 0 || h == 0 || w > 4000 || h > 4000 { return .None }
+        // Drawn at twice its size, for sharp screens.
+        let s = svg.render(bytes, w * 2, h * 2) catch { _ => return .None }
+        return .Some(Art { url: "", w: w.to_u32(), h: h.to_u32(), rgba: s.pixels })
+    }
+    let img = image.decode(bytes, image.Caps.default()) catch { _ => return .None }
+    let (w, h) = (img.w, img.h)
+    if w > MOST || h > MOST {
+        let big = if w > h { w } else { h }
+        let nw = std.num.max(w * MOST / big, 1)
+        let nh = std.num.max(h * MOST / big, 1)
+        let small = image.resize(img, nw, nh) catch { _ => return .None }
+        return .Some(Art { url: "", w: small.w, h: small.h, rgba: small.pixels })
+    }
+    .Some(Art { url: "", w, h, rgba: img.pixels })
+}
+
+priv fn is_svg(b: [u8]) -> bool {
+    let n = if b.len() > 400 { 400 } else { b.len() }
+    std.text.from_utf8_lossy(b[0..n]).contains("<svg")
+}
+
+/// Answers from what has loaded, and notes what hasn't.
+pub layer Pictures.Loaded(have: view Map<str, Picture>, wishes: view std.sync.Channel<str>): Pictures {
+    fn find(url: str) -> Option<Picture> {
+        if have.lookup(url) is .Some(p) { return if p.id.is_none() { .None } else { .Some(p) } }
+        let _ = wishes.try_send(url.clone())
+        .None
+    }
+}

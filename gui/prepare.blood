@@ -1,0 +1,226 @@
+/// Measures what the page shows before it is drawn: documents become words at places, and long
+/// texts learn where their lines wrap.
+namespace patch_gui
+
+/// Lays out what is missing. True when there was something to do.
+pub fn App.prepare(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.WindowHost } {
+    a.adv = r.mono(w)
+    let made = false
+    match a.page.clone() {
+        .Home { .. } | .Commits { .. } | .Tickets { .. } | .Actions { .. } => {}
+        .Code { repo, rev, path } => {
+            if a.store.look(.Readme { repo, rev, path }) is .Some(.Page { doc }) {
+                let laid = a.fresh("page", doc, a.main_w() - 66.0, 16.0, mut r, w)
+                made = a.keep("page", move laid)
+            }
+        }
+        .File { repo, rev, path } => {
+            if a.store.look(.Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) is .Some(.Page { doc }) {
+                let laid = a.fresh("page", doc, std.num.min(a.file_w() - 66.0, 948.0), 16.0, mut r, w)
+                made = a.keep("page", move laid)
+            }
+            if a.store.look(.Blob { repo, rev, path }) is .Some(.Blob { blob }) {
+                let cols = columns(a.file_w() - CODE_GUTTER - 24.0, a.adv)
+                if a.stale("blob", cols) {
+                    let tops = tops_of(blob.lines.len(), { i => patch.rows_for(blob.lines[i].text, cols) })
+                    a.rows.insert("blob", Rows { cols, tops })
+                    made = true
+                }
+            }
+        }
+        .Releases { repo, page } => {
+            if a.store.look(.Releases { repo, page }) is .Some(.Releases { releases, .. }) {
+                let some: Vec<(str, Laid)> = []
+                for i in 0..releases.len() {
+                    let laid = a.fresh("release$i", releases[i].body, a.release_w() - 50.0, 14.0, mut r, w)
+                    if move laid is .Some(x) { some.push(("release$i", move x)) }
+                }
+                made = a.keep_all(move some)
+            }
+        }
+        .Commit { repo, sha } => {
+            if a.store.look(.Commit { repo, sha }) is .Some(.Commit { files, .. }) {
+                let some = a.diff_rows(files, "d")
+                made = a.keep_rows(move some)
+            }
+        }
+        .Thread { repo, number, tab } => made = a.prepare_thread(repo, number, tab, mut r, w)
+        .Run { repo, job, .. } => {
+            if job != 0 && a.store.look(.Log { repo, job }) is .Some(.Log { lines }) {
+                let cols = columns(a.log_w() - LOG_GUTTER - 32.0, a.adv)
+                if a.stale("log", cols) {
+                    // The lines of a folded group take no room.
+                    let tops = tops_of(lines.len(), { i => if lines[i].group != 0 && !a.open.contains("group/${lines[i].group - 1}") { 0 } else { patch.rows_for(lines[i].text, cols - 2) } })
+                    a.rows.insert("log", Rows { cols, tops })
+                    made = true
+                }
+            }
+        }
+    }
+    made
+}
+
+/// The space for line numbers beside a file, a unified diff, half a split diff and a log.
+pub const CODE_GUTTER: f32 = 72.0
+pub const DIFF_GUTTER: f32 = 122.0
+pub const HALF_GUTTER: f32 = 72.0
+pub const LOG_GUTTER: f32 = 64.0
+
+priv fn App.stale(a: App, key: str, cols: u64) -> bool {
+    if a.rows.get_view(key) is .Some(r) { r.cols != cols } else { true }
+}
+
+/// Lays a document out unless that is done already.
+priv fn App.fresh(a: App, key: str, d: patch.Doc, width: f32, size: f32, mut r: Ruler, w: ui.Window) -> Option<Laid> needs { ui.WindowHost } {
+    if a.laid.get_view(key) is .Some(old) && old.w == width { return .None }
+    .Some(lay(d, width, size, mut r, w, Facts { open: a.open, pictures: a.pictures, key: key.clone() }))
+}
+
+priv fn App.keep(mut a: App, key: str, move laid: Option<Laid>) -> bool {
+    if move laid is .Some(x) { a.laid.insert(key.clone(), move x); true } else { false }
+}
+
+priv fn App.keep_all(mut a: App, move some: Vec<(str, Laid)>) -> bool {
+    let any = some.len() > 0
+    for s in move some {
+        let (key, laid) = move s
+        a.laid.insert(key, move laid)
+    }
+    any
+}
+
+priv fn App.keep_rows(mut a: App, move some: Vec<(str, Rows)>) -> bool {
+    let any = some.len() > 0
+    for s in move some {
+        let (key, rows) = move s
+        a.rows.insert(key, move rows)
+    }
+    any
+}
+
+priv fn tops_of(n: u64, rows: u64 -> u64 from { rows }) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(n + 1)
+    let y: u64 = 0
+    for i in 0..n {
+        out.push(y.to_u32())
+        y += rows(i)
+    }
+    out.push(y.to_u32())
+    out
+}
+
+/// Where the lines of each file of a diff start. `into` names the files' entries.
+priv fn App.diff_rows(a: App, files: Vec<patch.FileDiff>, into: str) -> Vec<(str, Rows)> {
+    let out: Vec<(str, Rows)> = []
+    let w = a.diff_w()
+    let cols = if a.split { columns((w - 1.0) / 2.0 - HALF_GUTTER - 8.0, a.adv) } else { columns(w - DIFF_GUTTER - 10.0, a.adv) }
+    for i in 0..files.len() {
+        let key = "$into/${files[i].path}"
+        if !a.stale(key, cols) { continue }
+        let rows = files[i].rows
+        let tops = if a.split {
+            let pairs = patch.side_by_side(rows)
+            tops_of(pairs.len(), { k => pair_rows(rows, pairs[k], cols) })
+        } else { tops_of(rows.len(), { k => patch.rows_for(rows[k].text, cols) }) }
+        out.push((key, Rows { cols, tops }))
+    }
+    out
+}
+
+priv fn pair_rows(rows: Vec<patch.DiffRow>, p: patch.Pair, cols: u64) -> u64 {
+    match p {
+        .Wide { .. } => 1
+        .Both { left, right } => {
+            let a = if left is .Some(i) { patch.rows_for(rows[i].text, cols) } else { 1 }
+            let b = if right is .Some(i) { patch.rows_for(rows[i].text, cols) } else { 1 }
+            if a > b { a } else { b }
+        }
+    }
+}
+
+priv fn App.prepare_thread(mut a: App, repo: patch.RepoId, number: u64, tab: patch.ThreadTab, mut r: Ruler, w: ui.Window) -> bool needs { ui.WindowHost } {
+    let docs: Vec<(str, Laid)> = []
+    let rows: Vec<(str, Rows)> = []
+    let width = a.comment_w()
+    if tab == .Talk {
+        let .Some(t) = a.store.thread(repo, number) else { return false }
+        if a.fresh("c0", t.opening.body, width, 14.0, mut r, w) is .Some(x) { docs.push(("c0", x)) }
+        a.store.each_event(repo, number) { i, e =>
+            match e {
+                .Comment { comment } | .Review { comment, .. } => {
+                    let key = "e$i"
+                    if a.fresh(key, comment.body, width, 14.0, mut r, w) is .Some(x) { docs.push((key, x)) }
+                }
+                .Note { text, by, at, .. } => {
+                    let key = "e$i"
+                    let nw = a.note_w()
+                    if !(a.laid.get_view(key) is .Some(old) && old.w == nw) {
+                        let laid = lay_sentence(patch.note_words(by, text, at, a.now), nw, 14.0, true, mut r, w, Facts { open: a.open, pictures: a.pictures, key: key.clone() })
+                        docs.push((key, move laid))
+                    }
+                }
+                .Commit { .. } => {}
+            }
+        }
+    }
+    if tab == .Talk || tab == .Files {
+        if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
+            let tw = if tab == .Talk { width - 18.0 } else { INLINE_W - 34.0 }
+            for i in 0..threads.len() {
+                for k in 0..threads[i].comments.len() {
+                    let key = "t$i/$k"
+                    if a.fresh(key, threads[i].comments[k].body, tw, 14.0, mut r, w) is .Some(x) { docs.push((key, x)) }
+                }
+            }
+        }
+    }
+    if tab == .Files {
+        for page in 1..=30 {
+            let q = patch.Query.PullFiles { repo: repo.clone(), number, page }
+            let .Some(answer) = a.store.look(q) else { break }
+            if answer is .Files { files } { for x in move a.diff_rows(files, "d") { rows.push(move x) } }
+        }
+    }
+    let one = a.keep_all(move docs)
+    let two = a.keep_rows(move rows)
+    one || two
+}
+
+/// The part of the page called `long`: a file, a diff or a log, which draws only what is near the
+/// window. `inner` is the page.
+pub fn App.long_id(a: App, inner: ui.Id) -> ui.Id {
+    match a.page {
+        .File { .. } => inner.child("beside").child("main").child("file").child("long")
+        .Commit { .. } => inner.child("commit").child("long")
+        .Thread { .. } => inner.child("thread").child("cols").child("diffs").child("long")
+        .Run { .. } => inner.child("run").child("cols").child("main").child("box").child("long")
+        _ => ui.NO_KEY
+    }
+}
+
+// Widths, in one place so that measuring and drawing agree.
+
+/// A file beside its folder tree.
+pub fn App.file_w(a: App) -> f32 { if a.is_wide() { a.w - TREE - 48.0 - 16.0 } else { a.w - 48.0 } }
+pub const TREE: f32 = 300.0
+/// The text in a comment's box, on a timeline beside the sidebar.
+pub fn App.comment_w(a: App) -> f32 { a.main_w() - 56.0 - 34.0 }
+pub fn App.note_w(a: App) -> f32 { a.main_w() - 56.0 - 52.0 }
+pub fn App.release_w(a: App) -> f32 { if a.is_wide() { a.full() - 200.0 } else { a.full() } }
+pub fn App.diff_w(a: App) -> f32 {
+    let tree = a.w >= 1100.0 && !(a.page is .Commit { .. })
+    if tree { a.w - 48.0 - TREE - 16.0 } else if a.page is .Commit { .. } { a.full() } else { a.w - 48.0 }
+}
+pub fn App.log_w(a: App) -> f32 { if a.is_wide() { a.full() - 256.0 - 24.0 } else { a.full() } }
+/// A conversation inside a diff.
+pub const INLINE_W: f32 = 760.0
+/// Where the page's document starts, for scrolling to a section.
+pub fn App.doc_top(a: App) -> f32 {
+    match a.page {
+        .Code { repo, rev, path } => {
+            let n = if a.store.dir(repo, rev, path) is .Some(d) { d.len() } else { 0 }
+            250.0 + n.to_f32() * 41.0
+        }
+        _ => 190.0
+    }
+}

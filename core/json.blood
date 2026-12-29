@@ -1,0 +1,57 @@
+/// Reading GitHub's JSON. Any field may be missing or null (a deleted account, a repository
+/// without a license), so every read has an empty answer rather than a failure.
+namespace patch
+
+/// The value at a dotted path such as `author.login`. An empty path is `v` itself.
+pub fn at(v: std.json.Value, path: str) -> Option<view std.json.Value> {
+    let cur: view std.json.Value = v
+    if path.is_empty() { return .Some(cur) }
+    let from: u64 = 0
+    loop {
+        let to = from
+        while to < path.len() && path.byte(to) != '.' { to += 1 }
+        let .Some(next) = cur.get_view(path[from..to]) else { return .None }
+        if next.is_null() { return .None }
+        cur = next
+        if to == path.len() { break }
+        from = to + 1
+    }
+    .Some(cur)
+}
+
+pub fn text(v: std.json.Value, path: str) -> str {
+    let .Some(x) = at(v, path) else { return "" }
+    x.as_str() ?? ""
+}
+
+pub fn count(v: std.json.Value, path: str) -> u64 {
+    let .Some(x) = at(v, path) else { return 0 }
+    x.as_u64() ?? 0
+}
+
+pub fn flag(v: std.json.Value, path: str) -> bool {
+    let .Some(x) = at(v, path) else { return false }
+    x.as_bool() ?? false
+}
+
+pub fn has(v: std.json.Value, path: str) -> bool { at(v, path) is .Some(_) }
+
+/// How many elements the list at `path` has.
+pub fn size(v: std.json.Value, path: str) -> u64 {
+    let .Some(x) = at(v, path) else { return 0 }
+    if x.is_array() { x.len() } else { 0 }
+}
+
+/// Maps the list at `path`, or `[]`.
+pub fn each<T>(v: std.json.Value, path: str, f: std.json.Value -> T from { f }) -> Vec<T> {
+    let out: Vec<T> = []
+    let .Some(list) = at(v, path) else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(x) { out.push(f(x)) }
+    }
+    out
+}
+
+/// A string as a JSON or GraphQL literal, with its quotes.
+pub fn quoted(s: str) -> str { std.json.encode(s) }

@@ -1,0 +1,182 @@
+/// The screen: a bar, the tabs, the page and what the keys do.
+namespace patch_tui
+
+pub fn draw(mut s: State, mut v: tui.View<Do>) {
+    let dark = v.theme().mode is .Dark
+    let (w, h) = (v.width().to_u64(), v.height().to_u64())
+    s.build(w, h, dark)
+    let l = Look.of(dark, s.now)
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        top_bar(s, l, w, mut v)
+        tabs(s, l, w, mut v)
+        v.row(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.x(1) }) { mut v =>
+            if s.side_w > 0 && s.side_first() { pane(s, l, s.side, s.side_w, s.in_side, mut v); gutter(s, l, mut v) }
+            pane(s, l, s.main, s.main_w, !s.in_side, mut v)
+            if s.side_w > 0 && !s.side_first() { gutter(s, l, mut v); pane(s, l, s.side, s.side_w, s.in_side, mut v) }
+        }
+        keys(s, l, w, mut v)
+    }
+    if s.ask != .None { box(mut s, l, w, mut v) }
+}
+
+/// Draws one line, `w` wide. `slot` is the part the person is at: 0 the line, more for a link.
+priv fn put_line(mut v: tui.View<Do>, x: Line, w: u64, slot: Option<u64>, l: Look) {
+    let whole = slot == Option.Some(0)
+    let fill = if whole { l.here } else { x.fill }
+    v.rich(tui.TextOptions { width: .Fixed(w.to_u16()), height: .Fixed(1), background: fill }) { mut v =>
+        for s in x.spans {
+            let here = whole || (s.link > 0 && slot == Option.Some(s.link))
+            v.span(s.text, if here { tui.Style { background: l.here, ..s.style } } else if s.style.background.is_default() { tui.Style { background: fill, ..s.style } } else { s.style })
+        }
+    }
+}
+
+priv fn pane(s: State, l: Look, p: Pane, w: u64, active: bool, mut v: tui.View<Do>) {
+    v.col(tui.Box { width: .Fixed(w.to_u16()), height: .Fill, clip: true }) { mut v =>
+        for y in 0..s.body_h() {
+            let i = p.top + y
+            if i >= p.lines.len() { break }
+            let slot: Option<u64> = if p.at is .Some((line, k)) && line == i && active { .Some(k) } else { .None }
+            put_line(mut v, p.lines[i], w, slot, l)
+        }
+    }
+}
+
+priv fn gutter(s: State, l: Look, mut v: tui.View<Do>) {
+    v.col(tui.Box { width: .Fixed(3), height: .Fill }) { mut v => for _ in 0..s.body_h() { v.text(" │ ", l.edge.to_text()) } }
+}
+
+priv fn top_bar(s: State, l: Look, w: u64, mut v: tui.View<Do>) {
+    let x = text_line(" Patch  ", strong(l.accent))
+    if s.page.repo() is .Some(repo) {
+        x.put("${repo.owner}/", l.muted)
+        x.put(repo.name, l.bold)
+        if s.store.repo(repo) is .Some(i) {
+            if i.is_private { x.put("  Private", l.muted) }
+            if i.is_archived { x.put("  Archived", l.warn) }
+        }
+    }
+    let me = if s.store.look(.Me) is .Some(.Me { me }) { "${me.login} " } else { "" }
+    let news = if s.update.is_empty() { "" } else { "Restart to use version ${s.update}   " }
+    x.end_with(w, "$news${if s.store.flying > 0 { "Loading…  " } else { "" }}$me", l.muted)
+    x.fill = l.raised
+    put_line(mut v, x, w, .None, l)
+}
+
+priv fn tabs(s: State, l: Look, w: u64, mut v: tui.View<Do>) {
+    // Where a pull request's own tabs wouldn't fit beside these, the names are short and uncounted.
+    let is_pull = s.page is .Thread { repo: r, number, .. } && s.store.thread(r, number) is .Some(t) && t.pull is .Some(_)
+    let tight = w < (if is_pull { 106 } else { 56 })
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: if tight { 1 } else { 2 }, padding: tui.Insets.x(1) }) { mut v =>
+        let .Some(repo) = s.page.repo() else { v.text("Repositories", l.bold.to_text()); return }
+        let info = s.store.repo(repo)
+        let at = section_of(s, repo)
+        let issues: u64 = if !tight && info is .Some(i) { i.issues } else { 0 }
+        let pulls: u64 = if !tight && info is .Some(i) { i.pulls } else { 0 }
+        tab(mut v, l, "code", "1 Code", 0, at == 0, .Go { page: .Code { repo: repo.clone(), rev: "", path: "" } })
+        tab(mut v, l, "issues", "2 Issues", issues, at == 1, .Go { page: .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 } })
+        tab(mut v, l, "pulls", if tight { "3 Pulls" } else { "3 Pull requests" }, pulls, at == 2, .Go { page: .Tickets { repo: repo.clone(), pulls: true, search: patch.OPEN, page: 1 } })
+        tab(mut v, l, "actions", "4 Actions", 0, at == 3, .Go { page: .Actions { repo: repo.clone(), workflow: 0, page: 1 } })
+        // A pull request has tabs of its own.
+        if s.page is .Thread { repo: r, number, tab: here } && s.store.thread(r, number) is .Some(t) && t.pull is .Some(p) {
+            v.text("│", l.edge.to_text())
+            for x in [("Conversation", patch.ThreadTab.Talk, t.comments), ("Commits", patch.ThreadTab.Commits, p.commits), ("Checks", patch.ThreadTab.Checks, 0), ("Files", patch.ThreadTab.Files, p.files)] {
+                tab(mut v, l, x.0, if tight && x.1 == .Talk { "Talk" } else { x.0 }, if tight { 0 } else { x.2 }, here == x.1, .Go { page: .Thread { repo: r.clone(), number, tab: x.1 } })
+            }
+        }
+    }
+    v.text(repeat("─", w), l.edge.to_text())
+}
+
+priv fn section_of(s: State, repo: patch.RepoId) -> u64 {
+    match s.page {
+        .Tickets { pulls, .. } => if pulls { 2 } else { 1 }
+        .Thread { number, .. } => if s.store.thread(repo, number) is .Some(t) && t.pull is .Some(_) { 2 } else { 1 }
+        .Actions { .. } | .Run { .. } => 3
+        _ => 0
+    }
+}
+
+priv fn tab(mut v: tui.View<Do>, l: Look, key: str, name: str, n: u64, on: bool, move act: Do) {
+    let count = if n > 0 { " ${patch.short_count(n)}" } else { "" }
+    v.row_keyed(key, tui.Box {}) { mut v =>
+        v.text("$name", (if on { tui.Style { underline: true, ..strong(l.accent) } } else { l.muted }).to_text())
+        if !count.is_empty() { v.text(count, l.faint.to_text()) }
+    }
+    v.on_click(move act)
+}
+
+/// The keys worth knowing here.
+priv fn keys(s: State, l: Look, w: u64, mut v: tui.View<Do>) {
+    let x = Line.new()
+    x.put(" ", l.muted)
+    let hints: Vec<(str, str)> = [("↑↓", "move"), ("⏎", "open"), ("esc", "back")]
+    if s.side_w > 0 { hints.push(("tab", "side")) }
+    match s.page {
+        .Home { .. } | .Tickets { .. } => hints.push(("/", "search"))
+        .Code { .. } | .File { .. } => { hints.push(("/", "find a file")); hints.push(("b", "branch")); hints.push(("c", "history")) }
+        .Commit { .. } => { hints.push(("n N", "file")); hints.push(("s", if s.split { "unified" } else { "split" })) }
+        .Thread { repo, number, tab } => {
+            if s.store.thread(repo, number) is .Some(t) && t.pull is .Some(_) { hints.push(("[ ]", "tab")) }
+            if tab == .Files { hints.push(("n N", "file")); hints.push(("s", if s.split { "unified" } else { "split" })) }
+        }
+        _ => {}
+    }
+    for h in [(":", "go to"), ("o", "browser"), ("?", "help"), ("q", "quit")] { hints.push((h.0.clone(), h.1.clone())) }
+    for h in hints { x.put(h.0, l.bold); x.put(" ${h.1}   ", l.muted) }
+    x.cut(w)
+    x.fill = l.raised
+    put_line(mut v, x, w, .None, l)
+}
+
+priv fn box(mut s: State, l: Look, w: u64, mut v: tui.View<Do>) {
+    let bw: u64 = if w > 76 { 72 } else { w - 2 }
+    let title = match s.ask { .Help => "Keys", .GoTo => "Go to", .Search => "Search", .Find => "Find a file", .Refs => if s.tags { "Tags" } else { "Branches" }, .None => "" }
+    v.overlay("ask", tui.Overlay { width: .Fixed(bw.to_u16()), border: .Rounded, border_color: l.accent.foreground, background: l.raised, padding: tui.Insets.x(1), anchor: .Center }) { mut v =>
+        v.text(title, l.bold.to_text())
+        if s.ask == .Help {
+            for k in HELP { v.rich(tui.TextOptions { width: .Fill }) { mut v => v.span("${k.0}${blanks(14 - k.0.str_width())}", l.accent); v.span(k.1, l.fg) } }
+            return
+        }
+        let hint = match s.ask {
+            .GoTo => "owner/name, owner/name#12, a github.com address, or a search"
+            .Find => "Part of the file's name"
+            .Refs => "Part of the name. Tab switches between branches and tags"
+            _ => "is:open label:bug author:name …"
+        }
+        tui.text_input(mut v, "words", mut s.words, hint, tui.TextInputOptions { width: .Fill, height: .Fixed(1), foreground: l.fg.foreground, placeholder_color: l.faint.foreground })
+        let list = s.choices()
+        // The picked one stays among the ten shown.
+        let from = if s.pick >= 10 { s.pick - 9 } else { 0 }
+        for i in from..(from + 10) {
+            if i >= list.len() { break }
+            let x = text_line(list[i], l.fg)
+            x.cut(bw - 4)
+            put_line(mut v, x, bw - 4, if i == s.pick { Option.Some(0) } else { .None }, l)
+        }
+        if list.len() == 0 && (s.ask == .Refs || s.ask == .Find) && !(s.ask == .Find && s.words.is_empty()) { v.text(if s.store.flying > 0 { "Loading…" } else { "Nothing matches" }, l.muted.to_text()) }
+    }
+}
+
+priv const HELP: [(str, str); 20] = [
+    ("↑ ↓  j k", "Move; past the last place, scroll"),
+    ("⏎  →", "Open"),
+    ("esc  ←", "Back; H goes forward"),
+    ("space  pgup", "A page down or up; ctrl-d and ctrl-u half of one"),
+    ("g  G", "To the top or the end"),
+    ("tab", "To the side column and back"),
+    ("1 2 3 4", "Code, Issues, Pull requests, Actions"),
+    ("[  ]", "A pull request's tabs"),
+    ("n  N", "The next or previous file of a diff"),
+    ("s", "A diff in one column or two"),
+    ("/", "Search the list, or find a file"),
+    ("t", "Find a file"),
+    ("b", "Switch branch or tag"),
+    ("c", "History of what is shown"),
+    ("R", "Releases"),
+    ("v", "A Markdown file as text or as a document"),
+    (":", "Go to a repository, an issue or an address"),
+    ("~", "Your repositories"),
+    ("o", "Open on github.com"),
+    ("r  q", "Refresh; quit"),
+]
