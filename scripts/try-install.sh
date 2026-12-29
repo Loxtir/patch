@@ -59,26 +59,33 @@ shot() { # name address
   "$bin/patch-gui$exe" "$2" --shot "$(native "$pictures/$1.png")" --headless-daemon || { echo "::error::no picture of $2"; return 1; }
   [ -s "$pictures/$1.png" ]
 }
-shot code cli/cli
+shot code cli/cli &
+code=$!
 shot diff cli/cli/pull/9000/files
+wait "$code"
 
 echo "--- update while it is open"
 echo "${version%.*}.$((${version##*.} + 1))" > "$web/releases/version.txt"
 : > "$web/log"
-before="$(ls -i "$bin/patch-gui$exe" "$bin/patch-tui$exe")"
+file() { ls -i "$bin/$1$exe" 2> /dev/null || true; }
+gui="$(file patch-gui)"
+tui="$(file patch-tui)"
 PATCH_SITE="$at" "$bin/patch-gui$exe" cli/cli --headless-daemon &
 app=$!
 updated=0
-for _ in $(seq 60); do
-  # The installer asks for the sums last, then puts the files in place.
-  if grep -q SHA256SUMS "$web/log"; then sleep 5; updated=1; break; fi
+for _ in $(seq 90); do
+  if [ -n "$(file patch-gui)" ] && [ "$(file patch-gui)" != "$gui" ] && [ -n "$(file patch-tui)" ] && [ "$(file patch-tui)" != "$tui" ]; then updated=1; break; fi
   sleep 1
 done
 kill -0 "$app" 2> /dev/null || { echo "::error::it didn't stay open"; exit 1; }
+if [ "$updated" = 0 ]; then
+  echo "::error::it didn't update itself. What it asked for, and what the installer says:"
+  cat "$web/log"
+  install || true
+  exit 1
+fi
 kill "$app" 2> /dev/null || true
 wait "$app" 2> /dev/null || true
-[ "$updated" = 1 ] || { echo "::error::it didn't update itself"; cat "$web/log"; exit 1; }
-[ "$(ls -i "$bin/patch-gui$exe" "$bin/patch-tui$exe")" != "$before" ] || { echo "::error::the update changed nothing"; exit 1; }
 "$bin/patch-tui$exe" --version
 
 echo "--- remove"
