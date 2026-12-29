@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tries a build the way a person gets it: installs it with the real installer from a local copy of
-# the website, takes a picture, lets it update itself while it is open, and removes it.
+# the website, takes pictures, opens the terminal app, lets it update itself while it is open, and
+# removes it.
 #
 #   scripts/try-install.sh out 0.1.7 pictures
 #
@@ -63,6 +64,9 @@ shot code cli/cli &
 code=$!
 shot diff cli/cli/pull/9000/files
 wait "$code"
+
+echo "--- the terminal app"
+PYTHONIOENCODING=utf-8 "$python" scripts/try-tui.py "$(native "$bin/patch-tui$exe")"
 
 echo "--- update while it is open"
 echo "${version%.*}.$((${version##*.} + 1))" > "$web/releases/version.txt"
