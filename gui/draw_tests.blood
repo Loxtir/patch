@@ -1,0 +1,88 @@
+namespace patch_gui.draw_tests
+
+/// No picture has loaded.
+layer NoPictures(): patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+}
+
+struct Bar { app: patch_gui.App, macos: bool }
+
+fn draw_bar(b: Bar, mut v: ui.View<patch_gui.Do>) {
+    provide { NoPictures() } {
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => patch_gui.top_bar(b.app, b.app.look(), b.macos, mut v) }
+    }
+}
+
+/// The top bar of a window `w` wide, laid out: the bar itself, then everything in it.
+fn bar(move app: patch_gui.App, macos: bool, w: f32) -> Vec<ui.Rect> {
+    app.w = w
+    let scene = ui.Scene.new<patch_gui.Do>(w, 400.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(Bar { app, macos }, mut sh, ui.OutlineText {}, draw_bar)
+    let top = ui.key("root").child("top")
+    let out: Vec<ui.Rect> = []
+    if scene.rect_of(top) is .Some(r) { out.push(r) }
+    for name in ["Back", "Forward", "home", "goto", "Refresh", "Open on github.com", "Theme", "me"] {
+        if scene.rect_of(top.child(name)) is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+fn app(page: patch.Page) -> patch_gui.App {
+    let a = patch_gui.App.new(page, true, 0)
+    a.store.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "octocat", avatar: "" } }) })
+    a
+}
+
+fn dashboard() -> patch_gui.App { app(.Home { search: "" }) }
+
+/// Everything sits on the bar's middle, in order, apart, and inside its right padding.
+fn is_tidy(rects: Vec<ui.Rect>, w: f32) -> bool {
+    let middle = rects[0].h / 2.0
+    for i in 1..rects.len() {
+        let r = rects[i]
+        if std.f32.abs(r.y + r.h / 2.0 - middle) > 0.5 || r.w <= 0.0 { return false }
+        if i > 1 && r.x < rects[i - 1].x + rects[i - 1].w + 8.0 { return false }
+    }
+    let last = rects[rects.len() - 1]
+    last.x + last.w <= w - 16.0
+}
+
+test "on macOS the top bar is a toolbar tall and clear of the traffic lights" {
+    let r = bar(dashboard(), true, 1280.0)
+    assert r.len() == 9
+    assert r[0].y == 0.0 && r[0].h == 52.0
+    assert r[1].x == 84.0 && r[1].w == 32.0
+    assert r[1].y + r[1].h / 2.0 == 26.0
+    assert is_tidy(r, 1280.0)
+}
+
+test "elsewhere the top bar starts at the window's edge" {
+    let r = bar(dashboard(), false, 1280.0)
+    assert r.len() == 9
+    assert r[0].h == 56.0
+    assert r[1].x == 16.0
+    assert r[4].w == 300.0
+    assert is_tidy(r, 1280.0)
+}
+
+test "the top bar fits at every width the window can have" {
+    let long = patch.Page.Code { repo: patch.RepoId { owner: "a-rather-long-organisation-name", name: "and-a-repository-with-a-long-name-as-well" }, rev: "", path: "" }
+    for macos in [true, false] {
+        for w in [patch_gui.MIN_W, 700.0, 780.0, 820.0, 884.0, 960.0, 1280.0] {
+            assert is_tidy(bar(dashboard(), macos, w), w)
+            let busy = app(long)
+            busy.update = "0.1.123"
+            busy.store.flying = 1
+            assert is_tidy(bar(move busy, macos, w), w)
+        }
+    }
+}
+
+test "only macOS gets a unified toolbar" {
+    for macos in [true, false] {
+        let spec = patch_gui.window_spec(macos, 1280.0, 860.0, true)
+        let want: ui.app.Toolbar = if macos { .Unified { sidebar_w: 0.0 } } else { .None }
+        assert spec.kind is .Standard { toolbar, min, .. } && toolbar == want && min == .Some(ui.Size { w: patch_gui.MIN_W, h: 400.0 })
+    }
+}

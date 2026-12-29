@@ -107,6 +107,21 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
     status
 }
 
+/// The narrowest the window goes.
+pub const MIN_W: f32 = 640.0
+
+/// How the window opens. Its toolbar is empty: on macOS it makes the title bar as tall as the top
+/// bar, which centres the traffic lights in it. On Windows it would replace the system's title bar.
+pub fn window_spec(macos: bool, w: f32, h: f32, dark: bool) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w, h }, min: .Some(ui.Size { w: MIN_W, h: 400.0 }),
+            toolbar: if macos { .Unified { sidebar_w: 0.0 } } else { .None },
+        },
+        theme: if dark { .Dark } else { .Light },
+    }
+}
+
 /// The window's own thread: draw, take what has arrived, ask for what is missing.
 priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query>, landed: std.sync.Channel<patch.Landed>, wishes: std.sync.Channel<str>,
     wanted: std.sync.Channel<str>, art: std.sync.Channel<Art>, news: std.sync.Channel<str>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
@@ -131,10 +146,7 @@ priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query
         going = r.next(mut a,
             { s, mut sh =>
                 // Linux names the app after the window's first title.
-                sh.window_with(ui.app.MAIN, if named { s.title() } else { "Patch GUI" }, ui.app.WindowSpec {
-                    kind: .Standard { initial_size: ui.Size { w: flags.w, h: flags.h }, min: .Some(ui.Size { w: 640.0, h: 400.0 }) },
-                    theme: if s.dark { .Dark } else { .Light },
-                })
+                sh.window_with(ui.app.MAIN, if named { s.title() } else { "Patch GUI" }, window_spec(std.os.macos(), flags.w, flags.h, s.dark))
                 sh.on_change { info => .Sized { w: info.w, h: info.h } }
                 // Answers come from other threads, so while any are due the window looks for them.
                 if s.store.flying > 0 || painting > 0 || !flags.shot.is_empty() { sh.every("net", std.time.millis(40), .Tick) }
