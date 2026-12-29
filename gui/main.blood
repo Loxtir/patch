@@ -161,9 +161,10 @@ priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query
         let _ = r.with_window(ui.app.MAIN) { mut w =>
             while move (art.try_recv()) is .Ok(x) {
                 painting -= 1
-                let Art { url, w: aw, h: ah, rgba } = move x
-                let id = if aw == 0 { ui.ImageId.none() } else { w.upload_image(rgba, aw.to_u64(), ah.to_u64()) }
-                a.show(url, Picture { id, w: aw.to_f32(), h: ah.to_f32() })
+                let Art { url, w: aw, h: ah, pw, ph, rgba, texts, vb_x, vb_y, vb_w, vb_h } = move x
+                let id = if aw == 0 { ui.ImageId.none() } else { w.upload_image(rgba, pw.to_u64(), ph.to_u64()) }
+                measure_texts(mut texts, w)
+                a.show(url, move Picture { id, w: aw.to_f32(), h: ah.to_f32(), texts, vb_x, vb_y, vb_w, vb_h })
                 changed = true
             }
             if a.prepare(mut ruler, w) { changed = true }

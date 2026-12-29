@@ -141,8 +141,29 @@ priv fn ask(r: Request) -> std.json.Value needs { GitHub } fails { ApiError } {
     std.json.Value.parse_bytes(body) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
 }
 
-priv fn ask_page(r: Request) -> Doc needs { GitHub } fails { ApiError } {
-    Doc.from_html(std.text.from_utf8_lossy(GitHub.send(r)?))
+/// `dir` is where the document was asked for. GitHub also takes a README from `docs` or `.github`
+/// for the folder above, and says so on the element around it.
+priv fn ask_page(r: Request, repo: RepoId, rev: str, dir: str) -> Doc needs { GitHub } fails { ApiError } {
+    let html = std.text.from_utf8_lossy(GitHub.send(r)?)
+    let from = if path_in(html) is .Some(path) { dir_name(path) } else { dir.clone() }
+    Doc.from_file(html, Place { repo: repo.clone(), rev: rev.clone(), dir: from })
+}
+
+/// Where a file is in GitHub's API. `accept` decides what comes back.
+priv fn contents(repo: RepoId, rev: str, path: str) -> str { "repos/${repo.slug()}/contents/${encoded(path)}${at_ref(rev)}" }
+
+priv const API: str = "https://api.github.com/"
+priv const RAW: str = "application/vnd.github.raw"
+
+/// The same as a whole address, for an image in a document.
+pub fn file_url(repo: RepoId, rev: str, path: str) -> str { "$API${contents(repo, rev, path)}" }
+
+/// What to ask for an image: a file of a repository as it is, or an address of GitHub's.
+pub fn picture_request(url: str) -> Option<Request> {
+    if url.starts_with("${API}repos/") && url.contains("/contents/") {
+        return .Some(.Rest { path: url[API.len()..url.len()].clone(), accept: RAW, head: false })
+    }
+    if is_github_picture(url) { .Some(rest(url)) } else { .None }
 }
 
 /// Asks GitHub and reads the answer.
@@ -222,11 +243,11 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
         }
         .Readme { repo, rev, path } => {
             let dir = if path.is_empty() { "" } else { "/${encoded(path)}" }
-            .Page { doc: ask_page(html_of("repos/${repo.slug()}/readme$dir${at_ref(rev)}"))? }
+            .Page { doc: ask_page(html_of("repos/${repo.slug()}/readme$dir${at_ref(rev)}"), repo, rev, path)? }
         }
-        .Page { repo, rev, path } => .Page { doc: ask_page(html_of("repos/${repo.slug()}/contents/${encoded(path)}${at_ref(rev)}"))? }
+        .Page { repo, rev, path } => .Page { doc: ask_page(html_of(contents(repo, rev, path)), repo, rev, dir_name(path))? }
         .Blob { repo, rev, path } => {
-            let body = GitHub.send(.Rest { path: "repos/${repo.slug()}/contents/${encoded(path)}${at_ref(rev)}", accept: "application/vnd.github.raw", head: false })?
+            let body = GitHub.send(.Rest { path: contents(repo, rev, path), accept: RAW, head: false })?
             .Blob { blob: read_blob(body, path) }
         }
         .Commits { repo, rev, path, page } => {
@@ -348,8 +369,11 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             .Log { lines: read_log(std.text.from_utf8_lossy(body)) }
         }
         .Picture { url } => {
-            if !is_github_picture(url) { fail .NotFound }
-            .Picture { bytes: GitHub.send(rest(url))? }
+            let .Some(r) = picture_request(url) else { fail .NotFound }
+            let bytes = GitHub.send(r) catch { e =>
+                if raw_on_api(url) is .Some(other) && picture_request(other) is .Some(again) { GitHub.send(again)? } else { fail e }
+            }
+            .Picture { bytes }
         }
     }
 }

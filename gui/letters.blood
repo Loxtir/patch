@@ -1,0 +1,290 @@
+/// The text in SVG pictures. Blood's `svg` draws shapes only, so the text is read here and drawn
+/// over the picture as the window's own.
+namespace patch_gui
+
+@derive(Copy, Eq, Show)
+pub enum Anchor { Start, Middle, End }
+
+/// One piece of text in one look. Lengths are in the units of the drawing's `viewBox`.
+pub struct SvgText {
+    pub text: str
+    /// Where the baseline starts, and for the first piece of a line, what `anchor` holds on to.
+    /// For a piece that `joins` the one before it, how far after that one it starts.
+    pub x: f32
+    pub y: f32
+    pub anchor: Anchor
+    pub joins: bool
+    pub size: f32
+    pub heavy: bool
+    pub mono: bool
+    pub color: u32
+    pub alpha: f32
+    /// The width it is stretched or squeezed to, or 0 for its own.
+    pub length: f32
+    /// Known once it has been measured: its width, the room between its letters, how far its box
+    /// reaches above the baseline, and the height of that box.
+    pub w: f32 = 0.0
+    pub spacing: f32 = 0.0
+    pub rise: f32 = 0.0
+    pub tall: f32 = 0.0
+}
+
+/// More pieces than this aren't a label but a whole poster.
+priv const MOST_TEXTS: u64 = 500
+
+/// How text looks at some depth of the drawing.
+@derive(Copy)
+priv struct Brush {
+    tf: svg.Transform
+    fill: u32 = 0
+    fill_alpha: f64 = 1.0
+    filled: bool = true
+    color: u32 = 0
+    alpha: f64 = 1.0
+    size: f64 = 16.0
+    heavy: bool = false
+    mono: bool = false
+    anchor: Anchor = Anchor.Start
+    /// How far below the given point the baseline is, in font sizes.
+    drop: f64 = 0.0
+    hidden: bool = false
+    in_text: bool = false
+}
+
+/// Where the next letter of a `<text>` goes.
+priv struct Pencil { x: f64 = 0.0, y: f64 = 0.0, dx: f64 = 0.0, length: f64 = 0.0, fresh: bool = true, gap: bool = false }
+
+/// Every piece of text in a drawing whose size and `viewBox` are `port`'s.
+pub fn read_texts(data: [u8], port: svg.Viewport) -> Vec<SvgText> {
+    let out: Vec<SvgText> = []
+    if !std.text.from_utf8_lossy(data).contains("<text") { return out }
+    let scan = xml.Scanner.new()
+    scan.push(data)
+    scan.finish()
+    let open: Vec<Brush> = [Brush { tf: svg.tf_identity() }]
+    let at = Pencil {}
+    while out.len() < MOST_TEXTS {
+        // A broken end leaves what came before it, as it does for the shapes.
+        let step = scan.next() catch { _ => break }
+        let .Token { token } = step else { break }
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                let brush = read_tag(token, scan.buffer(), open[open.len() - 1], port, open.len() == 1, mut at)
+                if token.kind is .StartTag { open.push(brush) }
+            }
+            .EndTag => { if open.len() > 1 { let _ = try open.pop() } }
+            .Text => put_text(mut out, mut at, open[open.len() - 1], xml.decode(token.content(scan.buffer())))
+            .Cdata => put_text(mut out, mut at, open[open.len() - 1], std.text.from_utf8_lossy(token.content(scan.buffer())))
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The look inside an element. A `<text>` or `<tspan>` also moves the pencil.
+priv fn read_tag(token: xml.Token, buf: [u8], outer: Brush, port: svg.Viewport, is_root: bool, mut at: Pencil) -> Brush {
+    let b = outer
+    let name = std.text.from_utf8_lossy(token.local(buf))
+    match name {
+        "defs" | "mask" | "desc" | "title" | "style" | "script" | "symbol" | "filter" | "marker" | "pattern" | "clipPath" | "metadata" | "foreignObject" | "textPath" => b.hidden = true
+        "text" => { b.in_text = true; at = Pencil {} }
+        _ => {}
+    }
+    if b.hidden { return b }
+    let props: Vec<(str, str)> = []
+    let it = token.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        let key = std.text.from_utf8_lossy(a.local(buf))
+        if key != "d" && key != "points" { props.push((key, a.value(buf))) }
+    }
+    for p in props {
+        if p.0 == "transform" { b.tf = svg.tf_mul(b.tf, svg.parse_transform(std.bytes.of_str(p.1), svg.Span { start: 0, end: p.1.len() })) }
+        else { paint(mut b, outer, p.0, p.1) }
+    }
+    // What `style` says goes before the attributes.
+    for p in props {
+        if p.0 != "style" { continue }
+        for one in p.1.split(";") {
+            let cut = one.find(":") catch { _ => continue }
+            paint(mut b, outer, std.text.ascii_lower_str(one[0..cut].trim()), one[(cut + 1)..one.len()].clone().replace("!important", ""))
+        }
+    }
+    // Text in a drawing inside the drawing would need that one's own scale.
+    if name == "svg" && !is_root { b.hidden = true }
+    if name != "text" && name != "tspan" { return b }
+    at.length = 0.0
+    for p in props {
+        match p.0 {
+            "x" => { if length(p.1, b.size, port.ref_w) is .Some(n) { at.x = n; at.dx = 0.0; at.fresh = true; at.gap = false } }
+            "y" => { if length(p.1, b.size, port.ref_h) is .Some(n) { at.y = n } }
+            "textLength" => at.length = length(p.1, b.size, port.ref_w) ?? 0.0
+            // A blur can't be drawn, and without it a badge's soft shadow is a second, dark text.
+            "filter" => { if std.text.ascii_lower_str(p.1).contains("blur") { b.hidden = true } }
+            _ => {}
+        }
+    }
+    for p in props {
+        match p.0 {
+            "dx" => at.dx += length(p.1, b.size, port.ref_w) ?? 0.0
+            "dy" => at.y += length(p.1, b.size, port.ref_h) ?? 0.0
+            _ => {}
+        }
+    }
+    b
+}
+
+/// Takes in one property. `outer` is the look around the element.
+priv fn paint(mut b: Brush, outer: Brush, key: str, raw: str) {
+    let v = raw.trim()
+    let low = std.text.ascii_lower_str(v)
+    match key {
+        "fill" => {
+            match svg.parse_paint(std.bytes.of_str(v), svg.Span { start: 0, end: v.len() }) {
+                .Some(.None) => b.filled = false
+                .Some(.Color(c)) => { b.fill = hex_of(c); b.filled = c.a > 0 }
+                .Some(.CurrentColor) => { b.fill = b.color; b.filled = true }
+                _ => {}
+            }
+        }
+        "color" => { if svg.parse_color(std.bytes.of_str(v), svg.Span { start: 0, end: v.len() }) is .Some(c) { b.color = hex_of(c) } }
+        "fill-opacity" => { if length(v, 0.0, 1.0) is .Some(n) { b.fill_alpha = std.num.clamp(n, 0.0, 1.0) } }
+        "opacity" => { if length(v, 0.0, 1.0) is .Some(n) { b.alpha = outer.alpha * std.num.clamp(n, 0.0, 1.0) } }
+        "font-size" => { if length(v, outer.size, outer.size) is .Some(n) { b.size = n } }
+        "font-weight" => {
+            if low == "bold" || low == "bolder" { b.heavy = true }
+            else if low == "normal" || low == "lighter" { b.heavy = false }
+            else if length(low, 0.0, 0.0) is .Some(n) { b.heavy = n >= 600.0 }
+        }
+        "font-family" => b.mono = low.contains("mono") || low.contains("consolas") || low.contains("menlo") || low.contains("courier")
+        "text-anchor" => match low { "start" => b.anchor = .Start, "middle" => b.anchor = .Middle, "end" => b.anchor = .End, _ => {} }
+        "dominant-baseline" | "alignment-baseline" => match low {
+            "central" => b.drop = 0.35
+            "middle" => b.drop = 0.27
+            "hanging" => b.drop = 0.75
+            "text-before-edge" | "text-top" | "before-edge" => b.drop = 0.95
+            "text-after-edge" | "text-bottom" | "after-edge" | "ideographic" => b.drop = -0.22
+            "auto" | "alphabetic" | "baseline" => b.drop = 0.0
+            _ => {}
+        }
+        "display" => { if low == "none" { b.hidden = true } }
+        "visibility" => { if low == "hidden" || low == "collapse" { b.hidden = true } }
+        _ => {}
+    }
+}
+
+priv fn hex_of(c: svg.Rgba8) -> u32 { c.r.to_u32() << 16 | c.g.to_u32() << 8 | c.b.to_u32() }
+
+/// The first length of a list: plain, or in `em`, `%` of `whole`, and so on.
+priv fn length(s: str, em: f64, whole: f64) -> Option<f64> {
+    let t = s.trim()
+    let end: u64 = 0
+    while end < t.len() && (t.byte(end) >= '0' && t.byte(end) <= '9' || t.byte(end) == '.' || end == 0 && (t.byte(end) == '-' || t.byte(end) == '+')) { end += 1 }
+    let n = std.num.parse_f64(t[0..end]) catch { _ => return .None }
+    let unit = t[end..t.len()]
+    .Some(if unit.starts_with("em") || unit.starts_with("rem") { n * em }
+        else if unit.starts_with("ex") { n * em * 0.5 }
+        else if unit.starts_with("%") { n * whole / 100.0 }
+        else if unit.starts_with("pt") { n * 4.0 / 3.0 }
+        else { n })
+}
+
+/// Writes a run of characters where the pencil is.
+priv fn put_text(mut out: Vec<SvgText>, mut at: Pencil, b: Brush, raw: str) {
+    if !b.in_text || b.hidden { return }
+    // White space runs are one space, and none where a line starts.
+    let words = [w.clone() for w in raw.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") if !w.is_empty()]
+    let blank_first = raw.len() > 0 && raw.byte(0) <= ' '
+    if words.len() == 0 { if blank_first { at.gap = true }; return }
+    let text = std.text.join(words, " ")
+    if !at.fresh && (at.gap || blank_first) { text = " $text" }
+    at.gap = raw.byte(raw.len() - 1) <= ' '
+    let (sx, sy) = (b.tf.a, b.tf.d)
+    // Text can't be turned or mirrored here, and straight it would be in the wrong place.
+    let is_turned = std.f64.abs(b.tf.b) > sx * 0.01 || std.f64.abs(b.tf.c) > sy * 0.01
+    let alpha = b.alpha * b.fill_alpha
+    if !(sx > 0.0 && sy > 0.0) || is_turned || !b.filled || !(b.size > 0.0) || alpha < 0.01 { return }
+    let p = b.tf.apply(at.x + at.dx, at.y)
+    out.push(SvgText {
+        text, x: (if at.fresh { p.x } else { at.dx * sx }).to_f32(), y: (p.y + b.drop * b.size * sy).to_f32(), anchor: b.anchor, joins: !at.fresh,
+        size: (b.size * sy).to_f32(), heavy: b.heavy, mono: b.mono, color: b.fill, alpha: alpha.to_f32(), length: (at.length * sx).to_f32(),
+    })
+    at.fresh = false
+    at.dx = 0.0
+    at.length = 0.0
+}
+
+pub fn SvgText.font(t: SvgText, size: f32) -> ui.Font { if t.mono { mono(size) } else if t.heavy { bold(size) } else { regular(size) } }
+
+/// Measures the pieces with the window's fonts, and puts them in line.
+pub fn measure_texts(mut texts: Vec<SvgText>, w: ui.Window) needs { ui.WindowHost } {
+    let wide: Vec<f32> = []
+    for i in 0..texts.len() {
+        // At a size where rounding doesn't show.
+        let f = texts[i].font(100.0)
+        let k = texts[i].size / 100.0
+        wide.push(w.measure_text(texts[i].text, f.size_pt, f.face, "") * k)
+        let m = w.font_metrics(f.size_pt, f.face) ?? ui.FontMetrics { ascent: 93.0, descent: 24.0, leading: 0.0, cap_height: 72.0 }
+        texts[i].rise = m.base() * k
+        texts[i].tall = m.line_h() * k
+    }
+    line_up(mut texts, wide)
+}
+
+/// Gives every piece its own start, from the pieces' widths. A line of joined pieces is anchored whole.
+pub fn line_up(mut texts: Vec<SvgText>, wide: Vec<f32>) {
+    let i: u64 = 0
+    while i < texts.len() {
+        let end = i + 1
+        while end < texts.len() && texts[end].joins { end += 1 }
+        let all: f32 = 0.0
+        for k in i..end {
+            texts[k].w = wide[k]
+            let gaps = letters(texts[k].text)
+            if texts[k].length > 0.0 && end == i + 1 && gaps > 1 {
+                texts[k].spacing = (texts[k].length - wide[k]) / (gaps - 1).to_f32()
+                texts[k].w = texts[k].length
+            }
+            all += texts[k].w + (if k > i { texts[k].x } else { 0.0 })
+        }
+        let x = texts[i].x - (match texts[i].anchor { .Start => 0.0, .Middle => all / 2.0, .End => all })
+        for k in i..end {
+            if k > i { x += texts[k].x }
+            texts[k].x = x
+            texts[k].joins = false
+            texts[k].anchor = .Start
+            x += texts[k].w
+        }
+        i = end
+    }
+}
+
+priv fn letters(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+/// Draws a picture, and its text over it.
+pub fn picture(mut v: ui.View<Do>, p: Picture, w: f32, h: f32, alt: str) needs { Pictures } {
+    if p.texts.is_empty() {
+        v.image("p", ui.Size { w, h }, p.id)
+        v.describe_image(alt)
+        return
+    }
+    let st = v.style(ui.Style { clip_children: true })
+    v.stack("img", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v =>
+        v.image("p", ui.Size { w, h }, p.id)
+        v.describe_image(alt)
+        // Marks are painted under a group's children, so the text has a group of its own.
+        v.stack("words", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            let (kx, ky) = (w / p.vb_w, h / p.vb_h)
+            for t in p.texts {
+                let font = ui.Font { letter_spacing: t.spacing * kx, ..t.font(t.size * ky) }
+                let _ = v.paint_text(t.text, ui.PaintText {
+                    at: ui.Rect { x: (t.x - p.vb_x) * kx, y: (t.y - p.vb_y - t.rise) * ky, w: t.w * kx + t.size * ky, h: t.tall * ky },
+                    color: tint(t.color, t.alpha), font,
+                })
+            }
+        }
+    }
+}

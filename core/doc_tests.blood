@@ -101,3 +101,64 @@ test "broken HTML ends" {
         let _ = read(bad)
     }
 }
+
+fn image_in(rev: str, dir: str, src: str) -> str {
+    let place = patch.Place { repo: patch.RepoId { owner: "a", name: "b" }, rev: rev.clone(), dir: dir.clone() }
+    let all = patch.Doc.from_file("<p><img src=\"$src\" alt=\"\"></p>", place).images()
+    all[0].clone()
+}
+
+test "a file's images are found in its repository" {
+    let api = "https://api.github.com/repos/a/b/contents"
+    assert image_in("", "", "assets/icon.svg") == "$api/assets/icon.svg"
+    assert image_in("dev", "", "assets/icon.svg") == "$api/assets/icon.svg?ref=dev"
+    assert image_in("feat/x", "", "./docs/shot.png") == "$api/docs/shot.png?ref=feat/x"
+    assert image_in("", "docs/guide", "../img.png") == "$api/docs/img.png"
+    assert image_in("dev", "docs/guide", "shot.png") == "$api/docs/guide/shot.png?ref=dev"
+    assert image_in("", "docs/guide", "/root.svg") == "$api/root.svg"
+    assert image_in("", "", "../../up.png") == "$api/up.png"
+    assert image_in("", "", "assets/icon.svg?raw=true") == "$api/assets/icon.svg"
+    assert image_in("", "", "assets/icon.svg#dark") == "$api/assets/icon.svg"
+    assert image_in("", "", "my%20shots/a b.png") == "$api/my%20shots/a%20b.png"
+    // Addresses on github.com without the site.
+    assert image_in("", "docs", "/a/b/raw/main/x.png") == "$api/x.png?ref=main"
+    assert image_in("feat/x", "", "/A/B/raw/feat/x/i/x.png?raw=true") == "$api/i/x.png?ref=feat/x"
+    assert image_in("", "", "/a/b/raw/HEAD/x.png") == "$api/x.png"
+}
+
+test "whole addresses stay as they are" {
+    for url in ["https://camo.githubusercontent.com/1/2", "http://x.dev/a.png", "data:image/png;base64,AA==", "https://github.com/a/b/raw/main/x.png"] {
+        assert image_in("dev", "docs", url) == url
+    }
+    assert image_in("", "", "//x.dev/a.png") == "https://x.dev/a.png"
+    assert read("<p><img src=\"assets/icon.svg\"></p>") == "p(!assets/icon.svg)"
+}
+
+test "images are found wherever they are in a file" {
+    let place = patch.Place { repo: patch.RepoId { owner: "a", name: "b" }, rev: "", dir: "" }
+    let html = "<h1><img src=\"1.png\"></h1><ul><li><img src=\"2.png\"></li></ul><blockquote><p><a href=\"x\"><img src=\"3.png\"></a></p></blockquote><table><tr><td><img src=\"4.png\"></td></tr></table><details><summary><img src=\"5.png\"></summary><p><img src=\"6.png\"></p></details>"
+    let all = patch.Doc.from_file(html, place).images()
+    assert all.len() == 6
+    for i in 0..all.len() { assert all[i] == "https://api.github.com/repos/a/b/contents/${i + 1}.png" }
+}
+
+test "GitHub says which file a README is" {
+    assert patch.path_in("<div id=\"readme\" class=\"md\" data-path=\"docs/README.md\"><article><p>x</p></article></div>") is .Some("docs/README.md")
+    assert patch.path_in("<p>x</p>") is .None
+}
+
+fn asked(url: str) -> str {
+    match patch.picture_request(url) {
+        .Some(.Rest { path, accept, .. }) => "$path $accept"
+        _ => "nothing"
+    }
+}
+
+test "images are asked for by where they are" {
+    assert asked("https://api.github.com/repos/a/b/contents/x.svg?ref=dev") == "repos/a/b/contents/x.svg?ref=dev application/vnd.github.raw"
+    assert asked("https://avatars.githubusercontent.com/u/1") == "https://avatars.githubusercontent.com/u/1 "
+    assert asked("https://api.github.com/user") == "nothing"
+    assert asked("assets/icon.svg") == "nothing"
+    assert patch.raw_on_api("https://github.com/a/b/raw/main/i/x.png") is .Some("https://api.github.com/repos/a/b/contents/i/x.png?ref=main")
+    assert patch.raw_on_api("https://github.com/a/b/blob/main/x.png") is .None
+}

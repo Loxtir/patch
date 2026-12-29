@@ -1,7 +1,21 @@
 /// Avatars and images in documents: fetched and decoded in the background, then given to the window.
 namespace patch_gui
 
-pub struct Art { pub url: str, pub w: u32, pub h: u32, pub rgba: Vec<u8> }
+/// `w` and `h` are the picture's own size; `pw` and `ph` the size of its pixels, which an SVG has more
+/// of. An SVG's text comes beside them, with the part of its own coordinates that shows.
+pub struct Art {
+    pub url: str = ""
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub pw: u32 = 0
+    pub ph: u32 = 0
+    pub rgba: Vec<u8> = []
+    pub texts: Vec<SvgText> = []
+    pub vb_x: f32 = 0.0
+    pub vb_y: f32 = 0.0
+    pub vb_w: f32 = 1.0
+    pub vb_h: f32 = 1.0
+}
 
 /// The largest side kept, in pixels.
 priv const MOST: u32 = 1400
@@ -9,7 +23,7 @@ priv const MOST: u32 = 1400
 /// One worker; `dir` is where it keeps avatars. An address that can't be shown comes back empty, so it isn't asked for again.
 pub fn paint_worker(dir: str, jobs: std.sync.Channel<str>, out: std.sync.Channel<Art>) needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
     while (try jobs.recv()).ok() is .Some(url) {
-        let art = Art { url: url.clone(), w: 0, h: 0, rgba: [] }
+        let art = Art { url: url.clone() }
         if url.starts_with(EMOJI) {
             if emoji_art(url[EMOJI.len()..url.len()].clone()) is .Some(got) { art = Art { url, ..got } }
             let _ = out.send(move art)
@@ -58,10 +72,26 @@ pub fn decode(bytes: [u8]) -> Option<Art> {
     if is_svg(bytes) {
         let port = svg.probe_svg_viewport(bytes, 0, 0) catch { _ => return .None }
         let (w, h) = (port.width, port.height)
-        if w == 0 || h == 0 || w > 4000 || h > 4000 { return .None }
-        // Drawn at twice its size, for sharp screens.
-        let s = svg.render(bytes, w * 2, h * 2) catch { _ => return .None }
-        return .Some(Art { url: "", w: w.to_u32(), h: h.to_u32(), rgba: s.pixels })
+        if w == 0 || h == 0 { return .None }
+        // Drawn at twice its size, for sharp screens, as far as that isn't too large.
+        let (rw, rh) = (w * 2, h * 2)
+        if rw > MOST.to_u64() || rh > MOST.to_u64() {
+            let big = std.num.max(w, h)
+            rw = std.num.max(w * MOST.to_u64() / big, 1)
+            rh = std.num.max(h * MOST.to_u64() / big, 1)
+        }
+        let s = svg.render(bytes, rw, rh) catch { _ => return .None }
+        let art = Art { w: w.to_u32(), h: h.to_u32(), pw: s.width.to_u32(), ph: s.height.to_u32(), rgba: s.pixels, texts: read_texts(bytes, port) }
+        // A `viewBox` of another shape than the picture leaves room on two sides, so this can be
+        // more than the `viewBox` itself.
+        let tf = port.root_tf
+        if tf.a > 0.0 && tf.d > 0.0 {
+            art.vb_x = (0.0 - tf.e / tf.a).to_f32()
+            art.vb_y = (0.0 - tf.f / tf.d).to_f32()
+            art.vb_w = (w.to_f64() / tf.a).to_f32()
+            art.vb_h = (h.to_f64() / tf.d).to_f32()
+        } else { art.texts = [] }
+        return .Some(art)
     }
     let img = image.decode(bytes, image.Caps.default()) catch { _ => return .None }
     let (w, h) = (img.w, img.h)
@@ -70,14 +100,15 @@ pub fn decode(bytes: [u8]) -> Option<Art> {
         let nw = std.num.max(w * MOST / big, 1)
         let nh = std.num.max(h * MOST / big, 1)
         let small = image.resize(img, nw, nh) catch { _ => return .None }
-        return .Some(Art { url: "", w: small.w, h: small.h, rgba: small.pixels })
+        return .Some(Art { w: small.w, h: small.h, pw: small.w, ph: small.h, rgba: small.pixels })
     }
-    .Some(Art { url: "", w, h, rgba: img.pixels })
+    .Some(Art { w, h, pw: w, ph: h, rgba: img.pixels })
 }
 
 priv fn is_svg(b: [u8]) -> bool {
-    let n = if b.len() > 400 { 400 } else { b.len() }
-    std.text.from_utf8_lossy(b[0..n]).contains("<svg")
+    // A comment or a long header can come first.
+    let n = if b.len() > 2048 { 2048 } else { b.len() }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(b[0..n])).contains("<svg")
 }
 
 /// Answers from what has loaded, and notes what hasn't.
