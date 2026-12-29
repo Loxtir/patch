@@ -59,7 +59,7 @@ pub fn goto_w(room: f32) -> f32 { std.num.clamp(room - 436.0, 120.0, 300.0) }
 /// Moves around, takes you somewhere by name, and holds what is about the app and not the page.
 pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Pictures } {
     let (h, left) = top_bar_chrome(macos)
-    let room = a.w - left
+    let room = v.width() - left
     let bg = v.style(ui.Style { bg: .Some(l.inset) })
     let pad = ui.Insets { left, right: 16.0, top: 0.0, bottom: 0.0, specified: true }
     v.row("top", ui.Box { h: .Fixed(h), gap: 8.0, align: .Center, pad, style: bg }) { mut v =>

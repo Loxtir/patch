@@ -79,6 +79,25 @@ test "the top bar fits at every width the window can have" {
     }
 }
 
+fn ignore_bar(mut _b: Bar, move _m: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { c }
+
+test "the top bar stays tidy when resized from wide to narrow" {
+    let a = app(.Code { repo: patch.RepoId { owner: "octocat", name: "hello-world" }, rev: "", path: "" })
+    let scene = ui.Scene.new<patch_gui.Do>(1280.0, 400.0)
+    let sh = ui.FakeShell {}
+    let state = Bar { app: a, macos: true }
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_bar)
+    scene.input_with(mut state, ui.Input.Resize { width: patch_gui.MIN_W, height: 400.0 }, draw_bar, ignore_bar)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_bar)
+    let top = ui.key("root").child("top")
+    let out: Vec<ui.Rect> = []
+    if scene.rect_of(top) is .Some(r) { out.push(r) }
+    for name in ["Back", "Forward", "home", "goto", "Refresh", "Open on github.com", "Theme", "me"] {
+        if scene.rect_of(top.child(name)) is .Some(r) { out.push(r) }
+    }
+    assert out.len() == 9 && is_tidy(out, patch_gui.MIN_W)
+}
+
 test "only macOS gets a unified toolbar" {
     for macos in [true, false] {
         let spec = patch_gui.window_spec(macos, 1280.0, 860.0, true)
