@@ -10,24 +10,35 @@ pub fn commits(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, page: u
             ref_button(a, l, repo, shown, mut v)
             if !path.is_empty() {
                 say(mut v, "History for", regular(14.0), l.muted)
-                link(mut v, "p", path, bold(14.0), l.accent, l.accent, .Hug, .Go { page: .File { repo: repo.clone(), rev: rev.clone(), path: path.clone() } })
+                link(mut v, "p", path, bold(14.0), l.accent, l.accent, .Hug, .Page { page: .File { repo: repo.clone(), rev: rev.clone(), path: path.clone() } })
             }
         }
         let q = patch.Query.Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page }
         let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 12); return }
         let .Commits { commits: list, more } = answer else { return }
         commit_list(a, l, repo, list, mut v)
-        pager(mut v, l, page, more, "Newer", "Older", { n => .Go { page: .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: n } } })
+        pager(mut v, l, page, more, "Newer", "Older", { n => commits_link(a, repo, rev, path, n) })
     }
 }
 
-/// The two buttons under a list that goes on.
-pub fn pager(mut v: ui.View<Do>, l: Look, page: u64, more: bool, back: str, on: str, to: u64 -> Do from { to }) needs { Pictures } {
+/// A page of the history. GitHub has no numbers for them: a page starts after the last commit of the
+/// one before, which is known when that one was shown.
+pub fn commits_link(a: App, repo: patch.RepoId, rev: str, path: str, page: u64) -> Link {
+    let to = patch.Page.Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page }
+    if page > 1 && a.store.look(.Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: page - 1 }) is .Some(.Commits { commits: list, .. }) && list.len() > 0 {
+        let url = "${to.url()}?after=${list[list.len() - 1].sha}+0"
+        return .Both { act: .Go { page: to }, url }
+    }
+    .Page { page: to }
+}
+
+/// The two links under a list that goes on.
+pub fn pager(mut v: ui.View<Do>, l: Look, page: u64, more: bool, back: str, on: str, to: u64 -> Link from { to }) needs { Pictures } {
     if page <= 1 && !more { return }
     v.row("pager", ui.Box { gap: 8.0, justify: .Center, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
-        if page > 1 { button(mut v, l, "back", .Some(.ChevronLeft), back, .None, .Ghost, to(page - 1)) }
+        if page > 1 { button(mut v, l, "back", .Some(.ChevronLeft), back, .None, .Ghost, .Link { to: to(page - 1) }) }
         say(mut v, "Page $page", regular(14.0), l.muted)
-        if more { button(mut v, l, "on", .None, on, .Some(.ChevronRight), .Ghost, to(page + 1)) }
+        if more { button(mut v, l, "on", .None, on, .Some(.ChevronRight), .Ghost, .Link { to: to(page + 1) }) }
     }
 }
 
@@ -56,7 +67,7 @@ priv fn commit_row(l: Look, repo: patch.RepoId, k: u64, c: patch.Commit, mut v: 
     let to = patch.Page.Commit { repo: repo.clone(), sha: c.sha.clone() }
     v.row_ix(k, ui.Box { h: .Fixed(64.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { hover_bg: .Some(l.subtle), bg: .Some(ui.Color.clear()) }) }) { mut v =>
         v.col("t", ui.Box { gap: 4.0 }) { mut v =>
-            link(mut v, "title", c.title, bold(14.0), l.fg, l.accent, .Fill, .Go { page: to.clone() })
+            link(mut v, "title", c.title, bold(14.0), l.fg, l.accent, .Fill, .Page { page: to.clone() })
             v.row("by", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 avatar(mut v, l, "p", c.author, 16.0)
                 say(mut v, c.author.login, bold(12.0), l.fg)
@@ -67,9 +78,9 @@ priv fn commit_row(l: Look, repo: patch.RepoId, k: u64, c: patch.Commit, mut v: 
                 }
             }
         }
-        link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.muted, l.accent, .Hug, .Go { page: to })
-        round_button(mut v, l, "Copy full SHA", .Copy, true, .Copy { text: c.sha.clone() })
-        round_button(mut v, l, "Browse the files at this commit", .Code, true, .Go { page: .Code { repo: repo.clone(), rev: c.sha.clone(), path: "" } })
+        link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.muted, l.accent, .Hug, .Page { page: to })
+        round_button(mut v, l, "Copy full SHA", .Copy, true, .Plain { act: .Copy { text: c.sha.clone() } })
+        round_button(mut v, l, "Browse the files at this commit", .Code, true, .Link { to: .Page { page: .Code { repo: repo.clone(), rev: c.sha.clone(), path: "" } } })
     }
 }
 
@@ -81,7 +92,7 @@ pub fn commit(a: App, l: Look, repo: patch.RepoId, sha: str, mut v: ui.View<Do>)
         v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             say(mut v, "Commit ${patch.short_sha(c.sha)}", bold(20.0), l.fg)
             v.space()
-            button(mut v, l, "browse", .None, "Browse files", .None, .Plain, .Go { page: .Code { repo: repo.clone(), rev: c.sha.clone(), path: "" } })
+            button(mut v, l, "browse", .None, "Browse files", .None, .Plain, .Link { to: .Page { page: .Code { repo: repo.clone(), rev: c.sha.clone(), path: "" } } })
         }
         v.col("about", ui.Box { style: frame(mut v, l) }) { mut v =>
             v.col("words", ui.Box { gap: 8.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
@@ -96,10 +107,11 @@ pub fn commit(a: App, l: Look, repo: patch.RepoId, sha: str, mut v: ui.View<Do>)
                 v.space()
                 if c.parents.len() > 0 { say(mut v, if c.parents.len() == 1 { "1 parent" } else { "${c.parents.len()} parents" }, regular(12.0), l.muted) }
                 for i in 0..c.parents.len() {
-                    link(mut v, "p$i", patch.short_sha(c.parents[i]), mono(12.0), l.accent, l.accent, .Hug, .Go { page: .Commit { repo: repo.clone(), sha: c.parents[i].clone() } })
+                    link(mut v, "p$i", patch.short_sha(c.parents[i]), mono(12.0), l.accent, l.accent, .Hug, .Page { page: .Commit { repo: repo.clone(), sha: c.parents[i].clone() } })
                 }
                 say(mut v, "commit", regular(12.0), l.muted)
-                link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.fg, l.accent, .Hug, .Copy { text: c.sha.clone() })
+                say(mut v, patch.short_sha(c.sha), mono(12.0), l.fg)
+                round_button(mut v, l, "Copy full SHA", if a.copied == c.sha { .Check } else { .Copy }, true, .Plain { act: .Copy { text: c.sha.clone() } })
             }
         }
         changed_bar(a, l, files.len(), additions, deletions, mut v)
@@ -113,8 +125,8 @@ pub fn changed_bar(a: App, l: Look, n: u64, added: u64, removed: u64, mut v: ui.
         say(mut v, "${patch.plural(n, "file", "files")} changed", bold(14.0), l.fg)
         stat(l, added, removed, false, mut v)
         v.space()
-        button(mut v, l, "Unified", .None, "Unified", .None, if a.split { .Ghost } else { .Small }, .Split { on: false })
-        button(mut v, l, "Split", .None, "Split", .None, if a.split { .Small } else { .Ghost }, .Split { on: true })
+        button(mut v, l, "Unified", .None, "Unified", .None, if a.split { .Ghost } else { .Small }, .Plain { act: .Split { on: false } })
+        button(mut v, l, "Split", .None, "Split", .None, if a.split { .Small } else { .Ghost }, .Plain { act: .Split { on: true } })
     }
 }
 
@@ -127,7 +139,7 @@ pub fn releases(a: App, l: Look, repo: patch.RepoId, page: u64, mut v: ui.View<D
         if list.len() == 0 { blank(mut v, l, "none", .Tag, "There aren’t any releases here", ""); return }
         let latest = if a.store.repo(repo) is .Some(info) && info.latest is .Some(r) { r.tag.clone() } else { "" }
         for i in 0..list.len() { release(a, l, repo, i, list[i], list[i].tag == latest, mut v) }
-        pager(mut v, l, page, more, "Previous", "Next", { n => .Go { page: .Releases { repo: repo.clone(), page: n } } })
+        pager(mut v, l, page, more, "Previous", "Next", { n => .Page { page: .Releases { repo: repo.clone(), page: n } } })
     }
 }
 
@@ -139,7 +151,7 @@ priv fn release(a: App, l: Look, repo: patch.RepoId, i: u64, r: patch.Release, i
         v.col("box", ui.Box { w: .Fixed(a.release_w()), style: frame(mut v, l) }) { mut v =>
             v.col("in", ui.Box { gap: 12.0, pad: ui.Insets.all(24.0) }) { mut v =>
                 v.row("name", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    link(mut v, "n", r.name, bold(24.0), l.fg, l.accent, .Hug, .Browse { url: "https://github.com/${repo.slug()}/releases/tag/${patch.encoded(r.tag)}" })
+                    link(mut v, "n", r.name, bold(24.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${repo.slug()}/releases/tag/${patch.encoded(r.tag)}" })
                     if is_latest { outline_pill(mut v, "latest", "Latest", l.success, l.success) }
                     if r.is_pre { outline_pill(mut v, "pre", "Pre-release", l.warn, l.warn) }
                     if r.is_draft { outline_pill(mut v, "draft", "Draft", l.muted, l.border) }
@@ -160,7 +172,7 @@ priv fn release_facts(l: Look, repo: patch.RepoId, r: patch.Release, mut v: ui.V
     }
     v.row("tag", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
         icon(mut v, .Tag, 16.0, l.muted)
-        link(mut v, "t", r.tag, regular(14.0), l.muted, l.accent, .Hug, .Go { page: .Code { repo: repo.clone(), rev: r.tag.clone(), path: "" } })
+        link(mut v, "t", r.tag, regular(14.0), l.muted, l.accent, .Hug, .Page { page: .Code { repo: repo.clone(), rev: r.tag.clone(), path: "" } })
     }
 }
 
@@ -180,13 +192,13 @@ priv fn assets(a: App, l: Look, i: u64, list: Vec<patch.Asset>, mut v: ui.View<D
                 if k > 0 { rule(mut v, "r$k", l.border) }
                 v.row_ix(k, ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
                     icon(mut v, if x.name.starts_with("Source code") { .FileZip } else { .Package }, 16.0, l.muted)
-                    link(mut v, "n", x.name, medium(14.0), l.accent, l.accent, .Fill, .Browse { url: x.url.clone() })
+                    link(mut v, "n", x.name, medium(14.0), l.accent, l.accent, .Fill, .Web { url: x.url.clone() })
                     if x.downloads > 0 { small_fact(mut v, l, "d", .Download, patch.commas(x.downloads)) }
                     if x.size > 0 { say(mut v, patch.file_size(x.size), regular(12.0), l.muted) }
                     if x.at > 0 { say(mut v, patch.when(x.at, l.now), regular(12.0), l.muted) }
                 }
             }
         }
-        if !all { button(mut v, l, "all", .None, "Show all ${list.len()} assets", .None, .Ghost, .Flip { key: "assets/$i" }) }
+        if !all { button(mut v, l, "all", .None, "Show all ${list.len()} assets", .None, .Ghost, .Plain { act: .Flip { key: "assets/$i" } }) }
     }
 }

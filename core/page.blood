@@ -86,8 +86,52 @@ pub fn Page.follow(from: Page, href: str) -> Option<Page> {
     }
 }
 
-/// Whether a link only scrolls the page it is on.
-pub fn is_section(href: str) -> bool { href.starts_with("#") && (href.len() == 1 || href.byte(1) < '0' || href.byte(1) > '9') }
+/// The whole address of a link on page `from`, for the browser. Empty when it has none: a path in a
+/// comment, which isn't in any folder, or an address scheme the browser shouldn't open.
+pub fn Page.resolve_url(from: Page, href: str) -> str {
+    if href.is_empty() { return "" }
+    if href.starts_with("https://") || href.starts_with("http://") || href.starts_with("mailto:") { return href.clone() }
+    if href.starts_with("//") { return "https:$href" }
+    if has_scheme(href) { return "" }
+    if is_section(href) || href.starts_with("?") { return "${from.url()}$href" }
+    if from.follow(href) is .Some(page) {
+        // A page's own address drops query and section, so put them back on.
+        let at: u64 = 0
+        while at < href.len() && href.byte(at) != '?' && href.byte(at) != '#' { at += 1 }
+        return if at == 0 { page.url() } else { "${page.url()}${href[at..href.len()]}" }
+    }
+    if href.starts_with("/") { "https://github.com$href" } else { "" }
+}
+
+fn has_scheme(href: str) -> bool {
+    for i in 0..href.len() {
+        let c = href.byte(i)
+        if c == ':' { return i > 0 }
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if !letter && (i == 0 || !(c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.')) { return false }
+    }
+    false
+}
+
+/// Where a workflow's runs are on github.com. `path` is its file, or `dynamic/…` for one that
+/// GitHub made itself; without it, every run.
+pub fn workflow_url(repo: RepoId, path: str) -> str {
+    let all = Page.Actions { repo: repo.clone(), workflow: 0, page: 1 }.url()
+    if path.is_empty() { return all }
+    let name = if path.starts_with("dynamic/") { path[8..path.len()].clone() } else { base_name(path) }
+    "$all/workflows/${encoded(name)}"
+}
+
+/// Whether a link only scrolls the page it is on. `#12` is an issue; `#2026-roadmap` is a heading.
+pub fn is_section(href: str) -> bool {
+    if !href.starts_with("#") { return false }
+    if href.len() == 1 { return true }
+    for i in 1..href.len() {
+        let b = href.byte(i)
+        if b < '0' || b > '9' { return true }
+    }
+    false
+}
 
 pub fn dir_name(path: str) -> str {
     let end = path.len()
@@ -95,20 +139,28 @@ pub fn dir_name(path: str) -> str {
     if end == 0 { "" } else { path[0..(end - 1)].clone() }
 }
 
-priv fn in_repo(repo: RepoId, rev: str, dir: str, href: str) -> Option<Page> {
+/// The path in the repository that a link in a document in `dir` leads to. One that starts with a
+/// slash is from the repository's top.
+pub fn path_from(dir: str, href: str) -> str {
     let bare = without_query(href)
     let start = if bare.starts_with("/") || dir.is_empty() { "" } else { dir.clone() }
     let parts: Vec<str> = [p.clone() for p in start.split("/") if !p.is_empty()]
-    for p in bare.split("/") {
-        match p {
-            "" | "." => {}
-            ".." => { if parts.len() > 0 { parts.truncate(parts.len() - 1) } }
-            _ => parts.push(decoded(p))
+    for raw in bare.split("/") {
+        for p in decoded(raw).split("/") {
+            match p {
+                "" | "." => {}
+                ".." => { if parts.len() > 0 { parts.truncate(parts.len() - 1) } }
+                _ => parts.push(p.clone())
+            }
         }
     }
-    let path = std.text.join(parts, "/")
+    std.text.join(parts, "/")
+}
+
+priv fn in_repo(repo: RepoId, rev: str, dir: str, href: str) -> Option<Page> {
+    let path = path_from(dir, href)
     if path.is_empty() { return .Some(.Code { repo: repo.clone(), rev: rev.clone(), path }) }
-    let is_dir = bare.ends_with("/") || !looks_like_file(base_name(path))
+    let is_dir = without_query(href).ends_with("/") || !looks_like_file(base_name(path))
     if is_dir { .Some(.Code { repo: repo.clone(), rev: rev.clone(), path }) } else { .Some(.File { repo: repo.clone(), rev: rev.clone(), path }) }
 }
 
@@ -129,7 +181,7 @@ priv fn without_query(s: str) -> str {
     s[0..end].clone()
 }
 
-priv fn decoded(s: str) -> str {
+pub fn decoded(s: str) -> str {
     let out = ""
     std.url.decode_component(s, mut out) catch { _ => return s.clone() }
     out

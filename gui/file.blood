@@ -7,7 +7,7 @@ pub fn folder(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: u
         if a.laid.contains("page") {
             let st = frame(mut v, l)
             v.col("readme", ui.Box { style: st }) { mut v =>
-                v.row("bar", ui.Box { h: .Fixed(48.0), pad: ui.Insets.xy(8.0, 0.0) }) { mut v => tab(mut v, l, "README", .Book, 0, true, .Shut) }
+                v.row("bar", ui.Box { h: .Fixed(48.0), pad: ui.Insets.xy(8.0, 0.0) }) { mut v => tab(mut v, l, "README", .Book, 0, true, readme_link(a)) }
                 rule(mut v, "r", l.border)
                 v.col("doc", ui.Box { pad: ui.Insets.all(32.0) }) { mut v => paper(a, l, mut v, "page") }
             }
@@ -22,7 +22,7 @@ pub fn file(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.
             let st = frame(mut v, l)
             v.row("latest", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: st }) { mut v =>
                 commit_line(a, l, repo, c, mut v)
-                button(mut v, l, "History", .Some(.History), "History", .None, .Ghost, .Go { page: .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: 1 } })
+                button(mut v, l, "History", .Some(.History), "History", .None, .Ghost, .Link { to: .Page { page: .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: 1 } } })
             }
         } else {
             v.spacer("latest", .Fill, .Fixed(48.0))
@@ -36,14 +36,14 @@ pub fn file(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.
             v.row("head", ui.Box { h: .Fixed(48.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
                 if patch.is_markdown(path) {
                     v.row("as", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-                        button(mut v, l, "Preview", .None, "Preview", .None, if as_doc { .Small } else { .Ghost }, .Raw { on: false })
-                        button(mut v, l, "Code", .None, "Code", .None, if as_doc { .Ghost } else { .Small }, .Raw { on: true })
+                        button(mut v, l, "Preview", .None, "Preview", .None, if as_doc { .Small } else { .Ghost }, .Plain { act: .Raw { on: false } })
+                        button(mut v, l, "Code", .None, "Code", .None, if as_doc { .Ghost } else { .Small }, .Plain { act: .Raw { on: true } })
                     }
                 }
                 say(mut v, if blob.is_binary { patch.file_size(blob.size) } else { "${patch.plural(blob.lines.len(), "line", "lines")} · ${patch.file_size(blob.size)}" }, mono(12.0), l.muted)
                 v.space()
-                if !blob.is_binary { button(mut v, l, "Copy file", .Some(if a.copied.len() > 0 { .Check } else { .Copy }), "Copy", .None, .Small, .Copy { text: whole_text(blob) }) }
-                button(mut v, l, "Raw", .Some(.LinkExternal), "Raw", .None, .Small, .Browse { url: "https://github.com/${repo.slug()}/raw/${if rev.is_empty() { "HEAD" } else { patch.encoded(rev) }}/${patch.encoded(path)}" })
+                if !blob.is_binary { button(mut v, l, "Copy file", .Some(if a.copied.len() > 0 { .Check } else { .Copy }), "Copy", .None, .Small, .Plain { act: .Copy { text: whole_text(blob) } }) }
+                button(mut v, l, "Raw", .Some(.LinkExternal), "Raw", .None, .Small, .Link { to: .Web { url: "https://github.com/${repo.slug()}/raw/${if rev.is_empty() { "HEAD" } else { patch.encoded(rev) }}/${patch.encoded(path)}" } })
             }
             rule(mut v, "r", l.border)
             if as_doc && !a.laid.contains("page") { waiting(a, l, mut v, .Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }, 12) }
@@ -118,7 +118,7 @@ priv fn beside_tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mu
 /// `patch / core / github.blood`, each part a link.
 priv fn crumbs(l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures } {
     v.row("crumbs", ui.Box { h: .Fixed(32.0), gap: 4.0, align: .Center }) { mut v =>
-        link(mut v, "root", repo.name, bold(16.0), l.accent, l.accent, .Hug, .Go { page: .Code { repo: repo.clone(), rev: rev.clone(), path: "" } })
+        link(mut v, "root", repo.name, bold(16.0), l.accent, l.accent, .Hug, .Page { page: .Code { repo: repo.clone(), rev: rev.clone(), path: "" } })
         let parts = path.split("/")
         let so_far = ""
         for i in 0..parts.len() {
@@ -126,9 +126,9 @@ priv fn crumbs(l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<
             if i > 0 { so_far.push("/") }
             so_far.push(parts[i])
             if i + 1 == parts.len() { say(mut v, parts[i], bold(16.0), l.fg) }
-            else { link(mut v, "c$i", parts[i], regular(16.0), l.accent, l.accent, .Hug, .Go { page: .Code { repo: repo.clone(), rev: rev.clone(), path: so_far.clone() } }) }
+            else { link(mut v, "c$i", parts[i], regular(16.0), l.accent, l.accent, .Hug, .Page { page: .Code { repo: repo.clone(), rev: rev.clone(), path: so_far.clone() } }) }
         }
-        round_button(mut v, l, "Copy path", .Copy, true, .Copy { text: path.clone() })
+        round_button(mut v, l, "Copy path", .Copy, true, .Plain { act: .Copy { text: path.clone() } })
     }
 }
 
@@ -162,7 +162,7 @@ priv fn tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui
                     let open = is_unfolded(p, path, a.open)
                     let arrow = v.style(ui.Style { font: ui.Font.sized(12.0, ICONS), color: .Some(l.muted) })
                     v.text("a", if open { Icon.ChevronDown.text() } else { Icon.ChevronRight.text() }, arrow)
-                    v.on_click(.Flip { key: "tree/$p" })
+                    on_act(mut v, .Flip { key: "tree/$p" })
                     icon(mut v, if open { .FileDirectoryOpenFill } else { .FileDirectoryFill }, 16.0, if l.dark { l.muted } else { rgb(0x54AEFF) })
                 } else {
                     v.spacer("a", .Fixed(12.0), .Hug)
@@ -170,7 +170,7 @@ priv fn tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui
                 }
                 line(mut v, "n", patch.base_name(bare), regular(14.0), l.fg, .Fill)
             }
-            v.on_click(.Go { page: if is_dir { patch.Page.Code { repo: repo.clone(), rev: rev.clone(), path: bare } } else { patch.Page.File { repo: repo.clone(), rev: rev.clone(), path: bare } } })
+            on_link(mut v, .Page { page: if is_dir { patch.Page.Code { repo: repo.clone(), rev: rev.clone(), path: bare } } else { patch.Page.File { repo: repo.clone(), rev: rev.clone(), path: bare } } })
             n += 1
             if n > 1500 { break }
         }

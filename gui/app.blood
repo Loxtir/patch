@@ -282,8 +282,8 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
 pub fn App.is_live(a: App) -> bool { a.store.is_live(a.page) }
 
 /// Lays out again whatever shows pictures, as their sizes are known now.
-pub fn App.show(mut a: App, url: str, p: Picture) {
-    a.pictures.insert(url.clone(), p)
+pub fn App.show(mut a: App, url: str, move p: Picture) {
+    a.pictures.insert(url.clone(), move p)
     if !url.starts_with(EMOJI) { a.laid.retain { _, laid => !laid.has_images } }
 }
 

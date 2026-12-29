@@ -42,7 +42,39 @@ test "a document's links stay in its repository" {
     assert go(from, "/LICENSE") == "https://github.com/a/b/blob/dev/LICENSE"
     assert go(from, "/src") == "https://github.com/a/b/tree/dev/src"
     assert go(from, "#12") == "https://github.com/a/b/issues/12"
-    assert patch.is_section("#usage") && !patch.is_section("#12")
+    assert patch.is_section("#usage") && patch.is_section("#2026-roadmap") && !patch.is_section("#12")
+}
+
+test "every link in a document has a whole address" {
+    let repo = patch.RepoId { owner: "a", name: "b" }
+    let front = patch.Page.Code { repo: repo.clone(), rev: "", path: "" }
+    let file = patch.Page.File { repo: repo.clone(), rev: "dev", path: "docs/README.md" }
+    let talk = patch.Page.Thread { repo, number: 7, tab: .Talk }
+    assert front.resolve_url("#usage") == "https://github.com/a/b#usage"
+    assert front.resolve_url("#2026-roadmap") == "https://github.com/a/b#2026-roadmap"
+    assert file.resolve_url("#usage") == "https://github.com/a/b/blob/dev/docs/README.md#usage"
+    assert file.resolve_url("?plain=1") == "https://github.com/a/b/blob/dev/docs/README.md?plain=1"
+    assert talk.resolve_url("#12") == "https://github.com/a/b/issues/12"
+    assert file.resolve_url("setup.md") == "https://github.com/a/b/blob/dev/docs/setup.md"
+    assert file.resolve_url("setup.md?raw=1#L3") == "https://github.com/a/b/blob/dev/docs/setup.md?raw=1#L3"
+    assert file.resolve_url("../src/x.rs#L3") == "https://github.com/a/b/blob/dev/src/x.rs#L3"
+    assert file.resolve_url("/LICENSE") == "https://github.com/a/b/blob/dev/LICENSE"
+    assert talk.resolve_url("/a/b/pull/3") == "https://github.com/a/b/issues/3"
+    assert talk.resolve_url("/orgs/a/people") == "https://github.com/orgs/a/people"
+    assert talk.resolve_url("https://github.com/a/b/issues/3#issuecomment-1") == "https://github.com/a/b/issues/3#issuecomment-1"
+    assert talk.resolve_url("https://example.com/x?y=1") == "https://example.com/x?y=1"
+    assert talk.resolve_url("//example.com/x") == "https://example.com/x"
+    assert talk.resolve_url("mailto:a@example.com") == "mailto:a@example.com"
+    assert file.resolve_url("javascript:alert(1)") == ""
+    assert talk.resolve_url("ftp://example.com/x") == ""
+    assert talk.resolve_url("notes.md") == "" && talk.resolve_url("") == ""
+}
+
+test "a workflow's runs have an address" {
+    let repo = patch.RepoId { owner: "a", name: "b" }
+    assert patch.workflow_url(repo, ".github/workflows/ci.yml") == "https://github.com/a/b/actions/workflows/ci.yml"
+    assert patch.workflow_url(repo, "dynamic/github-code-scanning/codeql") == "https://github.com/a/b/actions/workflows/github-code-scanning/codeql"
+    assert patch.workflow_url(repo, "") == "https://github.com/a/b/actions"
 }
 
 test "what people type" {

@@ -28,7 +28,7 @@ priv fn page(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
         v.col("signin", ui.Box { max_w: 720.0, pad: ui.Insets.xy(0.0, 64.0) }) { mut v =>
             blank(mut v, l, "b", .MarkGithub, if e is .NoCli { "Get the GitHub CLI" } else { "Sign in with the GitHub CLI" }, e.message())
             v.row("again", ui.Box { justify: .Center, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
-                button(mut v, l, "Try again", .Some(.Sync), "Try again", .None, .Plain, .Refresh)
+                button(mut v, l, "Try again", .Some(.Sync), "Try again", .None, .Plain, .Plain { act: .Refresh })
             }
         }
         return
@@ -63,17 +63,17 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
     let bg = v.style(ui.Style { bg: .Some(l.inset) })
     let pad = ui.Insets { left, right: 16.0, top: 0.0, bottom: 0.0, specified: true }
     v.row("top", ui.Box { h: .Fixed(h), gap: 8.0, align: .Center, pad, style: bg }) { mut v =>
-        round_button(mut v, l, "Back", .ArrowLeft, a.back.len() > 0, .Back)
-        round_button(mut v, l, "Forward", .ArrowRight, a.forward.len() > 0, .Forward)
+        round_button(mut v, l, "Back", .ArrowLeft, a.back.len() > 0, .Plain { act: .Back })
+        round_button(mut v, l, "Forward", .ArrowRight, a.forward.len() > 0, .Plain { act: .Forward })
         let logo = v.style(ui.Style { font: ui.Font.sized(28.0, ICONS), color: .Some(l.fg) })
         v.text("home", Icon.MarkGithub.text(), logo)
-        v.on_click(.Go { page: .Home { search: "" } })
+        on_link(mut v, .Page { page: .Home { search: "" } })
         v.describe_click_label("Home")
         v.spacer("s1", .Fixed(4.0), .Hug)
         if a.page.repo() is .Some(repo) {
-            link(mut v, "owner", repo.owner, regular(14.0), l.fg, l.accent, .Hug, .Go { page: .Home { search: "user:${repo.owner}" } })
+            link(mut v, "owner", repo.owner, regular(14.0), l.fg, l.accent, .Hug, .Both { act: .Go { page: .Home { search: "user:${repo.owner}" } }, url: "https://github.com/${repo.owner}" })
             say(mut v, "/", regular(14.0), l.muted)
-            link(mut v, "name", repo.name, bold(14.0), l.fg, l.accent, .Hug, .Go { page: .Code { repo: repo.clone(), rev: "", path: "" } })
+            link(mut v, "name", repo.name, bold(14.0), l.fg, l.accent, .Hug, .Page { page: .Code { repo: repo.clone(), rev: "", path: "" } })
         } else { say(mut v, "Dashboard", bold(14.0), l.fg) }
         v.space()
         // Narrower than this, they would squeeze out the page's name.
@@ -82,18 +82,39 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
             if a.store.flying > 0 { line(mut v, "loading", "Loading…", regular(12.0), l.muted, .Hug) }
         }
         search_field(mut v, l, "goto", "Search or jump to…", a.go_words, goto_w(room), .GoTo)
-        round_button(mut v, l, "Refresh", .Sync, true, .Refresh)
-        round_button(mut v, l, "Open on github.com", .LinkExternal, true, .Browse { url: a.page.url() })
-        round_button(mut v, l, "Theme", if a.dark { .Sun } else { .Moon }, true, .Theme)
+        round_button(mut v, l, "Refresh", .Sync, true, .Plain { act: .Refresh })
+        round_button(mut v, l, "Open on github.com", .LinkExternal, true, .Link { to: .Web { url: page_url(a) } })
+        round_button(mut v, l, "Theme", if a.dark { .Sun } else { .Moon }, true, .Plain { act: .Theme })
         if a.store.look(.Me) is .Some(.Me { me }) { avatar(mut v, l, "me", me, 32.0) }
     }
 }
 
-pub fn round_button(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, on: bool, move act: Do) needs { Pictures } {
+priv fn page_url(a: App) -> str {
+    match a.page {
+        .Actions { repo, workflow, page } => {
+            let path = ""
+            if workflow != 0 && a.store.look(.Workflows { repo: repo.clone() }) is .Some(.Workflows { workflows }) {
+                for w in workflows { if w.id == workflow { path = w.path.clone() } }
+            }
+            let base = patch.workflow_url(repo, path)
+            if page > 1 { "$base?page=$page" } else { base }
+        }
+        .Commits { repo, rev, path, page } => {
+            match commits_link(a, repo, rev, path, page) {
+                .Both { url, .. } => url
+                .Page { page: p } => p.url()
+                .Web { url } => url
+            }
+        }
+        _ => a.page.url()
+    }
+}
+
+pub fn round_button(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, on: bool, move press: Press) needs { Pictures } {
     let st = v.style(ui.Style { hover_bg: if on { .Some(l.hover) } else { .None }, bg: .Some(ui.Color.clear()), radius: 6.0, opacity: if on { 1.0 } else { 0.4 } })
     v.row(name, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, sign, 16.0, l.muted) }
     if on {
-        v.on_click(move act)
+        on_press(mut v, move press)
         v.describe_click_label(name)
     }
 }
@@ -122,16 +143,16 @@ priv fn tabs(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pi
     }
     let bg = v.style(ui.Style { bg: .Some(l.inset) })
     v.row("tabs", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Start, pad: ui.Insets.xy(16.0, 0.0), style: bg }) { mut v =>
-        tab(mut v, l, "Code", .Code, 0, at == 0, .Go { page: .Code { repo: repo.clone(), rev: "", path: "" } })
-        tab(mut v, l, "Issues", .IssueOpened, issues, at == 1, .Go { page: .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 } })
-        tab(mut v, l, "Pull requests", .GitPullRequest, pulls, at == 2, .Go { page: .Tickets { repo: repo.clone(), pulls: true, search: patch.OPEN, page: 1 } })
-        tab(mut v, l, "Actions", .Play, 0, at == 3, .Go { page: .Actions { repo: repo.clone(), workflow: 0, page: 1 } })
+        tab(mut v, l, "Code", .Code, 0, at == 0, .Page { page: .Code { repo: repo.clone(), rev: "", path: "" } })
+        tab(mut v, l, "Issues", .IssueOpened, issues, at == 1, .Page { page: .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 } })
+        tab(mut v, l, "Pull requests", .GitPullRequest, pulls, at == 2, .Page { page: .Tickets { repo: repo.clone(), pulls: true, search: patch.OPEN, page: 1 } })
+        tab(mut v, l, "Actions", .Play, 0, at == 3, .Page { page: .Actions { repo: repo.clone(), workflow: 0, page: 1 } })
     }
     rule(mut v, "edge", l.border)
 }
 
-/// One tab. The chosen one has GitHub's orange line under it.
-pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, n: u64, chosen: bool, move act: Do) needs { Pictures } {
+/// One tab, which is a link. The chosen one has GitHub's orange line under it.
+pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, n: u64, chosen: bool, move to: Link) needs { Pictures } {
     let line_ = v.style(ui.Style { bg: .Some(if chosen { l.tab_line } else { ui.Color.clear() }), radius: 1.0 })
     let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
     v.col(name, ui.Box { w: .Hug, h: .Fill, justify: .End }) { mut v =>
@@ -140,7 +161,7 @@ pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, n: u64, chosen: b
             say(mut v, name, if chosen { bold(14.0) } else { regular(14.0) }, l.fg)
             if n > 0 { counter(mut v, l, "n", if n >= 5000 { "${patch.short_count(n)}" } else { patch.commas(n) }) }
         }
-        v.on_click(move act)
+        on_link(mut v, move to)
         v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
         v.rect("line", ui.Box { w: .Fill, h: .Fixed(2.0), style: line_ })
     }
@@ -210,8 +231,7 @@ pub fn paper(a: App, l: Look, mut v: ui.View<Do>, key: str) needs { Pictures } {
                 .Image { x, y, w, h, url, alt, .. } => {
                     place(mut v, i * 2, x, y) { mut v =>
                         if Pictures.find(url) is .Some(p) {
-                            v.image("p", ui.Size { w, h }, p.id)
-                            v.describe_image(alt)
+                            picture(mut v, p, w, h, alt)
                         } else if !alt.is_empty() && !url.starts_with(EMOJI) { line(mut v, "alt", alt, regular(12.0), l.muted, .Fixed(w)) }
                     }
                 }
@@ -219,13 +239,13 @@ pub fn paper(a: App, l: Look, mut v: ui.View<Do>, key: str) needs { Pictures } {
                     place(mut v, i * 2, x, y) { mut v =>
                         let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.accent.with_alpha(0.1)), radius: 3.0 })
                         v.rect("a", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
-                        v.on_click(.Follow { href: to.clone() })
+                        on_link(mut v, .Both { act: .Follow { href: to.clone() }, url: a.page.resolve_url(to) })
                     }
                 }
                 .Fold { x, y, w, h, key: fold } => {
                     place(mut v, i * 2, x, y) { mut v =>
                         v.rect("f", ui.Box { w: .Fixed(w), h: .Fixed(h) })
-                        v.on_click(.Flip { key: fold.clone() })
+                        on_act(mut v, .Flip { key: fold.clone() })
                     }
                 }
                 _ => {}

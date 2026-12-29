@@ -1,0 +1,76 @@
+/// What pressing something does, and whether it is a link. A link shows the pointing hand, and the
+/// middle button opens its address in the browser. Every control says which it is through these, so
+/// nothing outside this file calls `v.on_click`.
+namespace patch_gui
+
+/// Where a link goes when it is clicked, and its address on the web.
+pub enum Link {
+    /// A page of Patch. Its address is only worked out when it is asked for.
+    Page { page: patch.Page }
+    /// An address that opens in the browser either way.
+    Web { url: str }
+    /// Something else that has an address.
+    Both { act: Do, url: str }
+}
+
+pub enum Press {
+    /// A button: it does something here.
+    Plain { act: Do }
+    Link { to: Link }
+}
+
+/// Makes the last thing drawn a button or a link.
+pub fn on_press(mut v: ui.View<Do>, move press: Press) {
+    match move press {
+        .Plain { act } => on_act(mut v, move act)
+        .Link { to } => on_link(mut v, move to)
+    }
+}
+
+/// Makes the last thing drawn a button.
+pub fn on_act(mut v: ui.View<Do>, move act: Do) {
+    v.on_click(move act)
+    // The middle button goes to the nearest control that listens for it, and no further. Listening
+    // keeps it from a link that this button is in.
+    v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Pass }
+}
+
+/// Makes the last thing drawn a link. Without an address it isn't one: it is a button if it does
+/// something else, and nothing at all if it doesn't.
+pub fn on_link(mut v: ui.View<Do>, move to: Link) {
+    match move to {
+        .Page { page } => on_link_fn(mut v, .Go { page: page.clone() }) { page.url() }
+        .Web { url } => if !url.is_empty() { on_link_fn(mut v, .Browse { url: url.clone() }) { url.clone() } }
+        .Both { act, url } => if url.is_empty() { on_act(mut v, move act) } else { on_link_fn(mut v, move act) { url.clone() } }
+    }
+}
+
+/// The same with an address that `url` works out, when the middle button is let go on the link.
+@inline
+pub fn on_link_fn(mut v: ui.View<Do>, move act: Do, url: () -> str) {
+    v.on_click(move act)
+    v.on_input_masked(link_mask()) { move e =>
+        match e.kind {
+            // Taking the press is what brings the release here.
+            .Down { button: .Middle, .. } => .Take
+            .Up { button: .Middle } => {
+                let on_it = e.x >= 0.0 && e.y >= 0.0 && e.x < e.rect.w && e.y < e.rect.h
+                let to = if on_it { url() } else { "" }
+                if to.is_empty() { .Take } else { .Send(.Browse { url: to }) }
+            }
+            _ => .Pass
+        }
+    }
+}
+
+/// What a link listens for. A button never waits for the release, so this also tells them apart.
+pub fn link_mask() -> ui.InputMask { ui.InputMask.of(.Down).with(.Up) }
+
+/// The pointer's shape for what is under it. It is read from the window's own record of what was
+/// drawn, which the extra draws that find a click's handler leave alone.
+pub fn cursor_on(w: ui.Scene<Do>) -> ui.PointerCursor {
+    let .Some(node) = w.slab.v.decl.find(w.hovered()) else { return .Default }
+    let want = link_mask().bits()
+    for m in w.slab.v.decl.marks { if m.node == node && m.input_mask == want { return .Pointer } }
+    .Default
+}
