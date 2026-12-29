@@ -73,14 +73,24 @@ pub fn Doc.from_file(src: str, place: Place) -> Doc {
 /// An image's whole address. One inside the repository becomes its address in GitHub's API, which
 /// answers for private repositories too.
 pub fn Place.image(at: Place, src: str) -> str {
+    let slug = std.text.ascii_lower_str(at.repo.slug())
+    let low = std.text.ascii_lower_str(src)
+    let abs_raw = "https://github.com/$slug/raw/"
+    if low.starts_with(abs_raw) && !at.rev.is_empty() {
+        let tail = src[abs_raw.len()..src.len()].clone()
+        if tail.starts_with("${at.rev}/") {
+            let p = path_from("", tail[(at.rev.len() + 1)..tail.len()].clone())
+            if !p.is_empty() { return file_url(at.repo, at.rev, p) }
+        }
+    }
     if src.is_empty() || src.starts_with("#") || has_scheme(src) { return src.clone() }
     if src.starts_with("//") { return "https:$src" }
-    let slug = std.text.ascii_lower_str(at.repo.slug())
-    if std.text.ascii_lower_str(src).starts_with("/$slug/raw/") {
+    if low.starts_with("/$slug/raw/") {
         // The revision can hold slashes, so the one being read is tried whole first.
         let tail = src[(slug.len() + 6)..src.len()].clone()
         if !at.rev.is_empty() && tail.starts_with("${at.rev}/") {
-            return file_url(at.repo, at.rev, path_from("", tail[(at.rev.len() + 1)..tail.len()].clone()))
+            let p = path_from("", tail[(at.rev.len() + 1)..tail.len()].clone())
+            if !p.is_empty() { return file_url(at.repo, at.rev, p) }
         }
         return raw_file(at.repo, tail) ?? src.clone()
     }

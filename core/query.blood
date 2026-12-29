@@ -160,10 +160,33 @@ pub fn file_url(repo: RepoId, rev: str, path: str) -> str { "$API${contents(repo
 
 /// What to ask for an image: a file of a repository as it is, or an address of GitHub's.
 pub fn picture_request(url: str) -> Option<Request> {
-    if url.starts_with("${API}repos/") && url.contains("/contents/") {
+    if is_contents_url(url) {
         return .Some(.Rest { path: url[API.len()..url.len()].clone(), accept: RAW, head: false })
     }
     if is_github_picture(url) { .Some(rest(url)) } else { .None }
+}
+
+/// Only `https://api.github.com/repos/<owner>/<name>/contents/<path>[?ref=<rev>]` is sent with
+/// GitHub's sign-in and raw media type.
+priv fn is_contents_url(url: str) -> bool {
+    if !url.starts_with(API) { return false }
+    let tail = url[API.len()..url.len()].clone()
+    if tail.contains("#") { return false }
+    let q_at = tail.find("?") catch { _ => tail.len() }
+    let path = tail[0..q_at].clone()
+    if q_at < tail.len() {
+        let query = tail[(q_at + 1)..tail.len()].clone()
+        if !query.starts_with("ref=") || query.len() <= 4 || query.contains("&") || query.contains("?") { return false }
+    }
+    let segs = path.split("/")
+    if segs.len() < 5 || segs[0] != "repos" || segs[3] != "contents" { return false }
+    for i in 1..segs.len() {
+        let s = segs[i]
+        if s.is_empty() || s == "." || s == ".." { return false }
+        let low = std.text.ascii_lower_str(s)
+        if low.contains("%2f") || low.contains("%5c") || low == "%2e" || low == "%2e%2e" || low == ".%2e" || low == "%2e." { return false }
+    }
+    true
 }
 
 /// Asks GitHub and reads the answer.
@@ -382,10 +405,15 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
 /// else's images through its own proxy.
 pub fn is_github_picture(url: str) -> bool {
     if !url.starts_with("https://") { return false }
-    let host = url[8..url.len()].clone()
+    let rest = url[8..url.len()].clone()
     let end: u64 = 0
-    while end < host.len() && host.byte(end) != '/' { end += 1 }
-    let name = host[0..end].clone()
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == '/' || b == '?' || b == '#' { break }
+        if b == '@' || b == ':' || b == '\\' { return false }
+        end += 1
+    }
+    let name = std.text.ascii_lower_str(rest[0..end].clone())
     name == "github.com" || name.ends_with(".githubusercontent.com") || name == "github.githubassets.com" || name == "opengraph.githubassets.com"
 }
 

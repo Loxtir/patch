@@ -123,6 +123,8 @@ test "a file's images are found in its repository" {
     // Addresses on github.com without the site.
     assert image_in("", "docs", "/a/b/raw/main/x.png") == "$api/x.png?ref=main"
     assert image_in("feat/x", "", "/A/B/raw/feat/x/i/x.png?raw=true") == "$api/i/x.png?ref=feat/x"
+    assert image_in("preview/mvp", "", "https://github.com/a/b/raw/preview/mvp/assets/icon.svg") == "$api/assets/icon.svg?ref=preview/mvp"
+    assert image_in("", "docs", "%2e%2e/assets%2ficon.svg") == "$api/assets/icon.svg"
     assert image_in("", "", "/a/b/raw/HEAD/x.png") == "$api/x.png"
 }
 
@@ -158,6 +160,11 @@ test "images are asked for by where they are" {
     assert asked("https://api.github.com/repos/a/b/contents/x.svg?ref=dev") == "repos/a/b/contents/x.svg?ref=dev application/vnd.github.raw"
     assert asked("https://avatars.githubusercontent.com/u/1") == "https://avatars.githubusercontent.com/u/1 "
     assert asked("https://api.github.com/user") == "nothing"
+    assert asked("https://api.github.com/repos/a/b/issues?x=/contents/y") == "nothing"
+    assert asked("https://api.github.com/repos/a/b/contents/x.svg?ref=dev&extra=1") == "nothing"
+    assert asked("https://api.github.com/repos/a/b/contents/../secret") == "nothing"
+    assert asked("https://evil.com@github.com/a.png") == "nothing"
+    assert asked("https://evil.com?.githubusercontent.com") == "nothing"
     assert asked("assets/icon.svg") == "nothing"
     assert patch.raw_on_api("https://github.com/a/b/raw/main/i/x.png") is .Some("https://api.github.com/repos/a/b/contents/i/x.png?ref=main")
     assert patch.raw_on_api("https://github.com/a/b/blob/main/x.png") is .None

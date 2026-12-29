@@ -31,12 +31,16 @@ pub struct SvgText {
 
 /// More pieces than this aren't a label but a whole poster.
 priv const MOST_TEXTS: u64 = 500
+priv const MOST_SVG_BYTES: u64 = 2_000_000
+priv const MOST_TEXT_BYTES: u64 = 32_768
+priv const MOST_DEPTH: u64 = 64
 
 /// How text looks at some depth of the drawing.
 @derive(Copy)
 priv struct Brush {
     tf: svg.Transform
     fill: u32 = 0
+    color_alpha: f64 = 1.0
     fill_alpha: f64 = 1.0
     filled: bool = true
     color: u32 = 0
@@ -57,24 +61,29 @@ priv struct Pencil { x: f64 = 0.0, y: f64 = 0.0, dx: f64 = 0.0, length: f64 = 0.
 /// Every piece of text in a drawing whose size and `viewBox` are `port`'s.
 pub fn read_texts(data: [u8], port: svg.Viewport) -> Vec<SvgText> {
     let out: Vec<SvgText> = []
+    if data.len() > MOST_SVG_BYTES { return out }
     if !std.text.from_utf8_lossy(data).contains("<text") { return out }
     let scan = xml.Scanner.new()
     scan.push(data)
     scan.finish()
     let open: Vec<Brush> = [Brush { tf: svg.tf_identity() }]
     let at = Pencil {}
-    while out.len() < MOST_TEXTS {
+    let total_bytes: u64 = 0
+    while out.len() < MOST_TEXTS && total_bytes < MOST_TEXT_BYTES {
         // A broken end leaves what came before it, as it does for the shapes.
         let step = scan.next() catch { _ => break }
         let .Token { token } = step else { break }
         match token.kind {
             .StartTag | .EmptyTag => {
                 let brush = read_tag(token, scan.buffer(), open[open.len() - 1], port, open.len() == 1, mut at)
-                if token.kind is .StartTag { open.push(brush) }
+                if token.kind is .StartTag {
+                    if open.len() >= MOST_DEPTH { break }
+                    open.push(brush)
+                }
             }
             .EndTag => { if open.len() > 1 { let _ = try open.pop() } }
-            .Text => put_text(mut out, mut at, open[open.len() - 1], xml.decode(token.content(scan.buffer())))
-            .Cdata => put_text(mut out, mut at, open[open.len() - 1], std.text.from_utf8_lossy(token.content(scan.buffer())))
+            .Text => put_text(mut out, mut total_bytes, mut at, open[open.len() - 1], xml.decode(token.content(scan.buffer())))
+            .Cdata => put_text(mut out, mut total_bytes, mut at, open[open.len() - 1], std.text.from_utf8_lossy(token.content(scan.buffer())))
             _ => {}
         }
     }
@@ -141,8 +150,8 @@ priv fn paint(mut b: Brush, outer: Brush, key: str, raw: str) {
         "fill" => {
             match svg.parse_paint(std.bytes.of_str(v), svg.Span { start: 0, end: v.len() }) {
                 .Some(.None) => b.filled = false
-                .Some(.Color(c)) => { b.fill = hex_of(c); b.filled = c.a > 0 }
-                .Some(.CurrentColor) => { b.fill = b.color; b.filled = true }
+                .Some(.Color(c)) => { b.fill = hex_of(c); b.color_alpha = c.a.to_f64() / 255.0; b.filled = c.a > 0 }
+                .Some(.CurrentColor) => { b.fill = b.color; b.color_alpha = 1.0; b.filled = true }
                 _ => {}
             }
         }
@@ -189,7 +198,7 @@ priv fn length(s: str, em: f64, whole: f64) -> Option<f64> {
 }
 
 /// Writes a run of characters where the pencil is.
-priv fn put_text(mut out: Vec<SvgText>, mut at: Pencil, b: Brush, raw: str) {
+priv fn put_text(mut out: Vec<SvgText>, mut total_bytes: u64, mut at: Pencil, b: Brush, raw: str) {
     if !b.in_text || b.hidden { return }
     // White space runs are one space, and none where a line starts.
     let words = [w.clone() for w in raw.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") if !w.is_empty()]
@@ -201,8 +210,10 @@ priv fn put_text(mut out: Vec<SvgText>, mut at: Pencil, b: Brush, raw: str) {
     let (sx, sy) = (b.tf.a, b.tf.d)
     // Text can't be turned or mirrored here, and straight it would be in the wrong place.
     let is_turned = std.f64.abs(b.tf.b) > sx * 0.01 || std.f64.abs(b.tf.c) > sy * 0.01
-    let alpha = b.alpha * b.fill_alpha
+    let alpha = b.alpha * b.fill_alpha * b.color_alpha
     if !(sx > 0.0 && sy > 0.0) || is_turned || !b.filled || !(b.size > 0.0) || alpha < 0.01 { return }
+    if total_bytes + text.len() > MOST_TEXT_BYTES { return }
+    total_bytes += text.len()
     let p = b.tf.apply(at.x + at.dx, at.y)
     out.push(SvgText {
         text, x: (if at.fresh { p.x } else { at.dx * sx }).to_f32(), y: (p.y + b.drop * b.size * sy).to_f32(), anchor: b.anchor, joins: !at.fresh,

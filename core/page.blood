@@ -101,11 +101,13 @@ pub fn path_from(dir: str, href: str) -> str {
     let bare = without_query(href)
     let start = if bare.starts_with("/") || dir.is_empty() { "" } else { dir.clone() }
     let parts: Vec<str> = [p.clone() for p in start.split("/") if !p.is_empty()]
-    for p in bare.split("/") {
-        match p {
-            "" | "." => {}
-            ".." => { if parts.len() > 0 { parts.truncate(parts.len() - 1) } }
-            _ => parts.push(decoded(p))
+    for raw in bare.split("/") {
+        for p in decoded(raw).split("/") {
+            match p {
+                "" | "." => {}
+                ".." => { if parts.len() > 0 { parts.truncate(parts.len() - 1) } }
+                _ => parts.push(p.clone())
+            }
         }
     }
     std.text.join(parts, "/")

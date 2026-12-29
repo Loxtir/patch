@@ -81,15 +81,16 @@ pub fn decode(bytes: [u8]) -> Option<Art> {
             rh = std.num.max(h * MOST.to_u64() / big, 1)
         }
         let s = svg.render(bytes, rw, rh) catch { _ => return .None }
-        let art = Art { w: w.to_u32(), h: h.to_u32(), pw: s.width.to_u32(), ph: s.height.to_u32(), rgba: s.pixels, texts: read_texts(bytes, port) }
+        let rport = svg.probe_svg_viewport(bytes, s.width, s.height) catch { _ => port }
+        let art = Art { w: w.to_u32(), h: h.to_u32(), pw: s.width.to_u32(), ph: s.height.to_u32(), rgba: s.pixels, texts: read_texts(bytes, rport) }
         // A `viewBox` of another shape than the picture leaves room on two sides, so this can be
         // more than the `viewBox` itself.
-        let tf = port.root_tf
+        let tf = rport.root_tf
         if tf.a > 0.0 && tf.d > 0.0 {
             art.vb_x = (0.0 - tf.e / tf.a).to_f32()
             art.vb_y = (0.0 - tf.f / tf.d).to_f32()
-            art.vb_w = (w.to_f64() / tf.a).to_f32()
-            art.vb_h = (h.to_f64() / tf.d).to_f32()
+            art.vb_w = (s.width.to_f64() / tf.a).to_f32()
+            art.vb_h = (s.height.to_f64() / tf.d).to_f32()
         } else { art.texts = [] }
         return .Some(art)
     }
