@@ -1,0 +1,289 @@
+namespace patch_gui.press_tests
+
+const NOW: i64 = 1_800_000_000
+
+layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+/// One of every kind of control. `did` is what they sent.
+struct Board { did: Vec<patch_gui.Do> = [], asked: u64 = 0, draws: u64 = 0 }
+
+fn board(s: Board, mut v: ui.View<patch_gui.Do>) {
+    provide { NoPictures } {
+        let l = patch_gui.Look.of(true, NOW)
+        let plain = v.style(ui.Style {})
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            patch_gui.button(mut v, l, "theme", .None, "Theme", .None, .Plain, .Plain { act: .Theme })
+            patch_gui.button(mut v, l, "raw", .None, "Raw", .None, .Small, .Link { to: .Web { url: "https://github.com/a/b/raw/x" } })
+            patch_gui.round_button(mut v, l, "round", .Code, true, .Link { to: .Page { page: .Code { repo: repo(), rev: "", path: "" } } })
+            patch_gui.round_button(mut v, l, "off", .Code, false, .Link { to: .Page { page: .Code { repo: repo(), rev: "", path: "" } } })
+            patch_gui.link(mut v, "words", "a title", ui.Font.sized(14.0, 0), l.fg, l.accent, .Hug, .Both { act: .Shut, url: "https://github.com/words" })
+            patch_gui.link(mut v, "emoji", "ship 🚀 it", ui.Font.sized(14.0, 0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/emoji" })
+            v.rect("rect", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0) })
+            patch_gui.on_link_fn(mut v, .Refresh) { "https://github.com/${"re"}ct" }
+            v.rect("nowhere", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0) })
+            patch_gui.on_link(mut v, .Web { url: "" })
+            v.rect("half", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0) })
+            patch_gui.on_link(mut v, .Both { act: .Tick, url: "" })
+            v.rect("late", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0) })
+            patch_gui.on_link_fn(mut v, .Tick) { "" }
+            // A folder of the file tree: a link with a button in it.
+            v.row("folder", ui.Box { w: .Fixed(200.0), h: .Fixed(32.0), gap: 6.0 }) { mut v =>
+                v.text_box("arrow", ">", .Fixed(20.0), .Fixed(20.0), plain)
+                patch_gui.on_act(mut v, .Flip { key: "src" })
+                v.text_box("name", "src", .Fixed(100.0), .Fixed(20.0), plain)
+            }
+            patch_gui.on_link(mut v, .Page { page: .Code { repo: repo(), rev: "", path: "src" } })
+            v.rect("empty", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0) })
+        }
+    }
+}
+
+fn board_on(mut s: Board, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { s.did.push(move act); c }
+
+/// A window that isn't there, showing `S`.
+struct Desk<S> { state: S, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell }
+
+fn open_board() -> Desk<Board> {
+    let d = Desk<Board> { state: Board {}, w: ui.Scene.open<patch_gui.Do>(128, 600.0, 700.0), sh: ui.FakeShell {} }
+    d.show()
+    d
+}
+
+fn Desk.show(mut d: Desk<Board>) {
+    let _ = d.w.step_with(d.state, mut d.sh, ui.OutlineText {}, board)
+    d.sh.set_cursor(patch_gui.cursor_on(d.w))
+}
+
+/// One input with a mouse button, as the window would hand it on.
+fn Desk.put(mut d: Desk<Board>, ev: ui.Input, button: ui.Button) {
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button, time_ns: 1 })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { board(d.state, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut d.w)
+                ui.dispatch_enqueue(mut d.w, board_on(mut d.state, move msg, move sink))
+                pump = drv.after_on(mut d.w)
+            }
+        }
+    }
+    d.show()
+}
+
+fn spot(d: Desk<Board>, names: Vec<str>) -> (f32, f32) needs { std.r#test.Asserts } {
+    let id = ui.key("root")
+    for n in names { id = id.child(n) }
+    let at = d.w.rect_of(id)
+    assert at is .Some(_)
+    let r = at ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn cursor(mut d: Desk<Board>, names: Vec<str>) -> ui.PointerCursor needs { std.r#test.Asserts } {
+    let (x, y) = spot(d, names)
+    d.put(.Move { x, y }, .Left)
+    d.sh.cursor
+}
+
+/// Clicks something and says what that did.
+fn click(mut d: Desk<Board>, names: Vec<str>, button: ui.Button) -> Vec<patch_gui.Do> needs { std.r#test.Asserts } {
+    let (x, y) = spot(d, names)
+    d.put(.Move { x, y }, .Left)
+    d.put(.Down { x, y }, button)
+    d.put(.Up { x, y }, button)
+    std.mem.take(mut d.state.did)
+}
+
+fn web(url: str) -> Vec<patch_gui.Do> { [.Browse { url: url.clone() }] }
+
+test "links show the hand, and nothing else does" {
+    let d = open_board()
+    for name in ["raw", "round", "words", "emoji", "rect", "folder"] { assert cursor(mut d, [name.clone()]) == .Pointer }
+    for name in ["theme", "off", "nowhere", "half", "empty"] { assert cursor(mut d, [name.clone()]) == .Default }
+    // Only Linux draws the emoji of a line apart from its words.
+    if std.os.target() is .Linux { for part in ["t0", "e1"] { assert cursor(mut d, ["emoji", part.clone()]) == .Pointer } }
+    d.put(.Move { x: 590.0, y: 690.0 }, .Left)
+    assert d.sh.cursor == .Default
+}
+
+test "a button in a link keeps its own pointer and clicks" {
+    let d = open_board()
+    assert cursor(mut d, ["folder", "name"]) == .Pointer
+    assert cursor(mut d, ["folder", "arrow"]) == .Default
+    assert cursor(mut d, ["folder", "name"]) == .Pointer
+    assert click(mut d, ["folder", "arrow"], .Left) == [patch_gui.Do.Flip { key: "src" }]
+    assert click(mut d, ["folder", "arrow"], .Middle).len() == 0
+    assert click(mut d, ["folder", "name"], .Left) == [patch_gui.Do.Go { page: .Code { repo: repo(), rev: "", path: "src" } }]
+    assert click(mut d, ["folder", "name"], .Middle) == web("https://github.com/a/b/tree/HEAD/src")
+}
+
+test "the left button does what a link does here, the middle one opens its address" {
+    let d = open_board()
+    assert click(mut d, ["raw"], .Left) == web("https://github.com/a/b/raw/x")
+    assert click(mut d, ["raw"], .Middle) == web("https://github.com/a/b/raw/x")
+    assert click(mut d, ["round"], .Left) == [patch_gui.Do.Go { page: .Code { repo: repo(), rev: "", path: "" } }]
+    assert click(mut d, ["round"], .Middle) == web("https://github.com/a/b")
+    assert click(mut d, ["words"], .Left) == [patch_gui.Do.Shut]
+    assert click(mut d, ["words"], .Middle) == web("https://github.com/words")
+    assert click(mut d, ["emoji"], .Middle) == web("https://github.com/emoji")
+    // An address from a function.
+    assert click(mut d, ["rect"], .Left) == [patch_gui.Do.Refresh]
+    assert click(mut d, ["rect"], .Middle) == web("https://github.com/rect")
+    assert click(mut d, ["rect"], .Right).len() == 0
+}
+
+test "the middle button does nothing without an address" {
+    let d = open_board()
+    assert click(mut d, ["theme"], .Left) == [patch_gui.Do.Theme]
+    for name in ["theme", "off", "nowhere", "half", "late", "empty"] { assert click(mut d, [name.clone()], .Middle).len() == 0 }
+    assert click(mut d, ["nowhere"], .Left).len() == 0
+    assert click(mut d, ["half"], .Left) == [patch_gui.Do.Tick]
+}
+
+test "letting go somewhere else opens nothing" {
+    let d = open_board()
+    let (x, y) = spot(d, ["raw"])
+    d.put(.Move { x, y }, .Left)
+    d.put(.Down { x, y }, .Middle)
+    d.put(.Up { x: 590.0, y: 690.0 }, .Middle)
+    assert d.state.did.len() == 0
+    assert click(mut d, ["raw"], .Middle) == web("https://github.com/a/b/raw/x")
+}
+
+test "the draws that find a click's handler leave the pointer alone" {
+    let d = open_board()
+    for button in [ui.Button.Left, .Middle, .Right] {
+        for name in ["raw", "theme", "words"] { let _ = click(mut d, [name.clone()], button) }
+        assert cursor(mut d, ["emoji"]) == .Pointer
+        // Straight after the press, before anything is drawn again.
+        let (x, y) = spot(d, ["raw"])
+        d.put(.Move { x, y }, .Left)
+        d.put(.Down { x, y }, button)
+        assert patch_gui.cursor_on(d.w) == .Pointer
+        d.put(.Up { x, y }, button)
+        assert patch_gui.cursor_on(d.w) == .Pointer
+        d.state.did.clear()
+        assert cursor(mut d, ["theme"]) == .Default
+    }
+}
+
+fn mona() -> patch.Actor { patch.Actor { login: "mona", avatar: "" } }
+
+fn commit(sha: str) -> patch.Commit {
+    patch.Commit { sha: sha.clone(), title: "Fix `it`", body: "", author: mona(), at: NOW - 60, check: .Passed, parents: ["0123456789"] }
+}
+
+fn check(name: str, run: u64, url: str) -> patch.CheckRun {
+    patch.CheckRun { name: name.clone(), group: "ci", check: .Passed, about: "", started: 0, ended: 0, run, job: run, url: url.clone() }
+}
+
+fn about() -> patch.RepoInfo {
+    patch.RepoInfo {
+        id: repo(), owner_avatar: "", about: "Words", homepage: "https://example.com", is_private: false, is_archived: false, is_fork: true, is_template: false,
+        parent: "c/d", stars: 1, forks: 2, watchers: 3, issues: 4, pulls: 5, license: "MIT", branch: "main", topics: ["c++"], languages: [], releases: 2,
+        latest: .Some(patch.ReleaseBrief { name: "One", tag: "v1", at: NOW }), branches: 2, tags: 2, packages: 1, deployments: 1, conduct: "Yes",
+        security: "https://github.com/a/b/security/policy", contributing: "https://github.com/a/b/blob/main/CONTRIBUTING.md", starred: false, watching: false,
+    }
+}
+
+/// The answers the screens below are drawn from.
+fn answer(q: patch.Query) -> Option<patch.Answer> {
+    .Some(match q {
+        .Repo { .. } => .Repo { info: about() }
+        .Dir { .. } => .Dir { entries: [patch.TreeEntry { name: "src", path: "src", kind: .Dir, size: 0 }, patch.TreeEntry { name: "x.rs", path: "x.rs", kind: .File, size: 1 }] }
+        .Latest { .. } => .Latest { newest: .Some(commit("abcdef0123")), all: 9, each: [.Some(commit("abcdef0123")), .None] }
+        .Contributors { .. } => .People { people: [mona()], total: 20 }
+        .Paths { .. } => .Paths { paths: ["src/", "src/x.rs", "y.rs"], is_cut: false }
+        .Refs { .. } => .Refs { branches: ["main", "dev"], tags: ["v1"] }
+        .Commits { page, .. } => .Commits { commits: [commit("abcdef$page")], more: true }
+        .Commit { .. } => .Commit { commit: commit("abcdef0123"), files: [], additions: 0, deletions: 0 }
+        .Tickets { .. } => .Tickets {
+            tickets: [patch.Ticket { number: 7, title: "Fix `it`", is_pull: true, state: .Open, author: mona(), created: NOW, closed: 0, labels: [], assignees: [], comments: 1, milestone: "", check: .None, review: "", linked: 0 }],
+            total: 60, open: 60, closed: 1,
+        }
+        .Workflows { .. } => .Workflows { workflows: [patch.Workflow { id: 5, name: "CI", path: ".github/workflows/ci.yml", is_on: true }] }
+        .Runs { .. } => .Runs {
+            runs: [patch.Run { id: 8, number: 1, attempt: 1, title: "Run", workflow: "CI", workflow_id: 5, file: ".github/workflows/ci.yml", event: "push", check: .Passed, branch: "main", sha: "abc", actor: mona(), created: NOW, started: NOW, updated: NOW, pull: 0 }],
+            total: 60,
+        }
+        .Thread { .. } => .Thread { thread: patch.Thread {
+            number: 7, title: "Fix it", state: .Open, opening: patch.Comment { by: mona(), role: "", at: NOW, body: patch.Doc.from_html("<p>Hello</p>"), reactions: [] }, labels: [], assignees: [mona()], milestone: "", milestone_done: 0,
+            participants: [mona()], participant_count: 1, comments: 1, linked: [patch.Linked { number: 3, title: "Broken", state: .Open, is_pull: false }],
+            pull: .Some(patch.Pull { head: "fix", base: "main", head_owner: "a", additions: 1, deletions: 1, files: 1, commits: 1, check: .Passed, merged_by: "", merged_at: 0, decision: "", mergeable: "MERGEABLE", reviewers: [] }),
+            events: [.Commit { commit: commit("abcdef0123") }], more: "",
+        } }
+        .PullChecks { .. } => .Checks { checks: [check("build", 8, ""), check("site", 0, "https://example.com/1"), check("odd", 0, "")] }
+        _ => return .None
+    })
+}
+
+/// The app at a page, with its answers.
+fn at(page: patch.Page, menu: patch_gui.Menu) -> patch_gui.App {
+    let a = patch_gui.App.new(page, true, NOW)
+    if menu != .None { a.act(.Pop { menu }) }
+    // Some answers lead to more questions.
+    for _ in 0..4 { for q in a.store.take_jobs() { if answer(q) is .Some(x) { a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } } }
+    // Laying a document out takes a window, so the opening comment is given one with a link in it.
+    a.laid.insert("c0", patch_gui.Laid { w: 200.0, h: 40.0, marks: [.Link { x: 0.0, y: 0.0, w: 50.0, h: 20.0, to: "#3" }, .Link { x: 0.0, y: 20.0, w: 50.0, h: 20.0, to: "#usage" }], has_images: false })
+    a
+}
+
+/// A page, drawn.
+fn show(page: patch.Page, menu: patch_gui.Menu) -> ui.View<patch_gui.Do> {
+    let a = at(page, menu)
+    let v = ui.View.new<patch_gui.Do>(512, 1280.0, 3000.0)
+    v.begin()
+    provide { NoPictures } { patch_gui.draw(a, mut v) }
+    v.finish_build()
+    v
+}
+
+/// Whether node `ix` is a link.
+fn is_link(v: ui.View<patch_gui.Do>, ix: u64) -> bool {
+    for m in v.decl.marks { if m.node.to_u64() == ix && m.input_mask == patch_gui.link_mask().bits() { return true } }
+    false
+}
+
+test "on every screen, what goes somewhere is a link and the rest is not" {
+    let sha = patch.Page.Commit { repo: repo(), sha: "abcdef0123" }
+    let pages: Vec<(patch.Page, patch_gui.Menu, u64)> = [
+        (.Code { repo: repo(), rev: "", path: "" }, .None, 40), (.Code { repo: repo(), rev: "", path: "" }, .Clone, 40), (.Code { repo: repo(), rev: "", path: "" }, .Refs, 40),
+        (.File { repo: repo(), rev: "", path: "src/x.rs" }, .None, 12), (.Commits { repo: repo(), rev: "", path: "y.rs", page: 2 }, .None, 11), (sha, .None, 9),
+        (.Tickets { repo: repo(), pulls: true, search: "is:open", page: 2 }, .None, 13), (.Actions { repo: repo(), workflow: 5, page: 2 }, .None, 12),
+        (.Thread { repo: repo(), number: 7, tab: .Talk }, .None, 20), (.Thread { repo: repo(), number: 7, tab: .Checks }, .None, 15),
+    ]
+    for p in pages {
+        let v = show(p.0, p.1)
+        let links: u64 = 0
+        for ix in 0..v.decl.len() {
+            let .Some(at) = v.decl.msg[ix] else { continue }
+            let goes = v.msgs[at.to_u64()] is .Go { .. } | .Browse { .. } | .Follow { .. }
+            // The README's tab only shuts what is open, and still is a link.
+            if v.msgs[at.to_u64()] is .Shut { assert is_link(v, ix); continue }
+            assert is_link(v, ix) == goes
+            if goes { links += 1 }
+        }
+        // A few at least, so a page that didn't load doesn't pass.
+        assert links >= p.2
+    }
+}
+
+fn address(to: patch_gui.Link) -> str {
+    match to {
+        .Page { page } => page.url()
+        .Web { url } | .Both { url, .. } => url.clone()
+    }
+}
+
+test "the next page of a list has its own address" {
+    let a = at(.Commits { repo: repo(), rev: "", path: "", page: 2 }, .None)
+    assert address(patch_gui.commits_link(a, repo(), "", "", 3)) == "https://github.com/a/b/commits/HEAD?after=abcdef2+0"
+    // Nothing is known of the page before this one's.
+    assert address(patch_gui.commits_link(a, repo(), "", "", 1)) == "https://github.com/a/b/commits/HEAD"
+    assert address(patch_gui.runs_link(repo(), 0, "", 2)) == "https://github.com/a/b/actions?page=2"
+    assert address(patch_gui.runs_link(repo(), 5, ".github/workflows/ci.yml", 1)) == "https://github.com/a/b/actions/workflows/ci.yml"
+}

@@ -149,11 +149,11 @@ priv fn diff_file(a: App, l: Look, f: patch.FileDiff, spots: Vec<(u64, u64)>, y0
 
 priv fn file_head(l: Look, f: patch.FileDiff, shut: bool, mut v: ui.View<Do>) needs { Pictures } {
     v.row("head", ui.Box { h: .Fixed(HEAD - 1.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-        round_button(mut v, l, if shut { "Show file" } else { "Hide file" }, if shut { .ChevronRight } else { .ChevronDown }, true, .Flip { key: "file/${f.path}" })
+        round_button(mut v, l, if shut { "Show file" } else { "Hide file" }, if shut { .ChevronRight } else { .ChevronDown }, true, .Plain { act: .Flip { key: "file/${f.path}" } })
         let name = if f.status == .Renamed && !f.old_path.is_empty() { "${f.old_path} → ${f.path}" } else { f.path.clone() }
         // Text that hugs its box has the bottom of its underscores cut off, so this isn't `say`.
         line(mut v, "path", name, mono(12.0), l.fg, .Hug)
-        round_button(mut v, l, "Copy path", .Copy, true, .Copy { text: f.path.clone() })
+        round_button(mut v, l, "Copy path", .Copy, true, .Plain { act: .Copy { text: f.path.clone() } })
         v.space()
         if f.status != .Modified { outline_pill(mut v, "st", match f.status { .Added => "Added", .Removed => "Deleted", .Renamed => "Renamed", .Modified => "" }, l.muted, l.border) }
         stat(l, f.additions, f.deletions, true, mut v)
@@ -283,14 +283,14 @@ pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) 
             let n = patch.plural(t.comments.len(), "comment", "comments")
             say(mut v, if t.is_resolved { if open { "Resolved. Hide" } else { "Resolved conversation, $n" } } else if open { "Hide conversation" } else { "Conversation, $n" }, regular(12.0), l.muted)
         }
-        v.on_click(.Flip { key: "talk/$i" })
+        on_act(mut v, .Flip { key: "talk/$i" })
     }
 }
 
 /// The picture, name and time on top of a comment.
 pub fn who_said(l: Look, c: patch.Comment, mut v: ui.View<Do>) needs { Pictures } {
     avatar(mut v, l, "p", c.by, 24.0)
-    link(mut v, "n", c.by.login, bold(14.0), l.fg, l.accent, .Hug, .Browse { url: "https://github.com/${c.by.login}" })
+    link(mut v, "n", c.by.login, bold(14.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${c.by.login}" })
     say(mut v, patch.when(c.at, l.now), regular(14.0), l.muted)
     v.space()
     if !c.role.is_empty() { outline_pill(mut v, "role", c.role, l.muted, l.border) }
@@ -326,7 +326,7 @@ pub fn diff_tree(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
                     icon(mut v, sign, 16.0, ink)
                 }
             }
-            v.on_click(if x.is_dir { Do.Flip { key: "dtree/${x.path}" } } else { Do.Jump { path: x.path.clone() } })
+            on_act(mut v, if x.is_dir { Do.Flip { key: "dtree/${x.path}" } } else { Do.Jump { path: x.path.clone() } })
         }
     }
 }
