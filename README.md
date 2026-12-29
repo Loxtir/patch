@@ -14,3 +14,15 @@ scripts/install-hooks.sh
 ```
 
 CI checks every commit message with the same hook.
+
+## Website
+
+[website/](website/) is deployed by [website.yml](.github/workflows/website.yml) with SST on Cloudflare Workers:
+
+| Branch | Address |
+| --- | --- |
+| `main` | [patch.smr.gg](https://patch.smr.gg) |
+| any other | `<alias>-patch.smr.gg`, removed when its PR is merged or the branch is deleted |
+
+`website/scripts/branch.mjs` maps a branch to its alias and SST stage. The workflow reads
+`CLOUDFLARE_DEFAULT_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` from GitHub repository secrets.

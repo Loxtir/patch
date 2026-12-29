@@ -1,0 +1,57 @@
+---
+import { HOST } from "../../scripts/branch.mjs"
+
+const host = process.env["SITE_HOST"] ?? HOST
+const real = host === HOST
+---
+
+<!doctype html>
+<html lang="en" data-commit={process.env["GITHUB_SHA"]}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Patch</title>
+    <meta name="description" content="Patch is coming soon." />
+    {!real && <meta name="robots" content="noindex" />}
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  </head>
+  <body>
+    <h1>Patch coming soon</h1>
+  </body>
+</html>
+
+<style is:global>
+  :root {
+    color-scheme: light dark;
+  }
+  * {
+    box-sizing: border-box;
+  }
+  html,
+  body {
+    height: 100%;
+    margin: 0;
+  }
+  body {
+    display: grid;
+    place-items: center;
+    background: #fff;
+    color: #000;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    body {
+      background: #000;
+      color: #fff;
+    }
+  }
+  h1 {
+    margin: 0;
+    padding: 1rem;
+    font-size: clamp(2.5rem, 12vw, 8rem);
+    font-weight: 600;
+    letter-spacing: -0.04em;
+    line-height: 1;
+    text-align: center;
+  }
+</style>
