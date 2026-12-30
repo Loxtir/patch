@@ -18,14 +18,43 @@ test "only the automatic theme follows the system" {
     }
 }
 
-test "macOS only has the key while it is dark" {
-    let gone = "2026-12-30 10:00:00.000 defaults[123:456] \nThe domain/default pair of (kCFPreferencesAnyApplication, AppleInterfaceStyle) does not exist\n"
-    assert patch_gui.mac_is_dark(.Code(0), "Dark\n", "") == .Some(true)
-    assert patch_gui.mac_is_dark(.Code(0), "dark", "") == .Some(true)
-    assert patch_gui.mac_is_dark(.Code(1), "", gone) == .Some(false)
-    assert patch_gui.mac_is_dark(.Code(1), "", "Could not connect to the preferences daemon") is .None
-    assert patch_gui.mac_is_dark(.Code(0), "", "") is .None
-    assert patch_gui.mac_is_dark(.Signal(9), "", gone) is .None
+/// Wraps a plist `<dict>` body with the standard macOS XML header and `<plist>` root.
+fn plist(body: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n$body\n</plist>\n"
+}
+
+test "macOS only has AppleInterfaceStyle in its top-level plist dict while it is dark" {
+    assert patch_gui.mac_plist_is_dark(plist("<dict><key>AppleInterfaceStyle</key><string>Dark</string></dict>")) == .Some(true)
+    assert patch_gui.mac_plist_is_dark(plist("<dict><key>AppleInterfaceStyle</key><string>  dark \n</string></dict>")) == .Some(true)
+    assert patch_gui.mac_plist_is_dark(plist("<dict><key>AppleInterfaceStyle</key><string>DARK</string></dict>")) == .Some(true)
+    assert patch_gui.mac_plist_is_dark(plist("<dict><key>AppleInterfaceStyle</key><string>Light</string></dict>")) == .Some(false)
+    assert patch_gui.mac_plist_is_dark(plist("<dict><key>AppleInterfaceStyle</key><string></string></dict>")) == .Some(false)
+    assert patch_gui.mac_plist_is_dark(plist("<dict><key>AppleInterfaceStyle</key><string/></dict>")) == .Some(false)
+    // Non-string values for AppleInterfaceStyle are treated as not dark.
+    assert patch_gui.mac_plist_is_dark(plist("<dict><key>AppleInterfaceStyle</key><integer>1</integer></dict>")) == .Some(false)
+    assert patch_gui.mac_plist_is_dark(plist("<dict><key>AppleInterfaceStyle</key><true/></dict>")) == .Some(false)
+    assert patch_gui.mac_plist_is_dark(plist("<dict><key>AppleInterfaceStyle</key><dict><key>AppleInterfaceStyle</key><string>Dark</string></dict></dict>")) == .Some(false)
+    // Real macOS Light mode: valid top-level dict without AppleInterfaceStyle.
+    assert patch_gui.mac_plist_is_dark(plist("<dict><key>AppleLanguages</key><array><string>en-US</string></array></dict>")) == .Some(false)
+    // Empty <dict/> inside <plist> is valid Light mode.
+    assert patch_gui.mac_plist_is_dark(plist("<dict/>")) == .Some(false)
+    // Nested <dict> containing AppleInterfaceStyle=Dark must not false-positive when top-level omits it.
+    let nested_only = plist("<dict><key>SomeApp</key><dict><key>AppleInterfaceStyle</key><string>Dark</string></dict><key>Other</key><string>Value</string></dict>")
+    assert patch_gui.mac_plist_is_dark(nested_only) == .Some(false)
+    // Nested <dict> before a top-level AppleInterfaceStyle=Dark must recover depth properly.
+    let nested_before = plist("<dict><key>SomeApp</key><dict><key>Inner</key><true/><key>AppleInterfaceStyle</key><string>Light</string></dict><key>AppleInterfaceStyle</key><string>Dark</string></dict>")
+    assert patch_gui.mac_plist_is_dark(nested_before) == .Some(true)
+    // Empty, garbage, non-plist XML, and truncated XML return None.
+    for bad in [
+        "",
+        "not xml at all",
+        "<root><dict><key>AppleInterfaceStyle</key><string>Dark</string></dict></root>",
+        "<plist version=\"1.0\"><array><string>Dark</string></array></plist>",
+        "<plist version=\"1.0\"><dict><key>Other</key>",
+        "<plist version=\"1.0\"/>",
+    ] {
+        assert patch_gui.mac_plist_is_dark(bad) is .None
+    }
 }
 
 /// What `reg` prints for the value.
