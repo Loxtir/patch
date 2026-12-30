@@ -38,16 +38,20 @@ param([switch]$Update, [switch]$Uninstall)
     $want = (Get-Content "$tmp\sums" | Where-Object { $_ -match "\s$([regex]::Escape($file))$" }) -replace '\s.*$', ''
     if (-not $want -or (Get-FileHash "$tmp\$file" -Algorithm SHA256).Hash -ne $want) { throw 'The download is damaged. Try again.' }
     Expand-Archive "$tmp\$file" "$tmp\new"
+    & "$tmp\new\patch-gui.exe" --version | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'This build does not run here.' }
 
     New-Item -ItemType Directory $dir -Force | Out-Null
-    foreach ($name in 'patch-gui.exe', 'patch-tui.exe') {
-      $at = Join-Path $dir $name
-      # Windows won't write over a program that is open, but it lets it be renamed.
-      Get-ChildItem $dir -Filter "$name.old-*" | Remove-Item -Force -ErrorAction SilentlyContinue
-      if (Test-Path $at) { Rename-Item $at "$name.old-$([guid]::NewGuid())" }
-      Move-Item "$tmp\new\$name" $at
-      Get-ChildItem $dir -Filter "$name.old-*" | Remove-Item -Force -ErrorAction SilentlyContinue
-    }
+    $name = 'patch-gui.exe'
+    $at = Join-Path $dir $name
+    # Windows won't write over a program that is open, but it lets it be renamed.
+    Get-ChildItem $dir -Filter "$name.old-*" | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (Test-Path $at) { Rename-Item $at "$name.old-$([guid]::NewGuid())" }
+    Move-Item "$tmp\new\$name" $at
+    Get-ChildItem $dir -Filter "$name.old-*" | Remove-Item -Force -ErrorAction SilentlyContinue
+    $legacy = Join-Path $dir 'patch-tui.exe'
+    if (Test-Path $legacy) { Rename-Item $legacy "patch-tui.exe.old-$([guid]::NewGuid())" -ErrorAction SilentlyContinue }
+    Get-ChildItem $dir -Filter 'patch-tui.exe.old-*' | Remove-Item -Force -ErrorAction SilentlyContinue
 
     $shell = New-Object -ComObject WScript.Shell
     $s = $shell.CreateShortcut($link)
@@ -60,7 +64,7 @@ param([switch]$Update, [switch]$Uninstall)
 
     Say "Patch $version is installed."
     Say '  Patch is in the Start menu'
-    Say '  patch-gui opens the window, patch-tui the terminal app'
+    Say '  patch-gui opens the window'
     if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
       Say ''
       Say 'Patch signs in through the GitHub CLI. Get it with: winget install GitHub.cli'

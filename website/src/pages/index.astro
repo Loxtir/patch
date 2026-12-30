@@ -17,14 +17,14 @@ const shots = [
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Patch</title>
-    <meta name="description" content="A GitHub client for your desktop and your terminal." />
+    <meta name="description" content="A GitHub client for your desktop." />
     {!real && <meta name="robots" content="noindex" />}
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   </head>
   <body>
     <main>
       <h1><img src="/icon.svg" alt="" width="56" height="56" />Patch</h1>
-      <p class="lead">A GitHub client for your desktop and your terminal.</p>
+      <p class="lead">A GitHub client for your desktop.</p>
 
       {
         version ? (
@@ -40,8 +40,8 @@ const shots = [
             ))}
             <p>
               Patch signs in through the <a href="https://cli.github.com">GitHub CLI</a>: install it and run{" "}
-              <code>gh auth login</code> once. Then open Patch from your apps, or run <code>patch-gui</code> or{" "}
-              <code>patch-tui</code>. It keeps itself up to date.
+              <code>gh auth login</code> once. Then open Patch from your apps, or run <code>patch-gui</code>. It keeps
+              itself up to date.
             </p>
           </>
         ) : (
@@ -57,7 +57,6 @@ const shots = [
           </picture>
         ))
       }
-      <img src="/shots/terminal.webp" alt="The same pull request in Patch's terminal app" width="1120" height="692" loading="lazy" />
 
       <footer>
         {version && <p>Version {version}, for macOS 15, 64-bit Windows, and Linux with glibc 2.39 (Ubuntu 24.04, Fedora 40) or newer.</p>}
@@ -171,7 +170,6 @@ const shots = [
     outline: 2px solid var(--link);
     outline-offset: 2px;
   }
-  main > img,
   picture img {
     display: block;
     width: 100%;

@@ -67,13 +67,16 @@ main() {
   [ -n "$want" ] && [ "$want" = "${have%% *}" ] || fail "the download is damaged. Try again."
   mkdir "$tmp/new"
   tar -xzf "$tmp/$file" -C "$tmp/new"
-  "$tmp/new/patch-tui" --version >/dev/null || fail "this build doesn't run here."
+  case "$kind" in
+    macos-*) "$tmp/new/Patch.app/Contents/MacOS/patch-gui" --version >/dev/null || fail "this build doesn't run here." ;;
+    linux-*) "$tmp/new/patch-gui" --version >/dev/null || fail "this build doesn't run here." ;;
+  esac
 
-  # Each program is put beside the old one, then takes its place in one step: a copy that is open
+  # The program is put beside the old one, then takes its place in one step: a copy that is open
   # keeps running.
   mkdir -p "$bin"
+  rm -f "$bin/patch-tui"
   put() { cp "$1" "$bin/.$2.new" && chmod 755 "$bin/.$2.new" && mv -f "$bin/.$2.new" "$bin/$2"; }
-  put "$tmp/new/patch-tui" patch-tui
   case "$kind" in
     macos-*)
       apps="$HOME/Applications"
@@ -105,14 +108,14 @@ DESKTOP
   if [ "$quiet" = 1 ]; then return; fi
   say "Patch $version is installed."
   case "$kind" in macos-*) say "  Patch.app is in ~/Applications" ;; *) say "  Patch is in your app menu" ;; esac
-  say "  patch-gui opens the window, patch-tui the terminal app"
+  say "  patch-gui opens the window"
   case ":$PATH:" in
     *":$bin:"*) ;;
     *)
       case "${SHELL##*/}" in zsh) rc="$HOME/.zshrc" ;; bash) rc="$HOME/.bashrc" ;; *) rc="$HOME/.profile" ;; esac
       line='export PATH="$HOME/.local/bin:$PATH"'
       grep -qsF "$line" "$rc" || printf '\n%s\n' "$line" >> "$rc"
-      say "  They are on your PATH in new terminals ($rc)"
+      say "  It is on your PATH in new terminals ($rc)"
       ;;
   esac
   if ! command -v gh >/dev/null 2>&1; then

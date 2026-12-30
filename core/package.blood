@@ -1,6 +1,6 @@
-/// `patch`: what the desktop and terminal apps share. Sign-in and requests (`GitHub`), the
-/// queries and their answers, the store that loads them in the background, and the document,
-/// diff and log models that both draw.
+/// `patch`: core logic for the desktop app. Sign-in and requests (`GitHub`), the queries and
+/// their answers, the store that loads them in the background, and the document, diff and log
+/// models.
 Package {
     name: "patch"
     version: "0.1.0"

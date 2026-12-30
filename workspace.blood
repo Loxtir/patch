@@ -1,6 +1,6 @@
-/// Patch: a GitHub client. `core` holds everything both front ends share; `gui` is the desktop
-/// app and `tui` the terminal one.
+/// Patch: a desktop GitHub client. `core` holds the GitHub client, store and models; `gui` is
+/// the desktop app.
 Workspace {
-    members: ["core", "gui", "tui"]
+    members: ["core", "gui"]
     toolchain: "0.0.26"
 }
