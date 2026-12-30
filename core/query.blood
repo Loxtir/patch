@@ -109,6 +109,17 @@ pub fn Query.key(q: Query) -> str {
     }
 }
 
+/// How long app-wide metadata (`Me` and `Repo`) stays fresh before revisiting or refocusing asks again.
+pub const APP_STALE_MS: u64 = 60_000
+
+/// How long an answer stays fresh before revisiting or refocusing asks again.
+pub fn Query.stale_time_ms(q: Query) -> u64 {
+    match q {
+        .Me | .Repo { .. } => APP_STALE_MS
+        _ => 0
+    }
+}
+
 priv const MARKDOWN: str = "application/vnd.github.html"
 priv const TICKETS_PER_PAGE: u64 = 25
 /// How many names one `Latest` asks about.

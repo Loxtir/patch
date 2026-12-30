@@ -1,0 +1,393 @@
+namespace patch.store_tests
+
+fn repo(name: str = "b") -> patch.RepoId { patch.RepoId { owner: "a", name: name.clone() } }
+
+fn me_answer(login: str) -> patch.Answer { .Me { me: patch.Actor { login: login.clone(), avatar: "" } } }
+
+fn repo_info(id: patch.RepoId, issues: u64) -> patch.RepoInfo {
+    patch.RepoInfo {
+        id: id.clone(), owner_avatar: "", about: "", homepage: "", is_private: false, is_archived: false, is_fork: false, is_template: false,
+        parent: "", stars: 0, forks: 0, watchers: 0, issues, pulls: 0, license: "", branch: "main", topics: [], languages: [], releases: 0,
+        latest: .None, branches: 1, tags: 0, packages: 0, deployments: 0, conduct: "", security: "", contributing: "", starred: false, watching: false,
+    }
+}
+
+fn dir_answer(name: str) -> patch.Answer {
+    .Dir { entries: [patch.TreeEntry { name: name.clone(), path: name.clone(), kind: .File, size: 1 }] }
+}
+
+fn tickets_answer(total: u64) -> patch.Answer { .Tickets { tickets: [], total, open: total, closed: 0 } }
+
+fn keys(qs: Vec<patch.Query>) -> Vec<str> { [q.key() for q in qs] }
+
+test "staleTime is 60s for Me and Repo, and 0ms for all other queries" {
+    let r = repo()
+    assert patch.Query.Me.stale_time_ms() == 60_000
+    assert patch.Query.Repo { repo: r.clone() }.stale_time_ms() == 60_000
+    assert patch.Query.MyRepos.stale_time_ms() == 0
+    assert patch.Query.Dir { repo: r.clone(), rev: "", path: "" }.stale_time_ms() == 0
+    assert patch.Query.Tickets { repo: r.clone(), pulls: false, search: patch.OPEN, page: 1 }.stale_time_ms() == 0
+    assert patch.Query.Thread { repo: r.clone(), number: 1 }.stale_time_ms() == 0
+    assert patch.Query.Runs { repo: r.clone(), workflow: 0, page: 1 }.stale_time_ms() == 0
+    assert patch.Query.Log { repo: r.clone(), job: 1 }.stale_time_ms() == 0
+}
+
+test "staleTime keeps Me and Repo fresh for 60s and refetches at >= 60s" {
+    let s = patch.Store.new()
+    let r = repo()
+    let q_me = patch.Query.Me
+    let q_repo = patch.Query.Repo { repo: r.clone() }
+    let q_dir = patch.Query.Dir { repo: r.clone(), rev: "", path: "" }
+
+    s.sync([q_me.clone(), q_repo.clone(), q_dir.clone()], 1, 1_000)
+    assert s.take_jobs().len() == 3
+    s.land(patch.Landed { key: q_me.key(), result: .Ok(me_answer("mona")) }, 1_050)
+    s.land(patch.Landed { key: q_repo.key(), result: .Ok(.Repo { info: repo_info(r, 1) }) }, 1_050)
+    s.land(patch.Landed { key: q_dir.key(), result: .Ok(dir_answer("v1")) }, 1_050)
+    assert s.flying == 0
+
+    // Revisit 59_999ms after fetch: Me and Repo are still fresh; Dir is stale (0ms) and refetches once.
+    s.sync([q_me.clone(), q_repo.clone(), q_dir.clone()], 2, 1_050 + 59_999)
+    assert keys(s.take_jobs()) == [q_dir.key()]
+    // Cached Dir stays visible while background refresh is in-flight.
+    assert s.dir(r, "", "") is .Some(entries) && entries[0].name == "v1"
+    s.land(patch.Landed { key: q_dir.key(), result: .Ok(dir_answer("v2")) }, 1_050 + 59_999)
+    assert s.dir(r, "", "") is .Some(entries) && entries[0].name == "v2"
+
+    // Revisit at exactly 60_000ms after Me/Repo fetched: all three refetch in the background.
+    s.sync([q_me.clone(), q_repo.clone(), q_dir.clone()], 3, 1_050 + 60_000)
+    assert keys(s.take_jobs()) == [q_me.key(), q_repo.key(), q_dir.key()]
+    assert s.flying == 3
+    // Old cached answers stay visible during background refresh.
+    assert s.look(q_me.clone()) is .Some(.Me { me }) && me.login == "mona"
+    assert s.repo(r) is .Some(info) && info.issues == 1
+}
+
+test "gcTime never evicts active entries, retains unused entries under 5 minutes, and evicts at >= 5 minutes" {
+    let s = patch.Store.new()
+    let r = repo()
+    let q_me = patch.Query.Me
+    let q_dir = patch.Query.Dir { repo: r.clone(), rev: "", path: "" }
+    let q_other = patch.Query.MyRepos
+
+    s.sync([q_me.clone(), q_dir.clone()], 1, 10_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q_me.key(), result: .Ok(me_answer("mona")) }, 10_000)
+    s.land(patch.Landed { key: q_dir.key(), result: .Ok(dir_answer("a.rs")) }, 10_000)
+    assert s.next_gc_ms() is .None
+
+    // Active entries are never GC'd even after 10 minutes.
+    s.sweep(10_000 + 600_000)
+    assert s.look(q_me.clone()) is .Some(_) && s.look(q_dir.clone()) is .Some(_)
+
+    // Navigate away so q_dir becomes unused at t = 20_000 while q_me stays active.
+    s.sync([q_me.clone(), q_other.clone()], 2, 20_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q_other.key(), result: .Ok(.Repos { repos: [] }) }, 20_000)
+    assert s.next_gc_ms() == .Some(20_000 + patch.GC_TIME_MS)
+
+    // 1ms before 5 minutes: q_dir is still cached.
+    s.sweep(20_000 + patch.GC_TIME_MS - 1)
+    assert s.look(q_dir.clone()) is .Some(_)
+
+    // At 5 minutes: q_dir is evicted, while active q_me and q_other remain.
+    s.sweep(20_000 + patch.GC_TIME_MS)
+    assert s.look(q_dir.clone()) is .None
+    assert s.look(q_me.clone()) is .Some(_) && s.look(q_other.clone()) is .Some(_)
+    assert s.next_gc_ms() is .None
+
+    // Revisiting after GC finds q_dir absent (loading skeleton) and fetches fresh.
+    s.sync([q_me.clone(), q_dir.clone()], 3, 20_000 + patch.GC_TIME_MS + 1)
+    assert s.look(q_dir.clone()) is .None && s.is_loading(q_dir.clone())
+    let jobs = keys(s.take_jobs())
+    assert jobs.contains(q_dir.key())
+}
+
+test "revisiting before gcTime clears unused_since and preserves cache" {
+    let s = patch.Store.new()
+    let r = repo()
+    let q_dir = patch.Query.Dir { repo: r.clone(), rev: "", path: "" }
+    let q_other = patch.Query.MyRepos
+
+    s.sync([q_dir.clone()], 1, 0)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q_dir.key(), result: .Ok(dir_answer("keep.rs")) }, 0)
+
+    // Leave at t = 1_000.
+    s.sync([q_other.clone()], 2, 1_000)
+    let _ = s.take_jobs()
+    // Return at t = 290_000 (< 1_000 + 300_000): still cached, reactivated!
+    s.sync([q_dir.clone()], 3, 290_000)
+    assert s.dir(r, "", "") is .Some(entries) && entries[0].name == "keep.rs"
+    assert s.take_jobs().len() == 1
+    s.land(patch.Landed { key: q_dir.key(), result: .Ok(dir_answer("fresh.rs")) }, 290_100)
+
+    // Sweeping way past original 301_000 does NOT evict active q_dir.
+    s.sweep(500_000)
+    assert s.dir(r, "", "") is .Some(entries) && entries[0].name == "fresh.rs"
+}
+
+test "SWR navigation is loop-free and revalidates follow-up queries once per visit" {
+    let s = patch.Store.new()
+    let r = repo()
+    let page = patch.Page.Code { repo: r.clone(), rev: "", path: "" }
+
+    // Visit 1: initial load.
+    s.sync(page.wants(s), 1, 0)
+    let first = s.take_jobs()
+    assert first.len() == 5
+    for q in first {
+        let ans: patch.Answer = match q {
+            .Me => me_answer("mona")
+            .Repo { .. } => .Repo { info: repo_info(r, 1) }
+            .Dir { .. } => dir_answer("a.rs")
+            .Readme { .. } => .Page { doc: patch.Doc.empty() }
+            _ => .People { people: [], total: 0 }
+        }
+        s.land(patch.Landed { key: q.key(), result: .Ok(ans) }, 10)
+        // Re-syncing in the same epoch after each response lands discovers Latest once and never loops.
+        s.sync(page.wants(s), 1, 10)
+    }
+    let follow = s.take_jobs()
+    assert follow.len() == 1 && follow[0] is .Latest { .. }
+    s.land(patch.Landed { key: follow[0].key(), result: .Ok(.Latest { newest: .None, all: 1, each: [.None] }) }, 20)
+    s.sync(page.wants(s), 1, 20)
+    assert s.take_jobs().len() == 0
+
+    // Visit 2 (revisit 5s later): Me & Repo fresh; Dir, Readme, Contributors, Latest revalidate ONCE.
+    s.sync(page.wants(s), 2, 5_000)
+    let refresh_jobs = s.take_jobs()
+    assert refresh_jobs.len() == 4
+    // Landing all refreshed responses and re-syncing at epoch 2 triggers ZERO additional fetches.
+    for q in refresh_jobs {
+        let ans: patch.Answer = match q {
+            .Dir { .. } => dir_answer("b.rs")
+            .Readme { .. } => .Page { doc: patch.Doc.empty() }
+            .Latest { .. } => .Latest { newest: .None, all: 2, each: [.None] }
+            _ => .People { people: [], total: 1 }
+        }
+        s.land(patch.Landed { key: q.key(), result: .Ok(ans) }, 5_050)
+        s.sync(page.wants(s), 2, 5_050)
+        assert s.take_jobs().len() == 0
+    }
+    assert s.dir(r, "", "") is .Some(entries) && entries[0].name == "b.rs"
+}
+
+test "failed background refresh preserves cached data and does not loop" {
+    let s = patch.Store.new()
+    let q = patch.Query.MyRepos
+    s.sync([q.clone()], 1, 0)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Repos { repos: [] }) }, 10)
+
+    // Revisit at epoch 2: cached answer stays visible while background refresh fails permanently.
+    s.sync([q.clone()], 2, 1_000)
+    assert s.take_jobs().len() == 1
+    s.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }, 1_050)
+    assert s.look(q.clone()) is .Some(.Repos { .. })
+    assert s.error(q.clone()) is .None
+    // Re-syncing in epoch 2 must not refetch.
+    s.sync([q.clone()], 2, 1_060)
+    assert s.take_jobs().len() == 0
+}
+
+test "duplicate in-flight and retrying queries are deduplicated" {
+    let s = patch.Store.new()
+    let q = patch.Query.MyRepos
+    s.sync([q.clone(), q.clone()], 1, 0)
+    assert s.take_jobs().len() == 1 && s.flying == 1
+
+    // Even bumping epoch while in-flight deduplicates.
+    s.sync([q.clone()], 2, 100)
+    assert s.take_jobs().len() == 0 && s.flying == 1
+
+    // Transient error schedules retry #1 at t = 1_200.
+    s.land(patch.Landed { key: q.key(), result: .Err(.Offline) }, 200)
+    assert s.flying == 0 && s.is_loading(q.clone()) && s.next_retry_ms() == .Some(1_200)
+
+    // Syncing again (even at a new epoch) while waiting on retry deduplicates without resetting backoff.
+    s.sync([q.clone()], 3, 500)
+    assert s.take_jobs().len() == 0 && s.next_retry_ms() == .Some(1_200)
+}
+
+test "transient errors retry at 1s, 2s, 4s intervals and surface error only after 3rd retry fails" {
+    let s = patch.Store.new()
+    let q = patch.Query.MyRepos
+    let key = q.key()
+
+    s.sync([q.clone()], 1, 10_000)
+    assert s.take_jobs().len() == 1 && s.flying == 1
+
+    // Attempt 1 fails -> retry #1 scheduled for +1_000ms.
+    s.land(patch.Landed { key: key.clone(), result: .Err(.Offline) }, 10_000)
+    assert s.flying == 0 && s.is_loading(q.clone()) && s.error(q.clone()) is .None
+    assert s.next_retry_ms() == .Some(11_000)
+    s.tick(10_999)
+    assert s.take_jobs().len() == 0
+    s.tick(11_000)
+    assert keys(s.take_jobs()) == [key.clone()] && s.flying == 1
+
+    // Attempt 2 (retry #1) fails with HTTP 502 -> retry #2 scheduled for +2_000ms.
+    s.land(patch.Landed { key: key.clone(), result: .Err(patch.read_error("gh: Bad Gateway (HTTP 502)")) }, 11_050)
+    assert s.flying == 0 && s.is_loading(q.clone()) && s.error(q.clone()) is .None
+    assert s.next_retry_ms() == .Some(13_050)
+    s.tick(13_049)
+    assert s.take_jobs().len() == 0
+    s.tick(13_050)
+    assert keys(s.take_jobs()) == [key.clone()] && s.flying == 1
+
+    // Attempt 3 (retry #2) fails with HTTP 503 -> retry #3 scheduled for +4_000ms.
+    s.land(patch.Landed { key: key.clone(), result: .Err(patch.read_error("gh: Service Unavailable (HTTP 503)")) }, 13_100)
+    assert s.flying == 0 && s.is_loading(q.clone()) && s.error(q.clone()) is .None
+    assert s.next_retry_ms() == .Some(17_100)
+    s.tick(17_099)
+    assert s.take_jobs().len() == 0
+    s.tick(17_100)
+    assert keys(s.take_jobs()) == [key.clone()] && s.flying == 1
+
+    // Attempt 4 (retry #3) fails -> retries exhausted, error is now surfaced.
+    s.land(patch.Landed { key: key.clone(), result: .Err(patch.read_error("gh: Gateway Timeout (HTTP 504)")) }, 17_200)
+    assert s.flying == 0 && !s.is_loading(q.clone()) && s.next_retry_ms() is .None
+    assert s.error(q.clone()) is .Some(.Temporary { .. })
+    // Re-syncing in the same epoch does not restart retries.
+    s.sync([q.clone()], 1, 17_300)
+    assert s.take_jobs().len() == 0
+}
+
+test "a retry that succeeds clears retry state and caches the answer" {
+    let s = patch.Store.new()
+    let q = patch.Query.Me
+    s.sync([q.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q.key(), result: .Err(.Offline) }, 1_000)
+    assert s.next_retry_ms() == .Some(2_000)
+    s.tick(2_000)
+    assert s.take_jobs().len() == 1
+    s.land(patch.Landed { key: q.key(), result: .Ok(me_answer("mona")) }, 2_050)
+    assert s.look(q.clone()) is .Some(.Me { me }) && me.login == "mona"
+    assert s.error(q.clone()) is .None && !s.is_loading(q.clone()) && s.next_retry_ms() is .None && s.flying == 0
+}
+
+test "navigating away cancels pending retries cleanly" {
+    let s = patch.Store.new()
+    let q1 = patch.Query.Dir { repo: repo(), rev: "", path: "src" }
+    let q2 = patch.Query.MyRepos
+    s.sync([q1.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q1.key(), result: .Err(.Offline) }, 1_000)
+    assert s.next_retry_ms() == .Some(2_000)
+
+    // Navigate away before retry fires: pending retry is dropped immediately.
+    s.sync([q2.clone()], 2, 1_500)
+    let _ = s.take_jobs()
+    assert s.next_retry_ms() is .None && !s.is_loading(q1.clone())
+    s.tick(5_000)
+    assert s.take_jobs().len() == 0
+
+    // Returning later fetches fresh with a clean retry budget.
+    s.sync([q1.clone()], 3, 6_000)
+    assert keys(s.take_jobs()) == [q1.key()]
+}
+
+test "permanent errors never retry" {
+    let permanent = [
+        patch.ApiError.NoCli,
+        .SignedOut,
+        .NotFound,
+        .RateLimited,
+        .Refused { why: "Validation Failed (HTTP 422)" },
+        patch.read_error("gh: Forbidden (HTTP 403)"),
+        patch.read_error("gh: Bad Request (HTTP 400)"),
+        patch.read_error("gh: Gone (HTTP 410)"),
+        patch.read_error("gh: You have exceeded a secondary rate limit (HTTP 429)"),
+        patch.read_error("gh: You have triggered an abuse detection mechanism"),
+        patch.read_error("gh: Bad credentials (HTTP 401)"),
+        patch.read_error("gh: Not Found (HTTP 404)"),
+    ]
+    for e in permanent {
+        assert !e.is_transient()
+        let s = patch.Store.new()
+        let q = patch.Query.MyRepos
+        s.sync([q.clone()], 1, 0)
+        let _ = s.take_jobs()
+        s.land(patch.Landed { key: q.key(), result: .Err(e.clone()) }, 10)
+        assert s.next_retry_ms() is .None && !s.is_loading(q.clone()) && s.error(q.clone()) is .Some(_)
+    }
+    let transient_msgs = [
+        "gh: Internal Server Error (HTTP 500)",
+        "gh: Bad Gateway (HTTP 502)",
+        "gh: Service Unavailable (HTTP 503)",
+        "gh: Gateway Timeout (HTTP 504)",
+        "read tcp: connection reset by peer",
+        "write tcp: broken pipe",
+        "unexpected EOF",
+        "net/http: TLS handshake timeout",
+    ]
+    for msg in transient_msgs {
+        assert patch.read_error(msg).is_transient()
+    }
+}
+
+test "explicit refresh ignores staleTime, cancels pending retry, and keeps cached answers" {
+    let s = patch.Store.new()
+    let q_me = patch.Query.Me
+    let q_list = patch.Query.Tickets { repo: repo(), pulls: false, search: patch.OPEN, page: 1 }
+
+    s.sync([q_me.clone(), q_list.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q_me.key(), result: .Ok(me_answer("mona")) }, 1_050)
+    s.land(patch.Landed { key: q_list.key(), result: .Err(.Offline) }, 1_050)
+    assert s.next_retry_ms() == .Some(2_050)
+
+    // Explicit refresh 5s later: refreshes fresh Me AND immediately dispatches retrying q_list.
+    s.refresh([q_me.clone(), q_list.clone()], 2, 6_000)
+    assert s.next_retry_ms() is .None
+    assert keys(s.take_jobs()) == [q_me.key(), q_list.key()]
+    assert s.flying == 2
+    assert s.look(q_me.clone()) is .Some(.Me { me }) && me.login == "mona"
+}
+
+test "drop_issues cancels pending retries and invalidates Repo even within staleTime" {
+    let s = patch.Store.new()
+    let r = repo()
+    let q_repo = patch.Query.Repo { repo: r.clone() }
+    let q_list = patch.Query.Tickets { repo: r.clone(), pulls: false, search: patch.OPEN, page: 1 }
+
+    s.sync([q_repo.clone(), q_list.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q_repo.key(), result: .Ok(.Repo { info: repo_info(r, 5) }) }, 1_050)
+    s.land(patch.Landed { key: q_list.key(), result: .Err(.Offline) }, 1_050)
+    assert s.next_retry_ms() == .Some(2_050)
+
+    s.drop_issues(r)
+    assert s.next_retry_ms() is .None
+    assert s.look(q_list.clone()) is .None
+    // Old Repo answer remains visible on screen until refreshed.
+    assert s.repo(r) is .Some(info) && info.issues == 5
+
+    // Even 10ms later (well inside 60s staleTime) and at the same epoch, sync refetches both.
+    s.sync([q_repo.clone(), q_list.clone()], 1, 1_060)
+    assert keys(s.take_jobs()) == [q_repo.key(), q_list.key()]
+    s.land(patch.Landed { key: q_repo.key(), result: .Ok(.Repo { info: repo_info(r, 6) }) }, 1_100)
+    s.land(patch.Landed { key: q_list.key(), result: .Ok(tickets_answer(6)) }, 1_100)
+    assert s.repo(r) is .Some(info) && info.issues == 6
+}
+
+test "ROOM memory cap never evicts active or loading entries" {
+    let s = patch.Store.new()
+    let keep = patch.Query.Me
+    s.sync([keep.clone()], 1, 0)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: keep.key(), result: .Ok(me_answer("mona")) }, 0)
+
+    // Populate > 240 inactive answers while keeping `keep` active.
+    for i in 0..260 {
+        let q = patch.Query.FindRepos { text: "q$i" }
+        s.sync([keep.clone(), q.clone()], i + 2, (i + 1) * 10)
+        let _ = s.take_jobs()
+        s.land(patch.Landed { key: q.key(), result: .Ok(.Repos { repos: [] }) }, (i + 1) * 10)
+    }
+    assert s.look(keep.clone()) is .Some(.Me { .. })
+    // Earliest inactive entries were evicted under ROOM.
+    assert s.look(.FindRepos { text: "q0" }) is .None
+}

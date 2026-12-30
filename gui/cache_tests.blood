@@ -1,0 +1,206 @@
+namespace patch_gui.cache_tests
+
+const NOW: i64 = 1_800_000_000
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+fn me_answer(login: str) -> patch.Answer { .Me { me: patch.Actor { login: login.clone(), avatar: "" } } }
+
+fn repo_answer(issues: u64) -> patch.Answer {
+    .Repo { info: patch.RepoInfo {
+        id: repo(), owner_avatar: "", about: "", homepage: "", is_private: false, is_archived: false, is_fork: false, is_template: false,
+        parent: "", stars: 0, forks: 0, watchers: 0, issues, pulls: 0, license: "", branch: "main", topics: [], languages: [], releases: 0,
+        latest: .None, branches: 1, tags: 0, packages: 0, deployments: 0, conduct: "", security: "", contributing: "", starred: false, watching: false,
+    } }
+}
+
+fn dir_answer(name: str) -> patch.Answer {
+    .Dir { entries: [patch.TreeEntry { name: name.clone(), path: name.clone(), kind: .File, size: 1 }] }
+}
+
+fn keys(qs: Vec<patch.Query>) -> Vec<str> { [q.key() for q in qs] }
+
+fn finish_all(mut a: patch_gui.App, dir_name: str, issues: u64) {
+    for _ in 0..4 {
+        let jobs = a.store.take_jobs()
+        if jobs.len() == 0 { break }
+        for q in jobs {
+            let ans: patch.Answer = match q {
+                .Me => me_answer("mona")
+                .Repo { .. } => repo_answer(issues)
+                .Dir { .. } => dir_answer(dir_name)
+                .Readme { .. } => .Page { doc: patch.Doc.empty() }
+                .Contributors { .. } => .People { people: [], total: 1 }
+                .Latest { .. } => .Latest { newest: .None, all: 1, each: [.None] }
+                .MyRepos => .Repos { repos: [] }
+                _ => .Repos { repos: [] }
+            }
+            a.land(patch.Landed { key: q.key(), result: .Ok(ans) })
+        }
+    }
+}
+
+test "window focus refetches only on false -> true transitions and respects staleTime and cooldown" {
+    let a = patch_gui.App.new_at(.Code { repo: repo(), rev: "", path: "" }, true, NOW, 10_000)
+    finish_all(mut a, "v1.rs", 1)
+    assert a.store.flying == 0
+
+    // Initial WindowInfo establishes focus state without triggering a spurious refetch.
+    a.act(.Window { w: 1280.0, h: 860.0, focused: true })
+    assert a.store.take_jobs().len() == 0 && a.visit_epoch == 1
+
+    // Resizing while already focused (true -> true) does not refetch.
+    a.now_ms = 15_000
+    a.act(.Window { w: 1100.0, h: 800.0, focused: true })
+    assert a.store.take_jobs().len() == 0 && a.visit_epoch == 1
+
+    // Losing focus (true -> false) does not refetch.
+    a.now_ms = 20_000
+    a.act(.Window { w: 1100.0, h: 800.0, focused: false })
+    assert a.store.take_jobs().len() == 0 && a.visit_epoch == 1
+
+    // Regaining focus (false -> true) at +10s: Me & Repo stay fresh (< 60s), stale queries refresh.
+    a.now_ms = 20_500
+    a.act(.Window { w: 1100.0, h: 800.0, focused: true })
+    let refetched = keys(a.store.take_jobs())
+    assert a.visit_epoch == 2
+    assert !refetched.contains(patch.Query.Me.key())
+    assert !refetched.contains(patch.Query.Repo { repo: repo() }.key())
+    assert refetched.contains(patch.Query.Dir { repo: repo(), rev: "", path: "" }.key())
+    for k in refetched { a.land(patch.Landed { key: k.clone(), result: .Ok(dir_answer("v2.rs")) }) }
+    assert a.store.take_jobs().len() == 0
+
+    // Rapid focus bounce within 1000ms cooldown does NOT refetch.
+    a.now_ms = 21_000
+    a.act(.Window { w: 1100.0, h: 800.0, focused: false })
+    a.now_ms = 21_200
+    a.act(.Window { w: 1100.0, h: 800.0, focused: true })
+    assert a.store.take_jobs().len() == 0 && a.visit_epoch == 2
+
+    // After 60s from original Me/Repo fetch (and past cooldown), focus regain refetches Me and Repo too.
+    a.now_ms = 70_000
+    a.act(.Window { w: 1100.0, h: 800.0, focused: false })
+    a.now_ms = 70_100
+    a.act(.Window { w: 1100.0, h: 800.0, focused: true })
+    let after_stale = keys(a.store.take_jobs())
+    assert after_stale.contains(patch.Query.Me.key())
+    assert after_stale.contains(patch.Query.Repo { repo: repo() }.key())
+    assert after_stale.contains(patch.Query.Dir { repo: repo(), rev: "", path: "" }.key())
+}
+
+test "unrelated UI actions do not trigger stale refetches" {
+    let a = patch_gui.App.new_at(.Code { repo: repo(), rev: "", path: "" }, true, NOW, 1_000)
+    finish_all(mut a, "v1.rs", 1)
+
+    // Even well past 60s, unrelated UI actions on the same visit do not refetch.
+    a.now_ms = 120_000
+    a.act(.Flip { key: "fold/1" })
+    assert a.store.take_jobs().len() == 0
+    a.act(.Pop { menu: .Clone })
+    assert a.store.take_jobs().len() == 0
+    a.act(.Shut)
+    assert a.store.take_jobs().len() == 0
+    a.act(.Type { field: .GoTo, text: "cli/cli" })
+    assert a.store.take_jobs().len() == 0
+    assert a.visit_epoch == 1
+}
+
+test "SWR navigation shows cached data immediately, updates layout on fresh answer, and keeps layout on failed refresh" {
+    let code = patch.Page.Code { repo: repo(), rev: "", path: "" }
+    let home = patch.Page.Home { search: "" }
+    let a = patch_gui.App.new_at(code.clone(), true, NOW, 1_000)
+    finish_all(mut a, "v1.rs", 1)
+
+    // Navigate away and back within 60s.
+    a.now_ms = 5_000
+    a.act(.Go { page: home })
+    finish_all(mut a, "v1.rs", 1)
+
+    a.now_ms = 10_000
+    a.act(.Back)
+    assert a.page == code
+    // Cached Dir is immediately visible.
+    assert a.store.dir(repo(), "", "") is .Some(entries) && entries[0].name == "v1.rs"
+    // Only stale queries refetch (Me & Repo are fresh).
+    let jobs = keys(a.store.take_jobs())
+    assert !jobs.contains(patch.Query.Me.key())
+    assert !jobs.contains(patch.Query.Repo { repo: repo() }.key())
+    assert jobs.contains(patch.Query.Dir { repo: repo(), rev: "", path: "" }.key())
+
+    // Simulate an existing laid-out document: failed background refresh preserves both cache and layout.
+    a.laid.insert("page", patch_gui.Laid { w: 100.0, h: 40.0, marks: [], has_images: false })
+    a.land(patch.Landed { key: patch.Query.Readme { repo: repo(), rev: "", path: "" }.key(), result: .Err(.NotFound) })
+    assert a.laid.contains("page")
+    assert a.store.error(.Readme { repo: repo(), rev: "", path: "" }) is .None
+
+    // Successful replacement clears layout so refreshed content re-renders promptly.
+    a.land(patch.Landed { key: patch.Query.Dir { repo: repo(), rev: "", path: "" }.key(), result: .Ok(dir_answer("v2.rs")) })
+    assert !a.laid.contains("page")
+    assert a.store.dir(repo(), "", "") is .Some(entries) && entries[0].name == "v2.rs"
+}
+
+test "revisiting after 5 minutes unused evicts stale cache so the view loads fresh" {
+    let code = patch.Page.Code { repo: repo(), rev: "", path: "" }
+    let home = patch.Page.Home { search: "" }
+    let a = patch_gui.App.new_at(code.clone(), true, NOW, 1_000)
+    finish_all(mut a, "v1.rs", 1)
+
+    a.now_ms = 2_000
+    a.act(.Go { page: home })
+    finish_all(mut a, "v1.rs", 1)
+
+    // Revisit after >= 5 minutes (300_000ms) unused.
+    a.now_ms = 2_000 + patch.GC_TIME_MS
+    a.act(.Back)
+    assert a.store.dir(repo(), "", "") is .None
+    assert a.store.is_loading(.Dir { repo: repo(), rev: "", path: "" })
+    let jobs = keys(a.store.take_jobs())
+    assert jobs.contains(patch.Query.Dir { repo: repo(), rev: "", path: "" }.key())
+}
+
+test "explicit Refresh forces refetch of fresh Me and Repo and cancels retry backoff" {
+    let a = patch_gui.App.new_at(.Home { search: "" }, true, NOW, 1_000)
+    let _ = a.store.take_jobs()
+    a.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(me_answer("mona")) })
+    a.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Err(.Offline) })
+    assert a.store.next_retry_ms() == .Some(2_000)
+
+    a.now_ms = 1_500
+    a.act(.Refresh)
+    assert a.store.next_retry_ms() is .None
+    let jobs = keys(a.store.take_jobs())
+    assert jobs == [patch.Query.Me.key(), patch.Query.MyRepos.key()]
+    // Cached Me stays visible during refresh.
+    assert a.store.look(.Me) is .Some(.Me { me }) && me.login == "mona"
+}
+
+test "typing in file search keeps active page queries intact" {
+    let a = patch_gui.App.new_at(.Code { repo: repo(), rev: "", path: "" }, true, NOW, 1_000)
+    finish_all(mut a, "v1.rs", 1)
+    a.now_ms = 2_000
+    a.act(.Type { field: .File, text: "v1" })
+    assert keys(a.store.take_jobs()) == [patch.Query.Paths { repo: repo(), rev: "" }.key()]
+    // Active page queries were NOT marked unused.
+    assert a.store.next_gc_ms() is .None
+}
+
+test "refocus after an idle sleep refreshes queries that became stale during sleep without duplicating in-flight ones" {
+    let a = patch_gui.App.new_at(.Code { repo: repo(), rev: "", path: "" }, true, NOW, 1_000)
+    finish_all(mut a, "v1.rs", 1)
+    a.act(.Window { w: 1280.0, h: 860.0, focused: true })
+    a.act(.Window { w: 1280.0, h: 860.0, focused: false })
+
+    // Simulate Window focus arriving before the main loop refreshed now_ms (still at 1_000),
+    // then the main loop updating now_ms past 60s and calling on_refocus_after_sleep.
+    a.act(.Window { w: 1280.0, h: 860.0, focused: true })
+    let first_batch = keys(a.store.take_jobs())
+    assert !first_batch.contains(patch.Query.Me.key())
+    assert !first_batch.contains(patch.Query.Repo { repo: repo() }.key())
+    assert first_batch.contains(patch.Query.Dir { repo: repo(), rev: "", path: "" }.key())
+
+    a.now_ms = 65_000
+    a.on_refocus_after_sleep()
+    let second_batch = keys(a.store.take_jobs())
+    // Only Me & Repo (newly stale after sleep) are added; in-flight Dir etc. are deduplicated.
+    assert second_batch == [patch.Query.Me.key(), patch.Query.Repo { repo: repo() }.key()]
+}
