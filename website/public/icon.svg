@@ -1,4 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#16a34a"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">P</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="t" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#26262a"/><stop offset=".5" stop-color="#131315"/><stop offset="1" stop-color="#0a0a0b"/></linearGradient>
+    <linearGradient id="e" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".4" stop-color="#fff" stop-opacity=".05"/><stop offset="1" stop-color="#fff" stop-opacity=".02"/></linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="232" fill="url(#t)"/>
+  <rect x="5" y="5" width="1014" height="1014" rx="227" fill="none" stroke="url(#e)" stroke-width="10"/>
+  <path fill="#f0313f" d="M132 526C320 466 700 462 892 506 700 556 320 566 132 526Z"/><path fill="none" stroke="#f0313f" stroke-linecap="round" stroke-width="70" d="M322 366 298 652M524 348 510 668M708 362 736 650"/>
 </svg>
