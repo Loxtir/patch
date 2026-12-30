@@ -1,0 +1,188 @@
+/// Loading pages before they are clicked: which links of the window count, and when.
+///
+/// While the window draws, its links report themselves to `Targets`. After each frame `Prefetcher`
+/// says which of their pages are worth asking for, and the store asks when nothing else is going on.
+namespace patch_gui
+
+/// Which links are loaded ahead of time.
+@derive(Copy, Eq, Show)
+pub enum PrefetchMode { None, Hover, Viewport, Render }
+
+/// Reads a mode as `name` writes it. Whatever else was kept is `.Hover`.
+pub fn PrefetchMode.parse(s: str) -> PrefetchMode {
+    match std.text.ascii_lower_str(s.trim()) { "none" => .None, "viewport" => .Viewport, "render" => .Render, _ => .Hover }
+}
+
+pub fn PrefetchMode.name(m: PrefetchMode) -> str { match m { .None => "none", .Hover => "hover", .Viewport => "viewport", .Render => "render" } }
+
+/// The same, for a person to read.
+pub fn PrefetchMode.title(m: PrefetchMode) -> str {
+    match m { .None => "No prefetch", .Hover => "On hover / focus", .Viewport => "On screen-view", .Render => "On render" }
+}
+
+/// How long the pointer or the keyboard has to stay on a link before its page is asked for.
+pub const HOVER_INTENT_MS: u64 = 120
+
+/// How long the page has to lie still before the links it was scrolled to count.
+pub const SCROLL_SETTLE_MS: u64 = 150
+
+/// How many pages one visit loads ahead of time when every link counts.
+pub const MAX_RENDER_PREFETCH_PAGES: u64 = 20
+
+/// A link to a page, and the control that is it.
+pub struct Target { pub id: ui.Id, pub page: patch.Page }
+
+/// The links of the last frame that was drawn, on visit number `visit`.
+pub struct Targets.Frame { pub visit: u64 = 0, pub count: u64 = 0, pub links: Vec<Target> = [] }
+
+/// What `Targets.Noted` tells the main loop.
+pub enum Targets.Note { Begin { visit: u64 }, Found { link: Target } }
+
+/// Notes the links of a page. Those that lead back to it aren't worth anything.
+pub layer Targets.Noted(from: view patch.Page, visit: u64, out: view std.sync.Channel<Targets.Note>): Targets {
+    fn begin() { let _ = out.try_send(.Begin { visit }) }
+    fn follow(href: str) -> Option<patch.Page> { if patch.is_section(href) { .None } else { from.follow(href) } }
+    fn found(id: ui.Id, page: patch.Page) { if page != from { let _ = out.try_send(.Found { link: Target { id, page: page.clone() } }) } }
+}
+
+/// Catches up with what was drawn. Only the last frame counts.
+pub fn Targets.Frame.read(mut f: Targets.Frame, notes: std.sync.Channel<Targets.Note>) {
+    while move (notes.try_recv()) is .Ok(n) {
+        match move n {
+            .Begin { visit } => { f.visit = visit; f.count += 1; f.links.clear() }
+            .Found { link } => f.links.push(move link)
+        }
+    }
+}
+
+/// A link that the pointer or the keyboard is on.
+priv struct Intent { id: ui.Id, page: patch.Page, since_ms: u64, is_done: bool }
+
+/// What was looked at last, so that a window that stays the same isn't gone through again.
+@derive(Copy, Eq)
+priv struct Seen { frame: u64, scrolled: f32, h: f32 }
+
+/// Decides which pages to load ahead of time. It only looks at the window and the clock.
+pub struct Prefetcher {
+    priv visit: Option<u64> = .None
+    priv pointer: Option<Intent> = .None
+    priv keyboard: Option<Intent> = .None
+    priv scrolled: f32 = 0.0
+    /// When the page last scrolled, until it has settled.
+    priv moved_ms: Option<u64> = .None
+    priv seen: Option<Seen> = .None
+    /// The pages of this visit that were chosen before.
+    priv chosen: Set<patch.Page>
+    /// Those that wait for room in the store's queue.
+    priv waiting: Vec<patch.Page> = []
+}
+
+pub fn Prefetcher.new() -> Prefetcher { Prefetcher { chosen: Set.new() } }
+
+/// Whether it has to look again soon although nothing else happens.
+pub fn Prefetcher.is_counting(p: Prefetcher) -> bool {
+    p.moved_ms is .Some(_) || p.pointer is .Some(i) && !i.is_done || p.keyboard is .Some(i) && !i.is_done
+}
+
+/// Looks at the window, scrolled by `scrolled`, and returns the pages to load now, best first.
+pub fn Prefetcher.look(mut p: Prefetcher, mode: PrefetchMode, visit: u64, f: Targets.Frame, w: ui.Scene<Do>, scrolled: f32, now_ms: u64) -> Vec<patch.Page> {
+    if mode == .None { p = Prefetcher.new(); return [] }
+    if p.visit != .Some(visit) {
+        p = Prefetcher.new()
+        p.visit = .Some(visit)
+        p.scrolled = scrolled
+    }
+    // The page was left and the new one isn't drawn yet.
+    if f.visit != visit { p.pointer = .None; p.keyboard = .None; return [] }
+    if mode == .Hover {
+        let out: Vec<patch.Page> = []
+        if dwell(mut p.pointer, link_at(f, w, w.hovered()), now_ms) is .Some(page) { out.push(page) }
+        if dwell(mut p.keyboard, link_at(f, w, w.focused()), now_ms) is .Some(page) && !out.contains(page) { out.push(page) }
+        return out
+    }
+    if scrolled != p.scrolled { p.scrolled = scrolled; p.moved_ms = .Some(now_ms) }
+    if p.moved_ms is .Some(at) {
+        if now_ms < at + SCROLL_SETTLE_MS { return [] }
+        p.moved_ms = .None
+    }
+    let seen = Seen { frame: f.count, scrolled, h: w.slab.v.vh }
+    if p.seen == .Some(seen) || mode == .Render && p.chosen.len() >= MAX_RENDER_PREFETCH_PAGES { return [] }
+    p.seen = .Some(seen)
+    let shown: Vec<patch.Page> = []
+    let rest: Vec<patch.Page> = []
+    for t in f.links {
+        if p.chosen.contains(t.page) { continue }
+        let .Some(node) = w.slab.v.decl.find(t.id) else {
+            // Drawn, and not in the window yet: look again next time.
+            p.seen = .None
+            continue
+        }
+        if is_visible(w, node.to_u64()) { shown.push(t.page.clone()) } else if mode == .Render { rest.push(t.page.clone()) }
+    }
+    let out: Vec<patch.Page> = []
+    for page in rest { shown.push(page.clone()) }
+    for page in shown {
+        if mode == .Render && p.chosen.len() >= MAX_RENDER_PREFETCH_PAGES { break }
+        if p.chosen.insert(page.clone()) { out.push(page.clone()) }
+    }
+    out
+}
+
+/// Follows what the pointer or the keyboard is on. It gives the page once, when it has been there
+/// long enough; going elsewhere starts over.
+priv fn dwell(mut slot: Option<Intent>, on: Option<Target>, now_ms: u64) -> Option<patch.Page> {
+    let .Some(t) = on else { slot = .None; return .None }
+    if slot is .Some(i) && i.id == t.id && i.page == t.page {
+        if i.is_done || now_ms < i.since_ms + HOVER_INTENT_MS { return .None }
+        slot = .Some(Intent { id: t.id, page: t.page.clone(), since_ms: i.since_ms, is_done: true })
+        return .Some(t.page.clone())
+    }
+    slot = .Some(Intent { id: t.id, page: t.page.clone(), since_ms: now_ms, is_done: false })
+    .None
+}
+
+/// The link that a control is or is in. Another control in a link, like a folder's arrow, is not
+/// the link.
+priv fn link_at(f: Targets.Frame, w: ui.Scene<Do>, id: ui.Id) -> Option<Target> {
+    if id.is_none() { return .None }
+    let .Some(node) = w.slab.v.decl.find(id) else { return .None }
+    let i = node.to_u64()
+    loop {
+        for t in f.links { if t.id == w.slab.v.decl.id[i] { return .Some(Target { id: t.id, page: t.page.clone() }) } }
+        if w.slab.v.decl.msg[i] is .Some(_) || w.slab.v.decl.parent[i] == ui.NO_NODE { return .None }
+        i = w.slab.v.decl.parent[i].to_u64()
+    }
+}
+
+/// Whether any of a node shows, once everything it is in has come to rest. Layout doesn't know
+/// about scrolling, so each pane around it moves it and cuts it off.
+priv fn is_visible(w: ui.Scene<Do>, node: u64) -> bool {
+    let i = node
+    if i >= w.slab.laid.target.len() { return false }
+    let r = w.slab.laid.target[i]
+    let top = r.y
+    let end = r.y + r.h
+    while w.slab.v.decl.parent[i] != ui.NO_NODE {
+        i = w.slab.v.decl.parent[i].to_u64()
+        if w.slab.v.decl.kind[i] is .Scroll {
+            let by = w.scroll_of(w.slab.v.decl.id[i])
+            let port = w.slab.laid.target[i]
+            top = std.num.max(top - by, port.y)
+            end = std.num.min(end - by, port.y + port.h)
+        }
+    }
+    std.num.max(top, 0.0) < std.num.min(end, w.slab.v.vh)
+}
+
+/// Looks for links worth loading ahead of time, and queues what their pages ask first.
+pub fn App.look_ahead(mut a: App, f: Targets.Frame, w: ui.Scene<Do>) {
+    for page in a.prefetcher.look(a.prefetch_mode, a.visit, f, w, a.scrolled, a.now_ms) { a.prefetcher.waiting.push(page.clone()) }
+    let sent: u64 = 0
+    for page in a.prefetcher.waiting {
+        let qs = page.prefetch_wants(a.store)
+        if qs.len() > a.store.prefetch_room() { break }
+        a.store.prefetch(move qs, a.now_ms)
+        sent += 1
+    }
+    if sent > 0 { a.prefetcher.waiting = a.prefetcher.waiting.slice(sent, a.prefetcher.waiting.len()) }
+}

@@ -276,7 +276,7 @@ priv fn letters(s: str) -> u64 {
 }
 
 /// Draws a picture, and its text over it.
-pub fn picture(mut v: ui.View<Do>, p: Picture, w: f32, h: f32, alt: str) needs { Pictures } {
+pub fn picture(mut v: ui.View<Do>, p: Picture, w: f32, h: f32, alt: str) needs { Pictures, Targets } {
     if p.texts.is_empty() {
         v.image("p", ui.Size { w, h }, p.id)
         v.describe_image(alt)

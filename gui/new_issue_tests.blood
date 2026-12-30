@@ -44,7 +44,7 @@ fn answer(q: patch.Query, kind: Kind) -> Option<patch.Answer> {
 /// The whole app in a window that isn't there.
 struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, kind: Kind, t: u64 }
 
-fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures } { patch_gui.draw(a, mut v) } }
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
 
 fn open_on(page: patch.Page, w: f32, kind: Kind) -> Desk {
     let a = patch_gui.App.new(page, true, NOW)

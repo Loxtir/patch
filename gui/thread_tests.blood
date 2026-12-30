@@ -53,7 +53,7 @@ fn show(a: patch_gui.App) -> ui.Scene<patch_gui.Do> {
     let s = ui.Scene.open<patch_gui.Do>(4096, a.w, a.h)
     let shell = ui.FakeShell {}
     s.prefer(.Instant)
-    let _ = s.step_with(a, mut shell, ui.OutlineText {}) { a, mut v => provide { NoPictures } { patch_gui.draw(a, mut v) } }
+    let _ = s.step_with(a, mut shell, ui.OutlineText {}) { a, mut v => provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
     s
 }
 

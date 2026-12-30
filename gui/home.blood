@@ -1,7 +1,7 @@
 /// Where the app opens: your repositories, and finding others.
 namespace patch_gui
 
-pub fn home(a: App, l: Look, search: str, mut v: ui.View<Do>) needs { Pictures } {
+pub fn home(a: App, l: Look, search: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("home", ui.Box { max_w: 900.0, gap: 16.0, pad: ui.Insets.xy(0.0, 32.0) }) { mut v =>
         say(mut v, if search.is_empty() { "Your repositories" } else { "Repositories" }, bold(24.0), l.fg)
         v.row("find", ui.Box { gap: 8.0 }) { mut v =>
@@ -21,7 +21,7 @@ pub fn home(a: App, l: Look, search: str, mut v: ui.View<Do>) needs { Pictures }
     }
 }
 
-priv fn repo_row(a: App, l: Look, i: u64, r: patch.RepoCard, mut v: ui.View<Do>) needs { Pictures } {
+priv fn repo_row(a: App, l: Look, i: u64, r: patch.RepoCard, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col_ix(i, ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
         v.row("n", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             link(mut v, "to", r.id.slug(), bold(20.0), l.accent, l.accent, .Hug, .Page { page: .Code { repo: r.id.clone(), rev: "", path: "" } })
@@ -42,7 +42,7 @@ priv fn repo_row(a: App, l: Look, i: u64, r: patch.RepoCard, mut v: ui.View<Do>)
     }
 }
 
-pub fn small_fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str) needs { Pictures } {
+pub fn small_fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str) needs { Pictures, Targets } {
     v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
         icon(mut v, sign, 16.0, l.muted)
         say(mut v, words, regular(12.0), l.muted)

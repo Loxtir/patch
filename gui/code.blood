@@ -2,7 +2,7 @@
 namespace patch_gui
 
 /// The front page: the name and its buttons, the files and README, and everything at the side.
-pub fn front(a: App, l: Look, repo: patch.RepoId, rev: str, mut v: ui.View<Do>) needs { Pictures } {
+pub fn front(a: App, l: Look, repo: patch.RepoId, rev: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let q = patch.Query.Repo { repo: repo.clone() }
     let .Some(info) = a.store.repo(repo) else {
         v.col("wait", ui.Box { w: .Fixed(a.full()), pad: ui.Insets.xy(0.0, 24.0) }) { mut v => waiting(a, l, mut v, q, 8) }
@@ -23,7 +23,7 @@ pub fn front(a: App, l: Look, repo: patch.RepoId, rev: str, mut v: ui.View<Do>) 
     }
 }
 
-priv fn title_row(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) needs { Pictures } {
+priv fn title_row(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("title", ui.Box { h: .Fixed(72.0), gap: 8.0, align: .Center }) { mut v =>
         square_or_round(mut v, l, "pic", info.id.owner, info.owner_avatar, 24.0, 6.0)
         link(mut v, "name", info.id.name, bold(20.0), l.fg, l.accent, .Hug, .Page { page: .Code { repo: info.id.clone(), rev: "", path: "" } })
@@ -45,7 +45,7 @@ priv fn title_row(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) nee
 }
 
 /// `Star 45.3k`: a link with its count.
-priv fn tally(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, sign_ink: ui.Color, word: str, n: u64, move to: Link) needs { Pictures } {
+priv fn tally(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, sign_ink: ui.Color, word: str, n: u64, move to: Link) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(l.button), hover_bg: .Some(l.button_hover), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
         icon(mut v, sign, 16.0, sign_ink)
@@ -56,7 +56,7 @@ priv fn tally(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, sign_ink: ui.Co
 }
 
 /// The branch, the counts, finding a file, and how to clone.
-priv fn tool_row(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.View<Do>) needs { Pictures } {
+priv fn tool_row(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let repo = info.id
     v.row("tools", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
         ref_button(a, l, repo, if rev.is_empty() { info.branch } else { rev }, mut v)
@@ -76,7 +76,7 @@ priv fn tool_row(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.View
     }
 }
 
-priv fn count_link(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: u64, one: str, many: str, move to: Link) needs { Pictures } {
+priv fn count_link(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: u64, one: str, many: str, move to: Link) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
         icon(mut v, sign, 16.0, l.muted)
@@ -87,7 +87,7 @@ priv fn count_link(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: u64, on
 }
 
 /// What a menu floats in, under the button that opened it.
-pub fn menu_style(mut v: ui.View<Do>, l: Look) -> ui.StyleId needs { Pictures } {
+pub fn menu_style(mut v: ui.View<Do>, l: Look) -> ui.StyleId needs { Pictures, Targets } {
     v.style(ui.Style {
         bg: .Some(if l.dark { rgb(0x151B23) } else { rgb(0xFFFFFF) }), border: .Some(l.border), border_w: 1.0, radius: 12.0, overlay: true,
         shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if l.dark { 0.6 } else { 0.2 }, clip_children: true,
@@ -95,7 +95,7 @@ pub fn menu_style(mut v: ui.View<Do>, l: Look) -> ui.StyleId needs { Pictures } 
 }
 
 /// The files that match what is typed, under the field.
-priv fn found_files(a: App, l: Look, w: f32, mut v: ui.View<Do>) needs { Pictures } {
+priv fn found_files(a: App, l: Look, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     if a.file_words.trim().is_empty() { return }
     let found = a.find_files(12)
     let st = menu_style(mut v, l)
@@ -120,7 +120,7 @@ priv fn found_files(a: App, l: Look, w: f32, mut v: ui.View<Do>) needs { Picture
     }
 }
 
-priv fn clone_menu(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures } {
+priv fn clone_menu(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let st = menu_style(mut v, l)
     v.col("menu", ui.Box { w: .Fixed(380.0), gap: 12.0, pad: ui.Insets.all(16.0), style: st }) { mut v =>
         for way in [("HTTPS", "https://github.com/${repo.slug()}.git"), ("SSH", "git@github.com:${repo.slug()}.git"), ("GitHub CLI", "gh repo clone ${repo.slug()}")] {
@@ -135,7 +135,7 @@ priv fn clone_menu(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) need
 }
 
 /// Text to copy, with the button that does.
-pub fn copy_row(a: App, l: Look, s: str, mut v: ui.View<Do>) needs { Pictures } {
+pub fn copy_row(a: App, l: Look, s: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(l.subtle), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
     v.row(s, ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true }, style: st }) { mut v =>
         line(mut v, "s", s, mono(12.0), l.fg, .Fill)
@@ -144,7 +144,7 @@ pub fn copy_row(a: App, l: Look, s: str, mut v: ui.View<Do>) needs { Pictures } 
 }
 
 /// The branch or tag shown, which opens the list of them.
-pub fn ref_button(a: App, l: Look, repo: patch.RepoId, name: str, mut v: ui.View<Do>) needs { Pictures } {
+pub fn ref_button(a: App, l: Look, repo: patch.RepoId, name: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("ref", ui.Box { w: .Hug, h: .Fixed(32.0) }) { mut v =>
         let shown = if name.len() == 40 { patch.short_sha(name) } else { name.clone() }
         button(mut v, l, "Switch branches or tags", .Some(.GitBranch), shown, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu: .Refs } })
@@ -197,7 +197,7 @@ priv fn App.at_rev(a: App, repo: patch.RepoId, rev: str) -> patch.Page {
 }
 
 /// The latest commit over the list of files, each with the commit that last changed it.
-pub fn files_box(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures } {
+pub fn files_box(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let .Some(entries) = a.store.dir(repo, rev, path) else {
         waiting(a, l, mut v, .Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() }, 10)
         return
@@ -241,7 +241,7 @@ priv fn nth_commit(answer: patch.Answer, i: u64) -> Option<view patch.Commit> {
 }
 
 /// Who, what, whether it passed, which and when.
-pub fn commit_line(a: App, l: Look, repo: patch.RepoId, c: patch.Commit, mut v: ui.View<Do>) needs { Pictures } {
+pub fn commit_line(a: App, l: Look, repo: patch.RepoId, c: patch.Commit, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let to = patch.Page.Commit { repo: repo.clone(), sha: c.sha.clone() }
     avatar(mut v, l, "by", c.author, 20.0)
     say(mut v, c.author.login, bold(14.0), l.fg)
@@ -255,7 +255,7 @@ pub fn commit_line(a: App, l: Look, repo: patch.RepoId, c: patch.Commit, mut v: 
     say(mut v, patch.ago(c.at, l.now), regular(12.0), l.muted)
 }
 
-priv fn entry_row(a: App, l: Look, repo: patch.RepoId, rev: str, key: str, name: str, path: str, kind: patch.EntryKind, last: Option<view patch.Commit>, wide: bool, mut v: ui.View<Do>) needs { Pictures } {
+priv fn entry_row(a: App, l: Look, repo: patch.RepoId, rev: str, key: str, name: str, path: str, kind: patch.EntryKind, last: Option<view patch.Commit>, wide: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let to: patch.Page = if kind == .File || kind == .Link { .File { repo: repo.clone(), rev: rev.clone(), path: path.clone() } } else { .Code { repo: repo.clone(), rev: rev.clone(), path: path.clone() } }
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) })
     let folder_ink = if l.dark { rgb(0x9198A1) } else { rgb(0x54AEFF) }
@@ -282,7 +282,7 @@ priv fn entry_row(a: App, l: Look, repo: patch.RepoId, rev: str, key: str, name:
 pub fn readme_link(a: App) -> Link { .Both { act: .Shut, url: a.page.resolve_url("#readme") } }
 
 /// The README under the files, in its own box.
-priv fn readme_box(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.View<Do>) needs { Pictures } {
+priv fn readme_box(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let q = patch.Query.Readme { repo: info.id.clone(), rev: rev.clone(), path: "" }
     if a.store.error(q) is .Some(_) { return }
     let st = frame(mut v, l)
@@ -297,7 +297,7 @@ priv fn readme_box(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.Vi
 }
 
 /// Everything at the side: about, releases, packages, people and languages.
-priv fn sidebar(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) needs { Pictures } {
+priv fn sidebar(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let url = "https://github.com/${info.id.slug()}"
     v.col("about", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 24.0, specified: true } }) { mut v =>
         say(mut v, "About", bold(16.0), l.fg)
@@ -367,7 +367,7 @@ priv fn sidebar(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) needs
 }
 
 /// One part of the sidebar, under a line. Its heading is a link.
-priv fn section(mut v: ui.View<Do>, l: Look, name: str, n: u64, move to: Link, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+priv fn section(mut v: ui.View<Do>, l: Look, name: str, n: u64, move to: Link, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
     rule(mut v, "$name-r", l.soft)
     let g = v.open_col(name, ui.Box { gap: 12.0, pad: ui.Insets.xy(0.0, 24.0) })
     defer v.end(move g)
@@ -380,7 +380,7 @@ priv fn section(mut v: ui.View<Do>, l: Look, name: str, n: u64, move to: Link, b
     body(mut v)
 }
 
-priv fn fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str, move to: Link) needs { Pictures } {
+priv fn fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str, move to: Link) needs { Pictures, Targets } {
     v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
         icon_in(mut v, sign, 16.0, l.muted, l.accent)
         let st = v.style(ui.Style { font: regular(14.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true })
@@ -389,7 +389,7 @@ priv fn fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str, move
     on_link(mut v, move to)
 }
 
-priv fn fact_count(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: u64, one: str, many: str, url: str) needs { Pictures } {
+priv fn fact_count(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: u64, one: str, many: str, url: str) needs { Pictures, Targets } {
     v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
         icon_in(mut v, sign, 16.0, l.muted, l.accent)
         v.row("t", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
@@ -401,7 +401,7 @@ priv fn fact_count(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: u64, on
 }
 
 /// Topics, in rows as full as they fit. Their widths come from their letters.
-priv fn topics(a: App, l: Look, all: Vec<str>, mut v: ui.View<Do>) needs { Pictures } {
+priv fn topics(a: App, l: Look, all: Vec<str>, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let room = if a.is_wide() { SIDE } else { a.full() }
     let rows: Vec<Vec<str>> = [[]]
     let used: f32 = 0.0
@@ -429,7 +429,7 @@ priv fn topics(a: App, l: Look, all: Vec<str>, mut v: ui.View<Do>) needs { Pictu
 }
 
 /// The bar of languages and what each part is.
-priv fn languages(l: Look, all: Vec<patch.Language>, mut v: ui.View<Do>) needs { Pictures } {
+priv fn languages(l: Look, all: Vec<patch.Language>, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let total: u64 = 0
     for x in all { total += x.size }
     if total == 0 { return }

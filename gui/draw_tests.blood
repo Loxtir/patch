@@ -8,7 +8,7 @@ layer NoPictures(): patch_gui.Pictures {
 struct Bar { app: patch_gui.App, macos: bool }
 
 fn draw_bar(b: Bar, mut v: ui.View<patch_gui.Do>) {
-    provide { NoPictures() } {
+    provide { NoPictures(), patch_gui.NoTargets } {
         v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => patch_gui.top_bar(b.app, b.app.look(), b.macos, mut v) }
     }
 }

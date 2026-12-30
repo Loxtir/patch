@@ -71,11 +71,11 @@ pub fn App.file_top(a: App, path: str) -> Option<f32> {
 }
 
 /// All the files. It has to be the one called `long` on its page: see `App.long_id`.
-pub fn diffs(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+pub fn diffs(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("long", ui.Box { w: .Fixed(a.diff_w()) }) { mut v => near_files(a, l, mut v) }
 }
 
-priv fn near_files(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+priv fn near_files(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let top = a.scroll - a.long_top - STRIDE
     let end = a.scroll - a.long_top + a.h + STRIDE * 2.0
     let y: f32 = 0.0
@@ -95,7 +95,7 @@ priv fn near_files(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
     if skipped > 0.0 { v.spacer("last", .Fill, .Fixed(skipped)) }
 }
 
-priv fn diff_file(a: App, l: Look, f: patch.FileDiff, spots: Vec<(u64, u64)>, y0: f32, h: f32, top: f32, end: f32, mut v: ui.View<Do>) needs { Pictures } {
+priv fn diff_file(a: App, l: Look, f: patch.FileDiff, spots: Vec<(u64, u64)>, y0: f32, h: f32, top: f32, end: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let shut = a.is_shut(f)
     v.col(f.path, ui.Box { h: .Fixed(h), style: frame(mut v, l) }) { mut v =>
         file_head(l, f, shut, mut v)
@@ -147,7 +147,7 @@ priv fn diff_file(a: App, l: Look, f: patch.FileDiff, spots: Vec<(u64, u64)>, y0
     }
 }
 
-priv fn file_head(l: Look, f: patch.FileDiff, shut: bool, mut v: ui.View<Do>) needs { Pictures } {
+priv fn file_head(l: Look, f: patch.FileDiff, shut: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("head", ui.Box { h: .Fixed(HEAD - 1.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
         round_button(mut v, l, if shut { "Show file" } else { "Hide file" }, if shut { .ChevronRight } else { .ChevronDown }, true, .Plain { act: .Flip { key: "file/${f.path}" } })
         let name = if f.status == .Renamed && !f.old_path.is_empty() { "${f.old_path} → ${f.path}" } else { f.path.clone() }
@@ -162,7 +162,7 @@ priv fn file_head(l: Look, f: patch.FileDiff, shut: bool, mut v: ui.View<Do>) ne
 }
 
 /// `+12 −3`, and the five squares that say how much of each.
-pub fn stat(l: Look, added: u64, removed: u64, squares: bool, mut v: ui.View<Do>) needs { Pictures } {
+pub fn stat(l: Look, added: u64, removed: u64, squares: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("stat", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
         say(mut v, "+${patch.commas(added)}", bold(12.0), l.success)
         say(mut v, "−${patch.commas(removed)}", bold(12.0), l.danger)
@@ -181,7 +181,7 @@ pub fn stat(l: Look, added: u64, removed: u64, squares: bool, mut v: ui.View<Do>
 
 priv fn fill(mut v: ui.View<Do>, x: f32, y: f32, w: f32, h: f32, c: ui.Color) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: c }) }
 
-priv fn number(mut v: ui.View<Do>, l: Look, n: u64, x: f32, y: f32) needs { Pictures } {
+priv fn number(mut v: ui.View<Do>, l: Look, n: u64, x: f32, y: f32) needs { Pictures, Targets } {
     if n == 0 { return }
     let _ = v.paint_text("$n", ui.PaintText { at: ui.Rect { x, y: y + 2.0, w: 40.0, h: 18.0 }, color: l.muted, font: ui.Font { align: .Right, ..mono(12.0) } })
 }
@@ -197,7 +197,7 @@ priv fn shades(l: Look, k: patch.RowKind) -> (ui.Color, ui.Color, ui.Color) {
 }
 
 /// The text of a line from `x`, with what changed in it stressed.
-priv fn line_text(a: App, l: Look, r: patch.DiffRow, x: f32, y: f32, cols: u64, mut v: ui.View<Do>) needs { Pictures } {
+priv fn line_text(a: App, l: Look, r: patch.DiffRow, x: f32, y: f32, cols: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     if r.kind == .Hunk || r.kind == .NoNewline {
         let _ = v.paint_text(r.text, ui.PaintText { at: ui.Rect { x, y: y + 2.0, w: cols.to_f32() * a.adv, h: 18.0 }, color: l.muted, font: mono(12.0) })
         return
@@ -221,7 +221,7 @@ priv fn line_text(a: App, l: Look, r: patch.DiffRow, x: f32, y: f32, cols: u64, 
 }
 
 /// A line in one column, `w` wide.
-pub fn whole_line(a: App, l: Look, r: patch.DiffRow, y: f32, h: f32, cols: u64, w: f32, mut v: ui.View<Do>) needs { Pictures } {
+pub fn whole_line(a: App, l: Look, r: patch.DiffRow, y: f32, h: f32, cols: u64, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let (line_, num, _) = shades(l, r.kind)
     if r.kind != .Same && r.kind != .NoNewline {
         fill(mut v, 0.0, y, 100.0, h, num)
@@ -232,7 +232,7 @@ pub fn whole_line(a: App, l: Look, r: patch.DiffRow, y: f32, h: f32, cols: u64, 
     line_text(a, l, r, DIFF_GUTTER, y, cols, mut v)
 }
 
-priv fn split_line(a: App, l: Look, rows: Vec<patch.DiffRow>, p: patch.Pair, y: f32, h: f32, cols: u64, mut v: ui.View<Do>) needs { Pictures } {
+priv fn split_line(a: App, l: Look, rows: Vec<patch.DiffRow>, p: patch.Pair, y: f32, h: f32, cols: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let w = a.diff_w() - 2.0
     let half = w / 2.0
     match p {
@@ -252,7 +252,7 @@ priv fn split_line(a: App, l: Look, rows: Vec<patch.DiffRow>, p: patch.Pair, y: 
     }
 }
 
-priv fn half_line(a: App, l: Look, rows: Vec<patch.DiffRow>, which: Option<u64>, is_old: bool, x: f32, w: f32, y: f32, h: f32, cols: u64, mut v: ui.View<Do>) needs { Pictures } {
+priv fn half_line(a: App, l: Look, rows: Vec<patch.DiffRow>, which: Option<u64>, is_old: bool, x: f32, w: f32, y: f32, h: f32, cols: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let .Some(i) = which else { fill(mut v, x, y, w, h, l.subtle); return }
     let r = rows[i]
     let (line_, num, _) = shades(l, r.kind)
@@ -265,7 +265,7 @@ priv fn half_line(a: App, l: Look, rows: Vec<patch.DiffRow>, which: Option<u64>,
 }
 
 /// A conversation on a line: every comment, or one row that opens it.
-pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) needs { Pictures } {
+pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let open = a.talk_open(i, t)
     let st = v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true })
     v.col("talk", ui.Box { style: st }) { mut v =>
@@ -288,7 +288,7 @@ pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) 
 }
 
 /// The picture, name and time on top of a comment.
-pub fn who_said(l: Look, c: patch.Comment, mut v: ui.View<Do>) needs { Pictures } {
+pub fn who_said(l: Look, c: patch.Comment, mut v: ui.View<Do>) needs { Pictures, Targets } {
     avatar(mut v, l, "p", c.by, 24.0)
     link(mut v, "n", c.by.login, bold(14.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${c.by.login}" })
     say(mut v, patch.when(c.at, l.now), regular(14.0), l.muted)
@@ -298,7 +298,7 @@ pub fn who_said(l: Look, c: patch.Comment, mut v: ui.View<Do>) needs { Pictures 
 
 
 /// The changed files as folders. A folder that only holds one other folder shares its row.
-pub fn diff_tree(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+pub fn diff_tree(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let files: Vec<(str, patch.FileStatus)> = []
     a.store.each_file(a.page) { f => files.push((f.path.clone(), f.status)) }
     let leaves = patch.diff_leaves(files, a.open)

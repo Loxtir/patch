@@ -451,7 +451,7 @@ pub fn pad_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Stroke> {
 }
 
 /// Draws a pad and makes it one to write in.
-pub fn pad(p: Pad, g: Sheet, l: Look, key: str, label: str, hint: str, mut v: ui.View<Do>) needs { Pictures } {
+pub fn pad(p: Pad, g: Sheet, l: Look, key: str, label: str, hint: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let s = p.shown()
     let bytes = std.bytes.of_str(s)
     let rows = pad_rows(s, g.cols)

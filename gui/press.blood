@@ -1,6 +1,6 @@
 /// What pressing something does, and whether it is a link. A link shows the pointing hand, and the
 /// middle button opens its address in the browser. Every control says which it is through these, so
-/// nothing outside this file calls `v.on_click`.
+/// nothing outside this file calls `v.on_click`. Links to a page also tell `Targets` where they are.
 namespace patch_gui
 
 /// Where a link goes when it is clicked, and its address on the web.
@@ -19,8 +19,24 @@ pub enum Press {
     Link { to: Link }
 }
 
+/// The links to pages that a frame has, for prefetching them. A screen reports each as it draws it.
+pub service Targets {
+    /// The window is drawn anew, so whatever was reported before is gone.
+    fn begin()
+    /// The page a link in a document leads to, if it is another page of Patch.
+    fn follow(href: str) -> Option<patch.Page>
+    fn found(id: ui.Id, page: patch.Page)
+}
+
+/// For drawing where nobody prefetches.
+pub layer NoTargets: Targets {
+    fn begin() {}
+    fn follow(_href: str) -> Option<patch.Page> { .None }
+    fn found(_id: ui.Id, _page: patch.Page) {}
+}
+
 /// Makes the last thing drawn a button or a link.
-pub fn on_press(mut v: ui.View<Do>, move press: Press) {
+pub fn on_press(mut v: ui.View<Do>, move press: Press) needs { Targets } {
     match move press {
         .Plain { act } => on_act(mut v, move act)
         .Link { to } => on_link(mut v, move to)
@@ -37,12 +53,33 @@ pub fn on_act(mut v: ui.View<Do>, move act: Do) {
 
 /// Makes the last thing drawn a link. Without an address it isn't one: it is a button if it does
 /// something else, and nothing at all if it doesn't.
-pub fn on_link(mut v: ui.View<Do>, move to: Link) {
+pub fn on_link(mut v: ui.View<Do>, move to: Link) needs { Targets } {
+    // The toolkit draws again to find a click's handler, and only a part of the window.
+    let page: Option<patch.Page> = if v.is_probe { .None } else {
+        match to {
+            .Page { page } => .Some(page.clone())
+            .Both { act: .Go { page }, .. } => .Some(page.clone())
+            .Both { act: .Follow { href }, .. } => Targets.follow(href)
+            _ => .None
+        }
+    }
+    let before = v.msgs.len()
     match move to {
         .Page { page } => on_link_fn(mut v, .Go { page: page.clone() }) { page.url() }
         .Web { url } => if !url.is_empty() { on_link_fn(mut v, .Browse { url: url.clone() }) { url.clone() } }
         .Both { act, url } => if url.is_empty() { on_act(mut v, move act) } else { on_link_fn(mut v, move act) { url.clone() } }
     }
+    if page is .Some(p) && node_of(v, before) is .Some(id) { Targets.found(id, p) }
+}
+
+/// The control whose click sends message `msg`. `v.last_id()` would be the last thing in it.
+priv fn node_of(v: ui.View<Do>, msg: u64) -> Option<ui.Id> {
+    let i = v.decl.len()
+    while i > 0 {
+        i -= 1
+        if v.decl.msg[i] is .Some(m) && m.to_u64() == msg { return .Some(v.decl.id[i]) }
+    }
+    .None
 }
 
 /// The same with an address that `url` works out, when the middle button is let go on the link.

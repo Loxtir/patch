@@ -197,7 +197,7 @@ pub fn App.form_state(a: App, repo: patch.RepoId) -> FormState {
     if a.store.error(.IssueMeta { repo: repo.clone() }) is .Some(_) { .Open } else { .Loading }
 }
 
-pub fn new_issue(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures } {
+pub fn new_issue(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("new_issue", ui.Box { w: .Fixed(a.full()), gap: 16.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 24.0, bottom: 0.0, specified: true } }) { mut v =>
         let q = patch.Query.Repo { repo: repo.clone() }
         if a.store.error(q) is .Some(_) { waiting(a, l, mut v, q, 1); return }
@@ -221,13 +221,13 @@ pub fn new_issue(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs 
 }
 
 /// In place of the form, where nobody can create an issue.
-priv fn shut(mut v: ui.View<Do>, l: Look, title: str, about: str, way_out: str, move to: patch.Page) needs { Pictures } {
+priv fn shut(mut v: ui.View<Do>, l: Look, title: str, about: str, way_out: str, move to: patch.Page) needs { Pictures, Targets } {
     blank(mut v, l, "shut", .IssueOpened, title, about)
     v.row("out", ui.Box { justify: .Center }) { mut v => button(mut v, l, "leave", .None, way_out, .None, .Plain, .Link { to: .Page { page: to } }) }
 }
 
 /// The title and the description.
-priv fn words(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+priv fn words(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let d = a.draft
     say(mut v, "Title", bold(14.0), l.fg)
     let box = v.style(ui.Style {
@@ -258,7 +258,7 @@ priv fn words(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
 }
 
 /// One side of the description. The one that is shown opens into the box below it.
-priv fn side_of(mut v: ui.View<Do>, l: Look, name: str, on: bool, move act: Do) needs { Pictures } {
+priv fn side_of(mut v: ui.View<Do>, l: Look, name: str, on: bool, move act: Do) needs { Pictures, Targets } {
     let st = v.style(ui.Style {
         bg: .Some(if on { l.canvas } else { ui.Color.clear() }), hover_bg: .Some(if on { l.canvas } else { l.hover }), border: .Some(if on { l.border } else { ui.Color.clear() }), border_w: 1.0,
         radii: .Some(ui.CornerRadii.new(6.0, 6.0, 0.0, 0.0)), pad: ui.Insets.xy(16.0, 0.0),
@@ -268,7 +268,7 @@ priv fn side_of(mut v: ui.View<Do>, l: Look, name: str, on: bool, move act: Do) 
 }
 
 /// Something that went wrong, in red.
-priv fn banner(mut v: ui.View<Do>, l: Look, title: str, why: str) needs { Pictures } {
+priv fn banner(mut v: ui.View<Do>, l: Look, title: str, why: str) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(l.danger_tint), border: .Some(l.danger), border_w: 1.0, radius: 6.0 })
     v.row("banner", ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.all(12.0), style: st }) { mut v =>
         v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, .Alert, 16.0, l.danger) }
@@ -280,7 +280,7 @@ priv fn banner(mut v: ui.View<Do>, l: Look, title: str, why: str) needs { Pictur
 }
 
 /// What went wrong the last time, and the buttons.
-priv fn ending(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures } {
+priv fn ending(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let d = a.draft
     if !d.error.is_empty() { banner(mut v, l, "Couldn't create the issue", d.error) }
     v.row("end", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
@@ -292,7 +292,7 @@ priv fn ending(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { 
 }
 
 /// Assignees and labels, for those who may set them.
-priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>) needs { Pictures } {
+priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let q = patch.Query.IssueMeta { repo: repo.clone() }
     let .Some(meta) = a.store.issue_meta(repo) else {
         if a.store.error(q) is .Some(e) { prose(mut v, "failed", "Couldn't load assignees and labels. ${e.message()}", regular(12.0), l.muted) } else { bones(mut v, l, "bones", 4) }
@@ -375,7 +375,7 @@ priv fn known(meta: patch.IssueMeta, me: Option<patch.Actor>, login: str) -> pat
 }
 
 /// A part of the sidebar whose name opens a list to choose from.
-priv fn picker(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, menu: Menu, on: bool, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+priv fn picker(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, menu: Menu, on: bool, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
     if ruled { rule(mut v, "$name-r", l.soft) }
     let g = v.open_col(name, ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 12.0) })
     defer v.end(move g)
@@ -390,7 +390,7 @@ priv fn picker(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, menu: Menu, 
 }
 
 /// The list itself, with a box to search it. `rows` says how many it drew.
-priv fn pick_list(a: App, l: Look, hint: str, mut v: ui.View<Do>, rows: (mut ui.View<Do>) -> u64 from { rows }) needs { Pictures } {
+priv fn pick_list(a: App, l: Look, hint: str, mut v: ui.View<Do>, rows: (mut ui.View<Do>) -> u64 from { rows }) needs { Pictures, Targets } {
     v.col("list", ui.Box { style: frame(mut v, l) }) { mut v =>
         v.col("find", ui.Box { pad: ui.Insets.all(8.0) }) { mut v => search_field(mut v, l, "q", hint, a.draft.find, 0.0, .Pick) }
         rule(mut v, "r", l.border)
@@ -400,7 +400,7 @@ priv fn pick_list(a: App, l: Look, hint: str, mut v: ui.View<Do>, rows: (mut ui.
     }
 }
 
-priv fn pick_row(mut v: ui.View<Do>, l: Look, ix: u64, on: bool, move act: Do, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+priv fn pick_row(mut v: ui.View<Do>, l: Look, ix: u64, on: bool, move act: Do, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
     v.row_ix(ix, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0), style: st }) { mut v =>
         v.col("tick", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v => if on { icon(mut v, .Check, 16.0, l.fg) } }

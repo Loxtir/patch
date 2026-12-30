@@ -1,7 +1,8 @@
 /// The window: the bar on top, the repository's tabs, and the page below.
 namespace patch_gui
 
-pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures } {
+pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if !v.is_probe { Targets.begin() }
     let l = a.look()
     let root = v.style(ui.Style { bg: .Some(l.canvas), color: .Some(l.fg) })
     v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Pop { menu: .None })
@@ -23,7 +24,7 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures } {
     }
 }
 
-priv fn page(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+priv fn page(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     // Without an account nothing can load, so that comes before anything else.
     if a.store.error(.Me) is .Some(e) && e is .NoCli | .SignedOut {
         v.col("signin", ui.Box { max_w: 720.0, pad: ui.Insets.xy(0.0, 64.0) }) { mut v =>
@@ -59,7 +60,7 @@ pub fn top_bar_chrome(macos: bool) -> (f32, f32) { if macos { (52.0, 84.0) } els
 pub fn goto_w(room: f32) -> f32 { std.num.clamp(room - 436.0, 120.0, 300.0) }
 
 /// Moves around, takes you somewhere by name, and holds what is about the app and not the page.
-pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Pictures } {
+pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let (h, left) = top_bar_chrome(macos)
     let room = v.width() - left
     // The way to restart keeps its whole width, which the search field gives up.
@@ -103,7 +104,7 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
 }
 
 /// The theme that is on. It opens the choice of others.
-priv fn theme_button(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+priv fn theme_button(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     // A width of its own, as the account's has.
     v.col("Theme", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .End }) { mut v =>
         round_face(mut v, l, "open", if a.dark { .Moon } else { .Sun }, true)
@@ -115,7 +116,7 @@ priv fn theme_button(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
     }
 }
 
-priv fn theme_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+priv fn theme_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let st = menu_style(mut v, l)
     v.col("theme_menu", ui.Box { w: .Fixed(180.0), pad: ui.Insets.all(8.0), style: st }) { mut v =>
         let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
@@ -137,7 +138,7 @@ priv fn theme_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
 }
 
 /// Whoever is signed in. It opens the app's own menu, also before anyone is.
-priv fn account(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+priv fn account(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     // A width of its own: a menu would stretch one that hugs, and push the rest of the bar aside.
     v.col("me", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .End }) { mut v =>
         let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
@@ -153,13 +154,13 @@ priv fn account(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
             }
         }
         on_act(mut v, .Pop { menu: .App })
-        v.describe_click_label("Account and updates")
+        v.describe_click_label("Account and settings")
         if a.menu == .App { app_menu(a, l, mut v) }
     }
 }
 
-/// Who is signed in, which version this is, and its updates.
-priv fn app_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+/// Who is signed in, which version this is, what is loaded ahead of time, and updates.
+priv fn app_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let st = menu_style(mut v, l)
     v.col("app_menu", ui.Box { w: .Fixed(260.0), gap: 12.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
         v.row("who", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -174,6 +175,8 @@ priv fn app_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
             }
         }
         rule(mut v, "r", l.soft)
+        prefetch_choice(a, l, mut v)
+        rule(mut v, "r2", l.soft)
         match a.update {
             .Idle => {}
             .Checking { .. } => update_line(mut v, l, .Sync, l.muted, "Checking for updates…", l.muted, "")
@@ -194,8 +197,25 @@ priv fn app_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
     }
 }
 
+/// Which links are loaded before they are clicked.
+priv fn prefetch_choice(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.col("prefetch", ui.Box { gap: 4.0 }) { mut v =>
+        line(mut v, "title", "Prefetch", bold(12.0), l.muted, .Fill)
+        let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+        for mode in [PrefetchMode.None, .Hover, .Viewport, .Render] {
+            v.row(mode.name(), ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item }) { mut v =>
+                v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if mode == a.prefetch_mode { icon(mut v, .Check, 16.0, l.fg) } }
+                line(mut v, "name", mode.title(), regular(14.0), l.fg, .Fill)
+            }
+            on_act(mut v, .SetPrefetch { mode })
+            v.describe_label(mode.title())
+            v.describe_radio(mode == a.prefetch_mode)
+        }
+    }
+}
+
 /// How updating stands, with something smaller under it.
-priv fn update_line(mut v: ui.View<Do>, l: Look, sign: Icon, sign_ink: ui.Color, words: str, ink: ui.Color, about: str) needs { Pictures } {
+priv fn update_line(mut v: ui.View<Do>, l: Look, sign: Icon, sign_ink: ui.Color, words: str, ink: ui.Color, about: str) needs { Pictures, Targets } {
     v.row("status", ui.Box { gap: 8.0 }) { mut v =>
         v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, sign, 16.0, sign_ink) }
         v.col("words", ui.Box {}) { mut v =>
@@ -226,7 +246,7 @@ priv fn page_url(a: App) -> str {
     }
 }
 
-pub fn round_button(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, on: bool, move press: Press) needs { Pictures } {
+pub fn round_button(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, on: bool, move press: Press) needs { Pictures, Targets } {
     round_face(mut v, l, name, sign, on)
     if on {
         on_press(mut v, move press)
@@ -235,13 +255,13 @@ pub fn round_button(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, on: bool
 }
 
 /// How such a button looks.
-priv fn round_face(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, on: bool) needs { Pictures } {
+priv fn round_face(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, on: bool) needs { Pictures, Targets } {
     let st = v.style(ui.Style { hover_bg: if on { .Some(l.hover) } else { .None }, bg: .Some(ui.Color.clear()), radius: 6.0, opacity: if on { 1.0 } else { 0.4 } })
     v.row(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, sign, 16.0, l.muted) }
 }
 
 /// A box to type in, with a magnifier. Enter sends it.
-pub fn search_field(mut v: ui.View<Do>, l: Look, key: str, hint: str, words: str, w: f32, field: Field) needs { Pictures } {
+pub fn search_field(mut v: ui.View<Do>, l: Look, key: str, hint: str, words: str, w: f32, field: Field) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true })
     v.row(key, ui.Box { w: if w > 0.0 { .Fixed(w) } else { .Fill }, h: .Fixed(32.0), align: .Center, pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true }, style: st }) { mut v =>
         icon(mut v, .Search, 16.0, l.muted)
@@ -252,7 +272,7 @@ pub fn search_field(mut v: ui.View<Do>, l: Look, key: str, hint: str, words: str
 }
 
 /// Code, Issues, Pull requests, Actions: the repository's tabs.
-priv fn tabs(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures } {
+priv fn tabs(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let info = a.store.repo(repo)
     let issues: u64 = if info is .Some(i) { i.issues } else { 0 }
     let pulls: u64 = if info is .Some(i) { i.pulls } else { 0 }
@@ -274,7 +294,7 @@ priv fn tabs(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pi
 }
 
 /// One tab, which is a link. The chosen one has GitHub's orange line under it.
-pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, n: u64, chosen: bool, move to: Link) needs { Pictures } {
+pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, n: u64, chosen: bool, move to: Link) needs { Pictures, Targets } {
     let line_ = v.style(ui.Style { bg: .Some(if chosen { l.tab_line } else { ui.Color.clear() }), radius: 1.0 })
     let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
     v.col(name, ui.Box { w: .Hug, h: .Fill, justify: .End }) { mut v =>
@@ -290,7 +310,7 @@ pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, n: u64, chosen: b
 }
 
 /// Why a question has no answer, or bones while it is on its way.
-pub fn waiting(a: App, l: Look, mut v: ui.View<Do>, q: patch.Query, lines: u64) needs { Pictures } {
+pub fn waiting(a: App, l: Look, mut v: ui.View<Do>, q: patch.Query, lines: u64) needs { Pictures, Targets } {
     if a.store.error(q) is .Some(e) {
         let sign: Icon = if e is .NotFound { .NoEntry } else { .Alert }
         blank(mut v, l, "failed", sign, if e is .NotFound { "Not found" } else { "Couldn't load this" }, e.message())
@@ -321,7 +341,7 @@ priv fn ink_color(l: Look, i: Ink) -> ui.Color {
 }
 
 /// Draws a document that has been laid out, or bones until it is.
-pub fn paper(a: App, l: Look, mut v: ui.View<Do>, key: str) needs { Pictures } {
+pub fn paper(a: App, l: Look, mut v: ui.View<Do>, key: str) needs { Pictures, Targets } {
     let .Some(d) = a.laid.get_view(key) else { bones(mut v, l, key, 6); return }
     v.stack(key, ui.Box { w: .Fixed(d.w), h: .Fixed(d.h) }) { mut v =>
         for m in d.marks {
@@ -377,7 +397,7 @@ pub fn paper(a: App, l: Look, mut v: ui.View<Do>, key: str) needs { Pictures } {
 }
 
 /// Puts something at a point of the stack it is in.
-pub fn place(mut v: ui.View<Do>, ix: u64, x: f32, y: f32, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+pub fn place(mut v: ui.View<Do>, ix: u64, x: f32, y: f32, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
     let g = v.open_col_ix(ix, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } })
     defer v.end(move g)
     body(mut v)

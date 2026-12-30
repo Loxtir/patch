@@ -139,7 +139,7 @@ test "a flag goes before the theme that was kept" {
 
 layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
 
-fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures } { patch_gui.draw(a, mut v) } }
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
 
 fn update(mut a: patch_gui.App, move m: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.act(move m); c }
 

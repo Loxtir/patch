@@ -299,7 +299,7 @@ test "removed folder README is not rendered once refreshed directory omits it" {
     // With README present in directory entries, folder view draws the README box.
     let v1 = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
     v1.begin()
-    provide { NoPictures } { patch_gui.folder(a, a.look(), r.clone(), "", "docs", mut v1) }
+    provide { NoPictures, patch_gui.NoTargets } { patch_gui.folder(a, a.look(), r.clone(), "", "docs", mut v1) }
     v1.finish_build()
     assert v1.decl.find(ui.key("beside").child("main").child("readme")) is .Some(_)
 
@@ -307,7 +307,7 @@ test "removed folder README is not rendered once refreshed directory omits it" {
     a.store.land(patch.Landed { key: patch.Query.Dir { repo: r.clone(), rev: "", path: "docs" }.key(), result: .Ok(.Dir { entries: without_readme }) }, 2_000)
     let v2 = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
     v2.begin()
-    provide { NoPictures } { patch_gui.folder(a, a.look(), r, "", "docs", mut v2) }
+    provide { NoPictures, patch_gui.NoTargets } { patch_gui.folder(a, a.look(), r, "", "docs", mut v2) }
     v2.finish_build()
     assert v2.decl.find(ui.key("beside").child("main").child("readme")) is .None
 }

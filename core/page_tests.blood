@@ -118,3 +118,35 @@ test "a page asks for more once it knows more" {
     s.land(patch.Landed { key: patch.Query.Repo { repo: repo.clone() }.key(), result: .Err(.NotFound) }, 20)
     assert s.error(.Repo { repo }) is .Some(.NotFound)
 }
+
+test "a page is prefetched with its main questions, and never fans out" {
+    let r = patch.RepoId { owner: "a", name: "b" }
+    let cases: Vec<(patch.Page, Vec<str>)> = [
+        (.Home { search: "" }, ["my-repos"]),
+        (.Home { search: "cli" }, ["find-repos cli"]),
+        (.Code { repo: r.clone(), rev: "", path: "" }, ["repo a/b", "dir a/b :", "readme a/b :"]),
+        (.Code { repo: r.clone(), rev: "dev", path: "src" }, ["repo a/b", "dir a/b dev:src"]),
+        (.File { repo: r.clone(), rev: "", path: "x.rs" }, ["repo a/b", "blob a/b :x.rs"]),
+        (.File { repo: r.clone(), rev: "", path: "x.md" }, ["repo a/b", "blob a/b :x.md", "page a/b :x.md"]),
+        (.Commits { repo: r.clone(), rev: "dev", path: "x", page: 2 }, ["repo a/b", "commits2 a/b dev:x"]),
+        (.Commit { repo: r.clone(), sha: "abc" }, ["repo a/b", "commit a/b abc"]),
+        (.Releases { repo: r.clone(), page: 1 }, ["repo a/b", "releases1 a/b"]),
+        (.Tickets { repo: r.clone(), pulls: true, search: patch.OPEN, page: 3 }, ["repo a/b", "tickets3 a/b true is:open"]),
+        (.NewIssue { repo: r.clone() }, ["repo a/b", "issue-meta a/b"]),
+        (.Thread { repo: r.clone(), number: 7, tab: .Talk }, ["repo a/b", "thread a/b 7"]),
+        (.Thread { repo: r.clone(), number: 7, tab: .Files }, ["repo a/b", "thread a/b 7", "files1 a/b 7"]),
+        (.Thread { repo: r.clone(), number: 7, tab: .Commits }, ["repo a/b", "thread a/b 7", "pull-commits a/b 7"]),
+        (.Thread { repo: r.clone(), number: 7, tab: .Checks }, ["repo a/b", "thread a/b 7", "checks a/b 7"]),
+        (.Actions { repo: r.clone(), workflow: 5, page: 2 }, ["repo a/b", "workflows a/b", "runs2 a/b 5"]),
+        (.Run { repo: r.clone(), id: 8, job: 9 }, ["repo a/b", "run a/b 8"]),
+    ]
+    let s = patch.Store.new()
+    for c in cases {
+        let asked = [q.key() for q in c.0.prefetch_wants(s)]
+        assert asked == c.1
+        // The page asks each of them itself in the end. A thread's tab has to wait for the thread.
+        if c.0 is .Thread { .. } { continue }
+        let wanted = [q.key() for q in c.0.wants(s)]
+        for key in asked { assert wanted.contains(key) }
+    }
+}
