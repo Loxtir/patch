@@ -403,7 +403,11 @@ pub fn is_markdown(path: str) -> bool {
 /// The questions whose answers change by themselves while something runs.
 pub fn Page.live(p: Page) -> Vec<Query> {
     match p {
-        .Run { repo, id, .. } => [.Run { repo: repo.clone(), id }, .RunJobs { repo: repo.clone(), id }]
+        .Run { repo, id, job } => if job == 0 {
+            [.Run { repo: repo.clone(), id }, .RunJobs { repo: repo.clone(), id }, .RunArtifacts { repo: repo.clone(), id }]
+        } else {
+            [.Run { repo: repo.clone(), id }, .RunJobs { repo: repo.clone(), id }]
+        }
         .Actions { repo, workflow, page } => [.Runs { repo: repo.clone(), workflow, page }]
         .Thread { repo, number, .. } => [.PullChecks { repo: repo.clone(), number }]
         _ => []

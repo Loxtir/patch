@@ -882,6 +882,7 @@ test "a prefetch costs its requests, without those that wouldn't go out" {
     assert patch.Query.RunArtifacts { repo: r.clone(), id: 1 }.prefetch_cost() == 1
     assert patch.Query.PullCommits { repo: r.clone(), number: 1 }.prefetch_cost() == 3
     assert patch.Query.ReviewThreads { repo: r.clone(), number: 1 }.prefetch_cost() == 3
+    assert patch.Query.Contributors { repo: r.clone() }.prefetch_cost() == 2
     assert thread_q(1).prefetch_cost() == 1
     let qs = patch.Page.Run { repo: r.clone(), id: 1, job: 0 }.prefetch_wants(s)
     assert s.prefetch_cost(qs, 0) == 8
@@ -948,15 +949,22 @@ test "Store.known_pull identifies PRs across Tickets, Thread.linked, Run, Runs, 
     assert s.known_pull(r, 13) == .Some(.Merged)
     assert s.known_pull(r, 14) is .None
 
-    // Cached Thread.linked: linked PR returns state, linked Issue returns None.
+    // Cached Thread.linked: same-repo PR returns state, cross-repo PR is ignored, Issue returns None.
     let issue_with_links = make_thread(20, .Open, false, [
-        patch.Linked { number: 21, title: "Linked PR", state: .Draft, is_pull: true },
-        patch.Linked { number: 22, title: "Linked Issue", state: .Open, is_pull: false },
+        patch.Linked { number: 21, title: "Linked PR", state: .Draft, is_pull: true, repo: "a/b" },
+        patch.Linked { number: 22, title: "Linked Issue", state: .Open, is_pull: false, repo: "a/b" },
+        patch.Linked { number: 23, title: "Cross-repo PR", state: .Open, is_pull: true, repo: "other/repo" },
     ])
     s.land(patch.Landed { key: patch.Query.Thread { repo: r.clone(), number: 20 }.key(), result: .Ok(.Thread { thread: issue_with_links }) }, 10)
     assert s.known_pull(r, 20) is .None
     assert s.known_pull(r, 21) == .Some(.Draft)
     assert s.known_pull(r, 22) is .None
+    assert s.known_pull(r, 23) is .None
+
+    // Newer cached Tickets search deterministically wins over an older cached search for the same PR.
+    let pr_newer_merged = patch.Ticket { number: 11, title: "Open PR", is_pull: true, state: .Merged, author: patch.Actor { login: "mona", avatar: "" }, created: 0, closed: 0, labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0 }
+    s.land(patch.Landed { key: patch.Query.Tickets { repo: r.clone(), pulls: true, search: "is:closed", page: 1 }.key(), result: .Ok(.Tickets { tickets: [pr_newer_merged], total: 1, open: 0, closed: 1 }) }, 15)
+    assert s.known_pull(r, 11) == .Some(.Merged)
 
     // Cached Run and Runs: matching pull returns Some(Open), other repo does not collide.
     s.land(patch.Landed { key: patch.Query.Run { repo: r.clone(), id: 1 }.key(), result: .Ok(.Run { run: make_run(1, .Passed, 30) }) }, 10)
@@ -1033,9 +1041,26 @@ test "live-job speculative Log NotFound clears when dropped from active and refe
     s3.land(patch.Landed { key: q_log.key(), result: .Err(.NotFound) }, 1_100)
     s3.sync(page.wants(s3), 1, 1_100)
     assert s3.error(q_log.clone()) is .Some(.NotFound) && s3.take_jobs().len() == 0
+
+    // Ordering 3: speculative Log is STILL in flight while job transitions Running -> Passed before old 404 returns.
+    let s4 = patch.Store.new()
+    s4.sync(page.wants(s4), 1, 1_000)
+    let _ = s4.take_jobs()
+    s4.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Running)] }) }, 1_050)
+    s4.sync(page.wants(s4), 1, 1_050)
+    // Job finishes while the original speculative Log is still in flight.
+    s4.poll(q_jobs.clone(), 6_000)
+    let _ = s4.take_jobs()
+    s4.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Passed)] }) }, 6_050)
+    s4.sync(page.wants(s4), 1, 6_050)
+    // Old speculative 404 lands and is discarded as stale, so the next sync fetches the real log!
+    s4.land(patch.Landed { key: q_log.key(), result: .Err(.NotFound) }, 6_100)
+    assert s4.error(q_log.clone()) is .None
+    s4.sync(page.wants(s4), 1, 6_100)
+    assert keys(s4.take_jobs()) == [q_log.key()]
 }
 
-test "Store.is_live follows both split Run and RunJobs while active" {
+test "Store.is_live follows both split Run and RunJobs while active and stops on terminal errors" {
     let r = repo()
     let page = patch.Page.Run { repo: r.clone(), id: 8, job: 0 }
     let q_run = patch.Query.Run { repo: r.clone(), id: 8 }
@@ -1049,16 +1074,26 @@ test "Store.is_live follows both split Run and RunJobs while active" {
     s.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Running)] }) }, 10)
     assert s.is_live(page)
 
-    // Both finished -> not live.
-    s.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Passed)] }) }, 20)
+    // Direction 1: RunJobs poll fails terminally while Run is Passed -> must NOT keep polling Run forever!
+    s.poll(q_jobs.clone(), 5_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q_jobs.key(), result: .Err(.RateLimited) }, 5_050)
     assert !s.is_live(page)
 
-    // Run itself is Queued while jobs are empty -> live!
-    s.land(patch.Landed { key: q_run.key(), result: .Ok(.Run { run: make_run(8, .Queued, 0) }) }, 30)
-    assert s.is_live(page)
+    // Direction 2: Run is Queued and its poll fails terminally while RunJobs is Passed -> must NOT keep polling RunJobs!
+    let s2 = patch.Store.new()
+    s2.sync(page.wants(s2), 1, 0)
+    let _ = s2.take_jobs()
+    s2.land(patch.Landed { key: q_run.key(), result: .Ok(.Run { run: make_run(8, .Queued, 0) }) }, 10)
+    s2.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Passed)] }) }, 10)
+    assert s2.is_live(page)
+    s2.poll(q_run.clone(), 5_000)
+    let _ = s2.take_jobs()
+    s2.land(patch.Landed { key: q_run.key(), result: .Err(.RateLimited) }, 5_050)
+    assert !s2.is_live(page)
 
     // Inactive (navigated away) -> not live.
-    s.sync([patch.Query.MyRepos], 2, 40)
+    s.sync([patch.Query.MyRepos], 2, 6_000)
     assert !s.is_live(page)
 }
 

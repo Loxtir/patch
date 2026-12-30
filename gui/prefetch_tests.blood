@@ -347,8 +347,8 @@ test "more pages than the queue holds go out bit by bit, and never beside what t
         ticks += 1
         assert ticks < 100
     }
-    // A repository's page asks four things, so seven of them (28 requests) fit inside MAX_BULK_COST (30).
-    assert seen.len() == 28 && seen.contains("contributors a/r6") && !seen.contains("repo a/r7")
+    // A repository's page asks four queries costing 5 requests (Contributors costs 2), so six repos (24 queries, cost 30) fit inside MAX_BULK_COST (30).
+    assert seen.len() == 24 && seen.contains("contributors a/r5") && !seen.contains("repo a/r6")
     assert d.a.store.prefetch_flying == 0 && d.a.chores.len() == 0
 }
 

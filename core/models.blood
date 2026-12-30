@@ -241,7 +241,7 @@ pub struct Thread {
     pub more: str
 }
 
-pub struct Linked { pub number: u64, pub title: str, pub state: TicketState, pub is_pull: bool }
+pub struct Linked { pub number: u64, pub title: str, pub state: TicketState, pub is_pull: bool, pub repo: str = "" }
 
 /// What only a pull request has.
 pub struct Pull {

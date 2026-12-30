@@ -150,7 +150,10 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
                 let _ = s.asked.remove(key)
             } else {
                 let since: Option<u64> = if a.unused_since is .Some(t) { .Some(t) } else { .Some(now_ms) }
-                s.asked.insert(key.clone(), Asked { unused_since: since, retries: 0, ..a })
+                // A speculative job log discovered to be live must not land later as a terminal 404
+                // if the job finishes before the old request returns.
+                let stale = a.stale || (a.loading && !s.answers.contains(key) && key.starts_with("log "))
+                s.asked.insert(key.clone(), Asked { stale, unused_since: since, retries: 0, ..a })
             }
         }
     }
@@ -574,25 +577,30 @@ pub fn Store.known_pull(s: Store, repo: RepoId, number: u64) -> Option<TicketSta
     }
     let slug = repo.slug()
     let has_ticket = false
+    let ticket_at: u64 = 0
     let ticket_pull: Option<TicketState> = .None
     let has_linked = false
+    let linked_at: u64 = 0
     let linked_pull: Option<TicketState> = .None
     let from_run = false
     s.answers.for_each { key, ans =>
         if key_repo_is(key, slug) {
+            let fetched_at = if s.asked.lookup(key) is .Some(a) { a.fetched_at_ms } else { 0 }
             match ans {
                 .Tickets { tickets, .. } => {
                     for t in tickets {
-                        if t.number == number {
+                        if t.number == number && (!has_ticket || fetched_at >= ticket_at) {
                             has_ticket = true
+                            ticket_at = fetched_at
                             ticket_pull = if t.is_pull { .Some(t.state) } else { .None }
                         }
                     }
                 }
                 .Thread { thread } => {
                     for l in thread.linked {
-                        if l.number == number {
+                        if l.number == number && (l.repo.is_empty() || l.repo == slug) && (!has_linked || fetched_at >= linked_at) {
                             has_linked = true
+                            linked_at = fetched_at
                             linked_pull = if l.is_pull { .Some(l.state) } else { .None }
                         }
                     }
@@ -692,7 +700,8 @@ pub fn Store.each_file(s: Store, page: Page, f: FileDiff -> () from { f }) {
 /// doesn't show, like one that was prefetched for another tab, isn't followed.
 pub fn Store.is_live(s: Store, p: Page) -> bool {
     for q in p.live() {
-        if !s.active.contains(q.key()) { continue }
+        let key = q.key()
+        if !s.active.contains(key) || s.errors.contains(key) { continue }
         let .Some(answer) = s.look(q) else { continue }
         let live = match answer {
             .Run { run } => run.check.is_live()

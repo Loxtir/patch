@@ -133,6 +133,7 @@ pub fn Query.prefetch_cost(q: Query) -> u64 {
         .RunJobs { .. } => 5
         .PullCommits { .. } => 3
         .ReviewThreads { .. } => 3
+        .Contributors { .. } => 2
         _ => 1
     }
 }
@@ -541,9 +542,9 @@ priv fn thread_query(number: u64, after: str) -> str {
     let shared = if after.is_empty() {
         "number title state author{...A} authorAssociation createdAt bodyHTML reactionGroups{content reactors{totalCount}} labels(first:30){nodes{name color}} assignees(first:20){nodes{login avatarUrl(size:80)}} milestone{title progressPercentage} participants(first:30){totalCount nodes{login avatarUrl(size:80)}} comments{totalCount}"
     } else { "number" }
-    let issue = if after.is_empty() { "stateReason linked:closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{number title state isDraft}}" } else { "" }
+    let issue = if after.is_empty() { "stateReason linked:closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{number title state isDraft repository{nameWithOwner}}}" } else { "" }
     let pull = if after.is_empty() {
-        "isDraft headRefName baseRefName headRepositoryOwner{login} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{login} reviewDecision mergeable linked:closingIssuesReferences(first:10){nodes{number title state stateReason}} reviewRequests(first:20){nodes{requestedReviewer{...on User{login avatarUrl(size:80)} ...on Team{name avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state}} last:commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
+        "isDraft headRefName baseRefName headRepositoryOwner{login} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{login} reviewDecision mergeable linked:closingIssuesReferences(first:10){nodes{number title state stateReason repository{nameWithOwner}}} reviewRequests(first:20){nodes{requestedReviewer{...on User{login avatarUrl(size:80)} ...on Team{name avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state}} last:commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
     } else { "" }
     "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){issueOrPullRequest(number:$number){__typename ...on Issue{$shared $issue events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $EVENT_FIELDS}}} ...on PullRequest{$shared $pull events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES,$PULL_EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $EVENT_FIELDS$PULL_EVENT_FIELDS}}}}}} $ACTOR $COMMIT"
 }

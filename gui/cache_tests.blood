@@ -338,24 +338,16 @@ test "files_box renders latest commit banner immediately from Dir without waitin
     v.finish_build()
     assert view_says(v, "Ship Wave 1") && view_says(v, "42 Commits") && !view_says(v, "Loading the latest commit…")
 
-    // When Dir omits newest/all (e.g. fixture), files_box falls back to Latest part 0.
-    let a2 = patch_gui.App.new_at(.Code { repo: r.clone(), rev: "", path: "src" }, true, NOW, 1_000)
+    // When Dir has no commit metadata (e.g. a tree SHA), files_box shows History cleanly without "0 Commits" or loading text.
+    let a2 = patch_gui.App.new_at(.Code { repo: r.clone(), rev: "", path: "" }, true, NOW, 1_000)
     let _ = a2.store.take_jobs()
-    let sub_entries: Vec<patch.TreeEntry> = [patch.TreeEntry { name: "b.rs", path: "src/b.rs", kind: .File, size: 10 }]
-    a2.land(patch.Landed { key: patch.Query.Dir { repo: r.clone(), rev: "", path: "src" }.key(), result: .Ok(.Dir { entries: sub_entries.clone(), newest: .None, all: 0 }) })
-    let v_wait = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
-    v_wait.begin()
-    provide { NoPictures, patch_gui.NoTargets } { patch_gui.files_box(a2, a2.look(), r.clone(), "", "src", mut v_wait) }
-    v_wait.finish_build()
-    assert view_says(v_wait, "Loading the latest commit…")
-
-    let fallback = patch.Commit { sha: "0123456789", title: "Fallback commit", body: "", author: patch.Actor { login: "mona", avatar: "" }, at: NOW - 60, check: .None, parents: [] }
-    a2.land(patch.Landed { key: patch.latest_query(r, "", "src", sub_entries, 0).key(), result: .Ok(.Latest { newest: .Some(fallback), all: 3, each: [.None] }) })
-    let v_fb = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
-    v_fb.begin()
-    provide { NoPictures, patch_gui.NoTargets } { patch_gui.files_box(a2, a2.look(), r, "", "src", mut v_fb) }
-    v_fb.finish_build()
-    assert view_says(v_fb, "Fallback commit") && view_says(v_fb, "History") && !view_says(v_fb, "Loading the latest commit…")
+    let sub_entries: Vec<patch.TreeEntry> = [patch.TreeEntry { name: "b.rs", path: "b.rs", kind: .File, size: 10 }]
+    a2.land(patch.Landed { key: patch.Query.Dir { repo: r.clone(), rev: "", path: "" }.key(), result: .Ok(.Dir { entries: sub_entries, newest: .None, all: 0 }) })
+    let v_no_head = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
+    v_no_head.begin()
+    provide { NoPictures, patch_gui.NoTargets } { patch_gui.files_box(a2, a2.look(), r, "", "", mut v_no_head) }
+    v_no_head.finish_build()
+    assert view_says(v_no_head, "History") && !view_says(v_no_head, "0 Commits") && !view_says(v_no_head, "Loading the latest commit…")
 }
 
 test "Run page polls split Run and RunJobs and renders progressively" {
@@ -379,11 +371,23 @@ test "Run page polls split Run and RunJobs and renders progressively" {
     assert view_says(v1, "CI #3") && view_says(v1, "–")
     assert v1.decl.find(ui.key("run").child("cols").child("main").child("jobs").child("wait")) is .Some(_)
 
-    // Poll dispatches both Run and RunJobs once RunJobs is no longer in-flight.
+    // Poll on summary dispatches Run, RunJobs, and RunArtifacts once none are in-flight.
     a.land(patch.Landed { key: patch.Query.RunJobs { repo: r.clone(), id: 8 }.key(), result: .Ok(.RunJobs { jobs: [patch.Job { id: 9, name: "test", check: .Running, started: NOW, ended: 0, steps: [], runner: "ubuntu" }] }) })
+    a.land(patch.Landed { key: patch.Query.RunArtifacts { repo: r.clone(), id: 8 }.key(), result: .Ok(.RunArtifacts { artifacts: [] }) })
     a.now_ms = 6_000
     a.act(.Poll)
-    assert keys(a.store.take_jobs()) == ["run a/b 8", "run-jobs a/b 8"]
+    assert keys(a.store.take_jobs()) == ["run a/b 8", "run-jobs a/b 8", "run-artifacts a/b 8"]
+
+    // Artifact failure is exposed in summary rather than silently looking like zero artifacts.
+    let a_art = patch_gui.App.new_at(.Run { repo: r.clone(), id: 8, job: 0 }, true, NOW, 1_000)
+    let _ = a_art.store.take_jobs()
+    a_art.land(patch.Landed { key: patch.Query.Run { repo: r.clone(), id: 8 }.key(), result: .Ok(.Run { run: run.clone() }) })
+    a_art.land(patch.Landed { key: patch.Query.RunArtifacts { repo: r.clone(), id: 8 }.key(), result: .Err(.Refused { why: "Artifacts unavailable" }) })
+    let v_art = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
+    v_art.begin()
+    provide { NoPictures, patch_gui.NoTargets } { patch_gui.run_page(a_art, a_art.look(), r.clone(), 8, 0, mut v_art) }
+    v_art.finish_build()
+    assert view_says(v_art, "Artifacts unavailable")
 
     // On a job log page: a live job suppresses speculative log errors; a finished job with expired log shows the message.
     let a_job = patch_gui.App.new_at(.Run { repo: r.clone(), id: 8, job: 9 }, true, NOW, 1_000)

@@ -263,7 +263,7 @@ test "Run, RunJobs, and RunArtifacts execute as independent REST queries" {
 
 test "Page.live returns split Run and RunJobs queries" {
     let r = patch.RepoId { owner: "a", name: "b" }
-    assert [q.key() for q in patch.Page.Run { repo: r.clone(), id: 8, job: 0 }.live()] == ["run a/b 8", "run-jobs a/b 8"]
+    assert [q.key() for q in patch.Page.Run { repo: r.clone(), id: 8, job: 0 }.live()] == ["run a/b 8", "run-jobs a/b 8", "run-artifacts a/b 8"]
     assert [q.key() for q in patch.Page.Run { repo: r.clone(), id: 8, job: 9 }.live()] == ["run a/b 8", "run-jobs a/b 8"]
     assert [q.key() for q in patch.Page.Actions { repo: r.clone(), workflow: 2, page: 1 }.live()] == ["runs1 a/b 2"]
     assert [q.key() for q in patch.Page.Thread { repo: r.clone(), number: 7, tab: .Checks }.live()] == ["checks a/b 7"]
