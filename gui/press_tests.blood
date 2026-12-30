@@ -278,7 +278,7 @@ test "on every screen, what goes somewhere is a link and the rest is not" {
 
 fn address(to: patch_gui.Link) -> str {
     match to {
-        .Page { page } => page.url()
+        .Page { page, .. } => page.url()
         .Web { url } | .Both { url, .. } => url.clone()
     }
 }

@@ -127,7 +127,7 @@ priv fn crumbs(l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<
             if i > 0 { so_far.push("/") }
             so_far.push(parts[i])
             if i + 1 == parts.len() { say(mut v, parts[i], bold(16.0), l.fg) }
-            else { link(mut v, "c$i", parts[i], regular(16.0), l.accent, l.accent, .Hug, .Page { page: .Code { repo: repo.clone(), rev: rev.clone(), path: so_far.clone() } }) }
+            else { link(mut v, "c$i", parts[i], regular(16.0), l.accent, l.accent, .Hug, .Page { page: .Code { repo: repo.clone(), rev: rev.clone(), path: so_far.clone() }, prefetch: .Force { mode: .None } }) }
         }
         round_button(mut v, l, "Copy path", .Copy, true, .Plain { act: .Copy { text: path.clone() } })
     }
@@ -171,7 +171,7 @@ priv fn tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui
                 }
                 line(mut v, "n", patch.base_name(bare), regular(14.0), l.fg, .Fill)
             }
-            on_link(mut v, .Page { page: if is_dir { patch.Page.Code { repo: repo.clone(), rev: rev.clone(), path: bare } } else { patch.Page.File { repo: repo.clone(), rev: rev.clone(), path: bare } } })
+            on_link(mut v, .Page { page: if is_dir { patch.Page.Code { repo: repo.clone(), rev: rev.clone(), path: bare } } else { patch.Page.File { repo: repo.clone(), rev: rev.clone(), path: bare } }, prefetch: .Force { mode: .None } })
             n += 1
             if n > 1500 { break }
         }

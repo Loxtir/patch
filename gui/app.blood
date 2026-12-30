@@ -155,14 +155,20 @@ pub fn App.new(page: patch.Page, system_dark: bool, now: i64) -> App { App.new_a
 
 /// The app at a page, with an explicit initial monotonic clock reading in milliseconds.
 pub fn App.new_at(page: patch.Page, system_dark: bool, now: i64, now_ms: u64) -> App {
+    App.new_with_disk(page, system_dark, now, now_ms, [], 0)
+}
+
+/// The app at a page, seeded with unexpired persistent disk cache entries before the initial `ask`.
+pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: u64, disk_entries: Vec<(str, u64)>, wall_now_ms: u64) -> App {
     let a = App {
         store: patch.Store.new(), page: page.clone(), back: [], forward: [], theme_mode: .Auto, system_dark, dark: system_dark,
-        prefetch_mode: .Hover, prefetcher: Prefetcher.new(),
+        prefetch_mode: .Viewport, prefetcher: Prefetcher.new(),
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: "",
     }
+    if disk_entries.len() > 0 { a.store.seed_disk(disk_entries, now_ms, wall_now_ms) }
     a.start_draft()
     a.ask()
     a

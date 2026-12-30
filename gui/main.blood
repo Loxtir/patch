@@ -131,20 +131,22 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
     let bucket = patch.rollout_bucket()
     let avatars = std.path.join(std.sys.cache_dir() ?? std.sys.temp_dir(), "patch/avatars")
     let _ = try std.sys.Fs.make_dir_all(avatars)
+    let cache_dir = if flags.shot.is_empty() { patch.cache_dir() } else { "" }
+    if !cache_dir.is_empty() { let _ = try std.sys.Fs.make_dir_all(cache_dir) }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..WORKERS { let t = fork { patch.work(jobs, landed) { => {} } }; tasks.push_linear(move t) }
+        for _ in 0..WORKERS { let t = fork { patch.work_cached(cache_dir.clone(), jobs, landed) { => {} } }; tasks.push_linear(move t) }
         for _ in 0..PAINTERS { let t = fork { paint_worker(avatars, wanted, art) }; tasks.push_linear(move t) }
         for _ in 0..RUNNERS { let t = fork { run_errands(errands, reports) }; tasks.push_linear(move t) }
         if flags.shot.is_empty() {
-            for _ in 0..PREFETCH_WORKERS { let t = fork { patch.work(ahead, landed) { => {} } }; tasks.push_linear(move t) }
+            for _ in 0..PREFETCH_WORKERS { let t = fork { patch.work_cached(cache_dir.clone(), ahead, landed) { => {} } }; tasks.push_linear(move t) }
             let t = fork { patch.keep_updated(site, bucket, ask_update, news) }
             tasks.push_linear(move t)
             let auto = flags.theme == .Auto
             let t = fork { provide { SystemTheme.Tools(config.clone()) } { watch_theme(system, auto, THEME_EVERY_S.to_u64() * 1_000_000_000, watch_themes, themes) } }
             tasks.push_linear(move t)
         }
-        status = window(flags.clone(), system ?? DARK_BY_DEFAULT, icons, kept_prefetch(), jobs, landed, ahead, links, wishes, wanted, art, ask_update, news, errands, reports, themes, watch_themes)
+        status = window(flags.clone(), system ?? DARK_BY_DEFAULT, icons, kept_prefetch(), cache_dir, jobs, landed, ahead, links, wishes, wanted, art, ask_update, news, errands, reports, themes, watch_themes)
         // A cancelled task still waits for its `gh`, and nobody is waiting for the answer.
         std.os.exit(status)
         jobs.close()
@@ -174,21 +176,63 @@ pub fn window_spec(macos: bool, w: f32, h: f32, dark: bool) -> ui.app.WindowSpec
     }
 }
 
+/// Lazily hydrates any active queries queued for disk loading, looping so Wave-2 queries
+/// discovered from hydrated Wave-1 answers also hydrate immediately before Frame 1 / navigation.
+priv fn hydrate_disk(mut a: App, disk: patch.DiskCache) -> bool needs { std.sys.Fs } {
+    if disk.dir.is_empty() { return false }
+    let any = false
+    for _ in 0..4 {
+        let loads = a.store.take_disk_loads()
+        if loads.len() == 0 { break }
+        let round = false
+        for q in move loads {
+            if disk.read_and_replay(q) is .Some(ans) {
+                if a.store.hydrate(q, move ans, a.visit_epoch, a.now_ms) {
+                    round = true
+                    any = true
+                }
+            } else {
+                a.store.hydrate_miss(move q, a.visit_epoch, a.now_ms)
+            }
+        }
+        if round {
+            a.laid.clear()
+            a.rows.clear()
+            a.ask()
+        }
+    }
+    any
+}
+
+/// Applies queued disk index saves and deletions from `Store` to `DiskCache`.
+priv fn sync_disk(mut a: App, mut disk: patch.DiskCache) needs { std.sys.Fs } {
+    let saves = a.store.take_disk_saves()
+    let deletes = a.store.take_disk_deletes()
+    for item in move saves { disk.note_saved(item.0, item.1) }
+    if deletes.len() > 0 { disk.delete_keys(deletes) }
+}
+
 /// The window's own thread: draw, take what has arrived, ask for what is missing.
-priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: PrefetchMode, jobs: std.sync.Channel<patch.Query>, landed: std.sync.Channel<patch.Landed>,
+priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: PrefetchMode, cache_dir: str, jobs: std.sync.Channel<patch.Query>, landed: std.sync.Channel<patch.Landed>,
     ahead: std.sync.Channel<patch.Query>, links: std.sync.Channel<Targets.Note>, wishes: std.sync.Channel<str>,
     wanted: std.sync.Channel<str>, art: std.sync.Channel<Art>, ask_update: std.sync.Channel<()>, news: std.sync.Channel<patch.UpdateStatus>,
     errands: std.sync.Channel<Errand>, reports: std.sync.Channel<Report>, themes: std.sync.Channel<bool>, watch_themes: std.sync.Channel<bool>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let a = App.new_at(flags.page.clone(), system_dark, now(), now_ms())
+    // A picture of a page asks for that page and nothing else, without touching the persistent cache.
+    let ahead_of_time = flags.shot.is_empty()
+    let wall_ms = patch.wall_now_ms()
+    let disk = if ahead_of_time { patch.DiskCache.open(cache_dir, wall_ms) } else { patch.DiskCache.disabled() }
+    let a = App.new_with_disk(flags.page.clone(), system_dark, now(), now_ms(), disk.seed_entries(), wall_ms)
     a.wear(flags.theme)
     a.prefetch_mode = prefetch
-    // A picture of a page asks for that page and nothing else.
-    let ahead_of_time = flags.shot.is_empty()
     a.w = flags.w
     a.h = flags.h
     a.split = flags.split
     if flags.menu != .None { a.act(.Pop { menu: flags.menu }) }
     for f in flags.flips { let _ = a.open.insert(f.clone()) }
+    // Hydrate Frame 1 from disk immediately and dispatch initial SWR/miss network jobs up front.
+    let _ = hydrate_disk(mut a, disk)
+    sync_disk(mut a, mut disk)
+    for q in move a.store.take_jobs() { let _ = jobs.try_send(move q) }
     let ruler = Ruler.new()
     let r = ui.app.Runner.open<ui.app.Main, Do>()
     defer r.close()
@@ -224,7 +268,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 if s.is_live() { sh.every("live", std.time.seconds(5), .Poll) }
             },
             { _, s, mut v =>
-                if s.prefetch_mode == .None || !ahead_of_time { provide { Pictures.Loaded(s.pictures, wishes), NoTargets } { draw(s, mut v) } }
+                if !ahead_of_time { provide { Pictures.Loaded(s.pictures, wishes), NoTargets } { draw(s, mut v) } }
                 else { provide { Pictures.Loaded(s.pictures, wishes), Targets.Noted(s.page, s.visit, links) } { draw(s, mut v) } }
             },
             { mut s, move act, mut c => s.now = now(); s.now_ms = now_ms(); s.step(move act, mut c) })
@@ -241,14 +285,27 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             if a.dark != was { changed = true }
         }
         while move (landed.try_recv()) is .Ok(x) {
+            let switched_login = ""
+            if x.key == "me" && x.result is .Ok(.Me { me }) && !me.login.is_empty() {
+                switched_login = me.login.clone()
+            }
             if !a.store.is_prefetching(x.key) { changed = true }
             a.land(move x)
+            if !switched_login.is_empty() && disk.set_account(switched_login) {
+                a.store.reset_for_account_switch()
+                a.laid.clear()
+                a.rows.clear()
+                a.ask()
+                changed = true
+            }
         }
         while move (reports.try_recv()) is .Ok(x) { a.report(move x); changed = true }
         let before_tick = a.store.flying
         a.store.tick(a.now_ms)
         if a.store.flying != before_tick { changed = true }
         a.store.sweep(a.now_ms)
+        if hydrate_disk(mut a, disk) { changed = true }
+        sync_disk(mut a, mut disk)
         for e in move std.mem.take(mut a.errands) { let _ = errands.try_send(move e) }
         for q in move a.store.take_jobs() { let _ = jobs.try_send(move q) }
         while move (wishes.try_recv()) is .Ok(url) {
@@ -319,6 +376,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             }
         }
     }
+    disk.flush()
     if r.has_open_error(ui.app.MAIN) { 2 } else { 0 }
 }
 

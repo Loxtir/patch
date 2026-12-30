@@ -5,29 +5,27 @@
 ///
 /// Caching follows TanStack Query semantics:
 /// - `staleTime`: `.Me` and `.Repo` stay fresh for 60s; all other queries are immediately stale.
-/// - `gcTime`: unused entries remain cached for 5 minutes after leaving the active view, then are
-///   evicted by `sweep` (alongside the `ROOM` memory cap).
+/// - `gcTime`: unused entries remain cached for 24 hours after leaving the active view (and across
+///   restarts on disk), then are evicted by `sweep` (alongside the `ROOM` memory cap).
 /// - Stale-while-revalidate: revisiting a view (or refocusing the window) serves cached data
 ///   immediately while enqueuing at most one background refresh per visit epoch.
 /// - Transient retry: read failures where `ApiError.is_transient()` is true retry up to 3 times
 ///   with exponential backoff (1s, 2s, 4s) while the query remains active.
 ///
-/// Prefetches (`prefetch`, `take_prefetch_jobs`) ask for what may be wanted next. They only go out
-/// while the active view waits for nothing, and nobody hears of them: not in `flying`, not when they
-/// fail. When the view turns out to want a question that is already out, it takes that one over.
+/// Prefetches (`prefetch`, `take_prefetch_jobs`) ask for what may be wanted next, only when there
+/// is zero unexpired cache (neither in memory nor on disk). They only go out while the active view
+/// waits for nothing, and nobody hears of them: not in `flying`, not when they fail. When the view
+/// turns out to want a question that is already out, it takes that one over.
 namespace patch
 
-/// How long an unused cached entry stays in memory before garbage collection (5 minutes).
-pub const GC_TIME_MS: u64 = 300_000
+/// How long an unused cached entry stays cached before garbage collection (24 hours).
+pub const GC_TIME_MS: u64 = 86_400_000
 
 /// Maximum automatic retries after a transient failure (initial attempt + 3 retries = 4 total).
 pub const MAX_RETRIES: u64 = 3
 
 /// Initial retry backoff delay in milliseconds; doubles on each retry (1s, 2s, 4s).
 pub const RETRY_BASE_MS: u64 = 1_000
-
-/// How long a prefetch leaves an answer alone, whatever its `staleTime`.
-pub const PREFETCH_FRESH_MS: u64 = 30_000
 
 /// How long a prefetch leaves a question alone after it failed.
 pub const PREFETCH_FAIL_MS: u64 = 30_000
@@ -64,6 +62,23 @@ pub struct Store {
     priv prefetch_paused_until_ms: u64
     /// How many prefetches are out. `flying` doesn't count them.
     pub prefetch_flying: u64
+    /// Unhydrated entries present in the persistent on-disk cache, using monotonic deadlines.
+    priv disk: Map<str, DiskMeta>
+    /// Keys whose current in-memory answer came from disk and hasn't been replaced by network yet.
+    priv hydrated: Set<str>
+    /// Active queries awaiting lazy hydration from disk.
+    priv disk_loads: Vec<Query>
+    /// Worker disk writes accepted by `land`, waiting to be recorded in `DiskCache`.
+    priv disk_saves: Vec<(str, DiskSaved)>
+    /// Keys invalidated, expired, or corrupt on disk, waiting to be deleted by `DiskCache`.
+    priv disk_deletes: Vec<str>
+}
+
+/// Monotonic deadlines for an unhydrated disk cache entry (avoids `u64` underflow across reboots).
+@derive(Copy)
+priv struct DiskMeta {
+    expires_at_ms: u64
+    fresh_until_ms: u64
 }
 
 /// Metadata for a tracked query key.
@@ -71,9 +86,11 @@ pub struct Store {
 /// - `used`: logical access counter for LRU eviction under `ROOM`.
 /// - `stale`: invalidated by `drop_issues` while in-flight, so the answer on its way is discarded.
 /// - `fetched_at_ms`: monotonic ms when the current cached answer landed.
+/// - `fresh_until_ms`: monotonic deadline until which `.Me`/`.Repo` stay fresh (`0` for stale queries).
 /// - `validated_epoch`: the visit epoch during which this key was last checked, fetched, or fresh.
 /// - `unused_since`: monotonic ms when this key stopped being in `active`, or `.None` while active.
 /// - `retries`: number of retries already scheduled in the current failure streak (`0..=MAX_RETRIES`).
+/// - `on_disk`: whether a corresponding entry is known to exist on disk.
 @derive(Copy)
 priv struct Asked {
     loading: bool
@@ -81,9 +98,11 @@ priv struct Asked {
     stale: bool = false
     invalidated: bool = false
     fetched_at_ms: u64 = 0
+    fresh_until_ms: u64 = 0
     validated_epoch: u64 = 0
     unused_since: Option<u64> = .None
     retries: u64 = 0
+    on_disk: bool = false
 }
 
 priv struct PendingRetry {
@@ -92,17 +111,138 @@ priv struct PendingRetry {
 }
 
 /// An answer on its way back from a worker.
-pub struct Landed { pub key: str, pub result: Result<Answer, ApiError> }
+pub struct Landed { pub key: str, pub result: Result<Answer, ApiError>, pub disk: Option<DiskSaved> = .None }
 
 /// More than this and the least recently wanted inactive answers go.
 priv const ROOM: u64 = 240
+
+priv fn is_app_stale_key(key: str) -> bool { key == "me" || key.starts_with("repo ") }
 
 pub fn Store.new() -> Store {
     Store {
         answers: Map.new(), errors: Map.new(), asked: Map.new(), active: Set.new(),
         inflight: Map.new(), retrying: Map.new(), jobs: [], turn: 0, flying: 0,
         prefetch_queue: [], prefetch_inflight: Set.new(), prefetch_stale: Set.new(), prefetch_failed: Map.new(), prefetch_paused_until_ms: 0, prefetch_flying: 0,
+        disk: Map.new(), hydrated: Set.new(), disk_loads: [], disk_saves: [], disk_deletes: [],
     }
+}
+
+/// Seeds the store's pure disk index from `(key, wall_ms)` metadata read on startup.
+/// Converts wall-clock age into monotonic deadlines so small uptimes never underflow `u64`.
+pub fn Store.seed_disk(mut s: Store, entries: Vec<(str, u64)>, now_ms: u64, wall_now_ms: u64) {
+    for item in entries {
+        let (key, wall_ms) = item
+        if key.is_empty() || s.answers.contains(key) { continue }
+        if wall_ms == 0 || wall_ms > wall_now_ms + MAX_FUTURE_SKEW_MS { continue }
+        let age_ms: u64 = if wall_now_ms > wall_ms { wall_now_ms - wall_ms } else { 0 }
+        if age_ms >= GC_TIME_MS { continue }
+        let expires_at_ms = now_ms + (GC_TIME_MS - age_ms)
+        let fresh_until_ms: u64 = if age_ms < APP_STALE_MS { now_ms + (APP_STALE_MS - age_ms) } else { 0 }
+        s.disk.insert(key.clone(), DiskMeta { expires_at_ms, fresh_until_ms })
+    }
+}
+
+/// Active queries that have unexpired on-disk entries waiting to be lazily hydrated.
+pub fn Store.take_disk_loads(mut s: Store) -> Vec<Query> { std.mem.take(mut s.disk_loads) }
+
+/// Accepted worker disk writes waiting to be indexed in `DiskCache`.
+pub fn Store.take_disk_saves(mut s: Store) -> Vec<(str, DiskSaved)> { std.mem.take(mut s.disk_saves) }
+
+/// Keys whose on-disk cache files should be deleted by `DiskCache`.
+pub fn Store.take_disk_deletes(mut s: Store) -> Vec<str> { std.mem.take(mut s.disk_deletes) }
+
+/// Installs a lazily hydrated disk answer into memory without disturbing an in-flight SWR refresh.
+/// Returns `true` if the hydrated answer was installed (i.e. no network answer had already landed).
+pub fn Store.hydrate(mut s: Store, q: Query, move answer: Answer, epoch: u64, now_ms: u64) -> bool {
+    let key = q.key()
+    let meta = s.disk.remove(key)
+    if s.answers.contains(key) { return false }
+    let is_active = s.active.contains(key)
+    let fresh_until_ms: u64 = if q.stale_time_ms() > 0 && meta is .Some(m) { m.fresh_until_ms } else { 0 }
+    let unused_since: Option<u64> = if is_active { .None } else { .Some(now_ms) }
+    match s.asked.lookup(key) {
+        .Some(a) => {
+            let validated_epoch = if a.validated_epoch > epoch { a.validated_epoch } else { epoch }
+            s.asked.insert(key.clone(), Asked {
+                used: s.turn,
+                fresh_until_ms: if a.fresh_until_ms > fresh_until_ms { a.fresh_until_ms } else { fresh_until_ms },
+                validated_epoch,
+                unused_since: if is_active { .None } else if a.unused_since is .Some(t) { .Some(t) } else { .Some(now_ms) },
+                on_disk: true,
+                ..a
+            })
+        }
+        .None => {
+            s.asked.insert(key.clone(), Asked {
+                loading: false, used: s.turn, fetched_at_ms: 0, fresh_until_ms, validated_epoch: epoch, unused_since, on_disk: true,
+            })
+        }
+    }
+    let _ = s.hydrated.insert(key.clone())
+    s.answers.insert(key, move answer)
+    s.make_room()
+    true
+}
+
+/// Handles a disk read/replay failure: forgets the corrupt disk entry, schedules its deletion,
+/// and falls back to a network fetch if the query is still active and not already loading.
+pub fn Store.hydrate_miss(mut s: Store, move q: Query, epoch: u64, now_ms: u64) {
+    let _ = now_ms
+    let key = q.key()
+    let _ = s.disk.remove(key)
+    s.disk_deletes.push(key.clone())
+    if !s.active.contains(key) || s.answers.contains(key) || s.retrying.contains(key) { return }
+    if s.asked.lookup(key) is .Some(a) && a.loading { return }
+    let _ = s.errors.remove(key)
+    s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: epoch })
+}
+
+/// Drops disk metadata, inactive memory answers, and disk-hydrated answers after a `gh auth switch`
+/// so private repository data from a previous account cannot leak.
+pub fn Store.reset_for_account_switch(mut s: Store) {
+    s.disk.clear()
+    s.disk_loads.clear()
+    s.disk_saves.clear()
+    s.disk_deletes.clear()
+    s.prefetch_queue.clear()
+    for key in s.prefetch_inflight.items_view() { let _ = s.prefetch_stale.insert(key.clone()) }
+    let drop_keys: Vec<str> = []
+    s.asked.for_each { key, a =>
+        let is_inactive = !s.active.contains(key) && !a.loading
+        let is_old_hydrated = key != "me" && s.hydrated.contains(key)
+        if is_inactive || is_old_hydrated { drop_keys.push(key.clone()) }
+    }
+    for key in drop_keys {
+        let _ = s.answers.remove(key)
+        let _ = s.errors.remove(key)
+        if s.asked.lookup(key) is .Some(a) && a.loading {
+            s.asked.insert(key.clone(), Asked { on_disk: false, fresh_until_ms: 0, ..a })
+        } else {
+            let _ = s.asked.remove(key)
+        }
+    }
+    let mark_clear: Vec<(str, Asked)> = []
+    s.asked.for_each { key, a => if a.on_disk { mark_clear.push((key.clone(), a)) } }
+    for item in mark_clear {
+        s.asked.insert(item.0.clone(), Asked { on_disk: false, ..item.1 })
+    }
+    s.hydrated.clear()
+}
+
+/// Whether `key` has an unexpired entry in the on-disk index.
+pub fn Store.has_disk(s: Store, key: str, now_ms: u64) -> bool {
+    s.disk.lookup(key) is .Some(meta) && now_ms < meta.expires_at_ms
+}
+
+/// Whether `key` has any unexpired cached answer, either in memory or on disk.
+pub fn Store.has_cached(s: Store, key: str, now_ms: u64) -> bool {
+    if s.answers.contains(key) {
+        if s.asked.lookup(key) is .Some(a) && !a.loading && !s.active.contains(key) {
+            if a.unused_since is .Some(since) && now_ms >= since + GC_TIME_MS { return false }
+        }
+        return true
+    }
+    s.has_disk(key, now_ms)
 }
 
 /// Sends a question out for the view, as `entry` describes it. A prefetch that is already out with it
@@ -170,7 +310,7 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
         // A prefetch that is out is newer than anything cached, so there is nothing to compare.
         if old is .Some(a) && !a.invalidated && !s.prefetch_inflight.contains(key) {
             let stale_ms = q.stale_time_ms()
-            if s.answers.contains(key) && stale_ms > 0 && now_ms < a.fetched_at_ms + stale_ms {
+            if s.answers.contains(key) && stale_ms > 0 && now_ms < a.fresh_until_ms {
                 s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, ..a })
                 continue
             }
@@ -179,9 +319,19 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
                 continue
             }
         }
+        // Unhydrated disk entry: schedule lazy hydration; if still within staleTime, skip network
+        // unless hydration fails (`hydrate_miss`).
+        if !s.answers.contains(key) && s.disk.lookup(key) is .Some(meta) && now_ms < meta.expires_at_ms {
+            if !s.disk_loads.any({ x => x.key() == key }) { s.disk_loads.push(q.clone()) }
+            if q.stale_time_ms() > 0 && now_ms < meta.fresh_until_ms && !s.prefetch_inflight.contains(key) {
+                continue
+            }
+        }
         let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
+        let fresh_until_ms = if old is .Some(a) { a.fresh_until_ms } else { 0 }
+        let on_disk = if old is .Some(a) { a.on_disk } else { false }
         let _ = s.errors.remove(key)
-        s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, validated_epoch: epoch })
+        s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, fresh_until_ms, validated_epoch: epoch, on_disk })
     }
     s.make_room()
 }
@@ -203,8 +353,10 @@ pub fn Store.refresh(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64)
             continue
         }
         let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
+        let fresh_until_ms = if old is .Some(a) { a.fresh_until_ms } else { 0 }
+        let on_disk = if old is .Some(a) { a.on_disk } else { false }
         let _ = s.errors.remove(key)
-        s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, validated_epoch: epoch })
+        s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, fresh_until_ms, validated_epoch: epoch, on_disk })
     }
 }
 
@@ -219,21 +371,23 @@ pub fn Store.poll(mut s: Store, move q: Query, now_ms: u64) {
     s.turn += 1
     let _ = s.active.insert(key.clone())
     let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
+    let fresh_until_ms = if old is .Some(a) { a.fresh_until_ms } else { 0 }
     let validated_epoch = if old is .Some(a) { a.validated_epoch } else { 0 }
-    s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, validated_epoch })
+    let on_disk = if old is .Some(a) { a.on_disk } else { false }
+    s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, fresh_until_ms, validated_epoch, on_disk })
 }
 
 /// The questions to hand to the workers.
 pub fn Store.take_jobs(mut s: Store) -> Vec<Query> { std.mem.take(mut s.jobs) }
 
-/// Queues what the person may want next. What is on its way, waiting, fresh enough, or failed a
-/// moment ago is left out, and so is whatever doesn't fit.
+/// Queues what the person may want next. What is on its way, waiting, already cached (in memory or
+/// on disk), or failed a moment ago is left out, and so is whatever doesn't fit.
 pub fn Store.prefetch(mut s: Store, move qs: Vec<Query>, now_ms: u64) {
     if s.is_prefetch_paused(now_ms) { return }
     for q in move qs {
         if s.prefetch_queue.len() >= MAX_PREFETCH_QUEUE { return }
         let key = q.key()
-        if !s.may_prefetch(q, key, now_ms) || s.prefetch_queue.any({ x => x.key() == key }) { continue }
+        if !s.may_prefetch(key, now_ms) || s.prefetch_queue.any({ x => x.key() == key }) { continue }
         s.prefetch_queue.push(move q)
     }
 }
@@ -243,7 +397,7 @@ pub fn Store.prefetch_cost(s: Store, qs: Vec<Query>, now_ms: u64) -> u64 {
     let cost: u64 = 0
     for q in qs {
         let key = q.key()
-        if s.may_prefetch(q, key, now_ms) && !s.prefetch_queue.any({ x => x.key() == key }) { cost += q.prefetch_cost() }
+        if s.may_prefetch(key, now_ms) && !s.prefetch_queue.any({ x => x.key() == key }) { cost += q.prefetch_cost() }
     }
     cost
 }
@@ -251,13 +405,13 @@ pub fn Store.prefetch_cost(s: Store, qs: Vec<Query>, now_ms: u64) -> u64 {
 /// How many more questions the prefetch queue takes.
 pub fn Store.prefetch_room(s: Store) -> u64 { MAX_PREFETCH_QUEUE - s.prefetch_queue.len() }
 
-/// Whether asking ahead of time would bring anything new.
-priv fn Store.may_prefetch(s: Store, q: Query, key: str, now_ms: u64) -> bool {
+/// Whether asking ahead of time would bring anything new: only when there is zero unexpired cache
+/// (neither in memory nor on disk) and nothing is already in flight or cooling off.
+priv fn Store.may_prefetch(s: Store, key: str, now_ms: u64) -> bool {
     // Every job is in `inflight` from the moment it is queued.
     if s.active.contains(key) || s.inflight.contains(key) || s.retrying.contains(key) || s.prefetch_inflight.contains(key) { return false }
     if s.prefetch_failed.lookup(key) is .Some(until) && now_ms < until { return false }
-    let fresh_ms = std.num.max(q.stale_time_ms(), PREFETCH_FRESH_MS)
-    !(s.answers.contains(key) && s.asked.lookup(key) is .Some(a) && !a.invalidated && now_ms < a.fetched_at_ms + fresh_ms)
+    !s.has_cached(key, now_ms)
 }
 
 /// The prefetches to hand to their workers: none while the view waits for anything, a retry included.
@@ -270,7 +424,7 @@ pub fn Store.take_prefetch_jobs(mut s: Store, now_ms: u64) -> Vec<Query> {
         taken += 1
         let key = q.key()
         // It may have been asked, or answered, since it was queued.
-        if !s.may_prefetch(q, key, now_ms) { continue }
+        if !s.may_prefetch(key, now_ms) { continue }
         let _ = s.prefetch_inflight.insert(key)
         s.prefetch_flying += 1
         out.push(move q)
@@ -288,16 +442,24 @@ pub fn Store.is_prefetching(s: Store, key: str) -> bool { s.prefetch_inflight.co
 /// Files a prefetch that nobody took over. An answer waits in the cache like that of a page the
 /// person left, and a failure is only remembered to not repeat it at once.
 priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
-    let Landed { key, result } = move l
+    let Landed { key, result, disk } = move l
     let _ = s.prefetch_inflight.remove(key)
     s.prefetch_flying -= 1
     let stale = s.prefetch_stale.remove(key)
     match move result {
         .Ok(answer) => {
-            if stale { return }
+            if stale {
+                if disk is .Some(_) { s.disk_deletes.push(key) }
+                return
+            }
             let _ = s.errors.remove(key)
             let _ = s.prefetch_failed.remove(key)
-            s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, unused_since: .Some(now_ms) })
+            let _ = s.disk.remove(key)
+            let _ = s.hydrated.remove(key)
+            let on_disk = disk is .Some(_)
+            if move disk is .Some(saved) { s.disk_saves.push((key.clone(), move saved)) }
+            let fresh_until_ms: u64 = if is_app_stale_key(key) { now_ms + APP_STALE_MS } else { 0 }
+            s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, fresh_until_ms, unused_since: .Some(now_ms), on_disk })
             s.answers.insert(key, move answer)
             s.make_room()
         }
@@ -327,19 +489,21 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
     // Also when nobody wants the answer any more.
     if l.result is .Err(why) { s.note_global_error(why, now_ms) }
     if s.prefetch_inflight.contains(l.key) { s.land_prefetch(move l, now_ms); return }
-    let Landed { key, result } = move l
+    let Landed { key, result, disk } = move l
     let old = s.asked.lookup(key)
     if old is .Some(a) && a.loading && s.flying > 0 { s.flying -= 1 }
     let query = s.inflight.remove(key)
     if old is .Some(a) && a.stale {
         // Invalidated while in-flight: discard so the next `sync` asks again.
         let _ = s.retrying.remove(key)
+        if disk is .Some(_) { s.disk_deletes.push(key.clone()) }
         if s.answers.contains(key) && s.active.contains(key) {
-            s.asked.insert(key, Asked { loading: false, used: a.used, stale: false, invalidated: true, fetched_at_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0 })
+            s.asked.insert(key, Asked { loading: false, used: a.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0, on_disk: false })
         } else {
             let _ = s.answers.remove(key)
             let _ = s.errors.remove(key)
             let _ = s.asked.remove(key)
+            let _ = s.hydrated.remove(key)
         }
         return
     }
@@ -347,20 +511,27 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
     let used = if old is .Some(a) { a.used } else { s.turn }
     let validated_epoch = if old is .Some(a) { a.validated_epoch } else { 0 }
     let prev_fetched = if old is .Some(a) { a.fetched_at_ms } else { 0 }
+    let prev_fresh = if old is .Some(a) { a.fresh_until_ms } else { 0 }
+    let prev_on_disk = if old is .Some(a) { a.on_disk } else { false }
     let prev_retries = if old is .Some(a) { a.retries } else { 0 }
     let unused_since: Option<u64> = if is_active { .None } else if old is .Some(a) && a.unused_since is .Some(t) { .Some(t) } else { .Some(now_ms) }
     match move result {
         .Ok(answer) => {
             let _ = s.retrying.remove(key)
             let _ = s.errors.remove(key)
-            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, validated_epoch, unused_since, retries: 0 })
+            let _ = s.disk.remove(key)
+            let _ = s.hydrated.remove(key)
+            let on_disk = disk is .Some(_) || prev_on_disk
+            if move disk is .Some(saved) { s.disk_saves.push((key.clone(), move saved)) }
+            let fresh_until_ms: u64 = if is_app_stale_key(key) { now_ms + APP_STALE_MS } else { 0 }
+            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk })
             s.answers.insert(key, move answer)
             s.make_room()
         }
         .Err(why) => {
             if why.is_transient() && prev_retries < MAX_RETRIES && is_active && query is .Some(q) {
                 let delay_ms = RETRY_BASE_MS << prev_retries
-                s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, validated_epoch, unused_since: .None, retries: prev_retries + 1 })
+                s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms: prev_fresh, validated_epoch, unused_since: .None, retries: prev_retries + 1, on_disk: prev_on_disk })
                 s.retrying.insert(key, PendingRetry { query: move q, due_ms: now_ms + delay_ms })
                 return
             }
@@ -370,7 +541,7 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
                 let _ = s.asked.remove(key)
                 return
             }
-            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, validated_epoch, unused_since, retries: 0 })
+            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms: prev_fresh, validated_epoch, unused_since, retries: 0, on_disk: prev_on_disk })
             s.errors.insert(key, move why)
             s.make_room()
         }
@@ -404,21 +575,33 @@ pub fn Store.tick(mut s: Store, now_ms: u64) {
     }
 }
 
-/// Evicts cached entries that have been unused by the active view for at least `GC_TIME_MS`.
+/// Evicts cached entries that have been unused by the active view for at least `GC_TIME_MS`,
+/// and expires unhydrated disk entries past their monotonic expiration deadline.
 pub fn Store.sweep(mut s: Store, now_ms: u64) {
     s.prefetch_failed.retain { _, until => now_ms < until }
-    let expired: Vec<str> = []
+    let expired: Vec<(str, bool)> = []
     s.asked.for_each { key, a =>
         if !a.loading && !s.active.contains(key) && !s.retrying.contains(key) {
             if a.unused_since is .Some(since) && now_ms >= since + GC_TIME_MS {
-                expired.push(key.clone())
+                expired.push((key.clone(), a.on_disk))
             }
         }
     }
-    for key in expired {
+    for item in expired {
+        let (key, on_disk) = item
         let _ = s.answers.remove(key)
         let _ = s.errors.remove(key)
         let _ = s.asked.remove(key)
+        let _ = s.hydrated.remove(key)
+        if on_disk { s.disk_deletes.push(key.clone()) }
+    }
+    let expired_disk: Vec<str> = []
+    s.disk.for_each { key, meta =>
+        if now_ms >= meta.expires_at_ms { expired_disk.push(key.clone()) }
+    }
+    for key in expired_disk {
+        let _ = s.disk.remove(key)
+        s.disk_deletes.push(key.clone())
     }
 }
 
@@ -448,6 +631,12 @@ pub fn Store.next_gc_ms(s: Store) -> Option<u64> {
             }
         }
     }
+    s.disk.for_each { _, meta =>
+        best = match best {
+            .None => .Some(meta.expires_at_ms)
+            .Some(cur) => .Some(if meta.expires_at_ms < cur { meta.expires_at_ms } else { cur })
+        }
+    }
     best
 }
 
@@ -462,27 +651,38 @@ pub fn Store.drop_issues(mut s: Store, repo: RepoId) {
     s.asked.for_each { key, a =>
         if is_issue_list(key, slug) || key == about { old.push((key.clone(), a)) }
     }
+    let old_disk: Vec<str> = []
+    s.disk.for_each { key, _ =>
+        if is_issue_list(key, slug) || key == about { old_disk.push(key.clone()) }
+    }
+    for key in old_disk {
+        let _ = s.disk.remove(key)
+        s.disk_deletes.push(key.clone())
+    }
     s.prefetch_queue = [q.clone() for q in s.prefetch_queue if !is_issue_list(q.key(), slug) && q.key() != about]
     for key in s.prefetch_inflight.items_view() {
         if is_issue_list(key, slug) || key == about { let _ = s.prefetch_stale.insert(key.clone()) }
     }
     for o in old {
         let _ = s.retrying.remove(o.0)
+        if o.1.on_disk { s.disk_deletes.push(o.0.clone()) }
         if o.0 == about {
             if o.1.loading {
-                s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, ..o.1 })
+                s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
             } else if s.active.contains(o.0) && s.answers.contains(o.0) {
-                s.asked.insert(o.0.clone(), Asked { loading: false, used: o.1.used, stale: false, invalidated: true, fetched_at_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0 })
+                s.asked.insert(o.0.clone(), Asked { loading: false, used: o.1.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0, on_disk: false })
             } else {
                 let _ = s.answers.remove(o.0)
                 let _ = s.errors.remove(o.0)
                 let _ = s.asked.remove(o.0)
+                let _ = s.hydrated.remove(o.0)
             }
             continue
         }
         let _ = s.answers.remove(o.0)
         let _ = s.errors.remove(o.0)
-        if o.1.loading { s.asked.insert(o.0.clone(), Asked { stale: true, ..o.1 }) } else { let _ = s.asked.remove(o.0) }
+        let _ = s.hydrated.remove(o.0)
+        if o.1.loading { s.asked.insert(o.0.clone(), Asked { stale: true, on_disk: false, ..o.1 }) } else { let _ = s.asked.remove(o.0) }
     }
 }
 
@@ -503,9 +703,14 @@ priv fn Store.make_room(mut s: Store) {
     old.sort_by { a, b => a.0.cmp(b.0) }
     for o in old {
         if s.asked.len() <= ROOM * 3 / 4 { break }
+        if s.asked.lookup(o.1) is .Some(a) && a.on_disk && s.answers.contains(o.1) {
+            let expires_at_ms = if a.unused_since is .Some(t) { t + GC_TIME_MS } else { a.fetched_at_ms + GC_TIME_MS }
+            s.disk.insert(o.1.clone(), DiskMeta { expires_at_ms, fresh_until_ms: a.fresh_until_ms })
+        }
         let _ = s.answers.remove(o.1)
         let _ = s.errors.remove(o.1)
         let _ = s.asked.remove(o.1)
+        let _ = s.hydrated.remove(o.1)
     }
 }
 
@@ -628,6 +833,34 @@ pub fn work(jobs: std.sync.Channel<Query>, out: std.sync.Channel<Landed>, done: 
         let key = q.key()
         let result: Result<Answer, ApiError> = try q.run()
         let _ = out.send(Landed { key, result: move result })
+        done()
+    }
+}
+
+/// One worker that also records and atomically writes successful answers into `cache_dir`
+/// (when `cache_dir` is non-empty) off the UI thread.
+pub fn work_cached(
+    cache_dir: str,
+    jobs: std.sync.Channel<Query>,
+    out: std.sync.Channel<Landed>,
+    done: () -> (),
+) needs { GitHub, std.sys.Fs, std.sys.Clock } {
+    while (try jobs.recv()).ok() is .Some(q) {
+        let key = q.key()
+        let saved: Option<DiskSaved> = .None
+        let result: Result<Answer, ApiError> = if cache_dir.is_empty() {
+            try q.run()
+        } else {
+            match record_run(q) {
+                .Ok(pair) => {
+                    let (answer, replies) = move pair
+                    saved = write_cache_entry(cache_dir, key, wall_now_ms(), replies)
+                    .Ok(move answer)
+                }
+                .Err(e) => .Err(move e)
+            }
+        }
+        let _ = out.send(Landed { key, result: move result, disk: move saved })
         done()
     }
 }

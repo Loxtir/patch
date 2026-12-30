@@ -115,7 +115,7 @@ priv fn found_files(a: App, l: Look, w: f32, mut v: ui.View<Do>) needs { Picture
                 icon(mut v, .File, 16.0, l.muted)
                 line(mut v, "p", found[i], regular(14.0), l.fg, .Fill)
             }
-            on_link(mut v, .Page { page })
+            on_link(mut v, .Page { page, prefetch: .Force { mode: .None } })
         }
     }
 }
@@ -272,7 +272,7 @@ priv fn entry_row(a: App, l: Look, repo: patch.RepoId, rev: str, key: str, name:
         icon(mut v, sign, 16.0, ink)
         let nw = a.main_w() * (if wide { 0.32 } else { 0.8 })
         if kind == .Submodule { line(mut v, "name", name, regular(14.0), l.accent, .Fixed(nw)) }
-        else { link(mut v, "name", name, regular(14.0), l.fg, l.accent, .Fixed(nw), .Page { page: to }) }
+        else { link(mut v, "name", name, regular(14.0), l.fg, l.accent, .Fixed(nw), .Page { page: to, prefetch: .Force { mode: .None } }) }
         if last is .Some(c) {
             link(mut v, "msg", c.title, regular(14.0), l.muted, l.accent, .Fill, .Page { page: .Commit { repo: repo.clone(), sha: c.sha.clone() } })
             let right = v.style(ui.Style { font: regular(14.0), color: .Some(l.muted), text_align: .Some(.Right) })

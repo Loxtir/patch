@@ -238,7 +238,7 @@ priv fn page_url(a: App) -> str {
         .Commits { repo, rev, path, page } => {
             match commits_link(a, repo, rev, path, page) {
                 .Both { url, .. } => url
-                .Page { page: p } => p.url()
+                .Page { page: p, .. } => p.url()
                 .Web { url } => url
             }
         }

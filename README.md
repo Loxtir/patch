@@ -45,8 +45,8 @@ Pages can load before you open them. The account's menu has the choice under Pre
 | Prefetch | What loads ahead of time |
 | --- | --- |
 | No prefetch | Nothing |
-| On hover / focus | A link the pointer or the keyboard rests on. This is the default |
-| On screen-view | Every link that is on screen, once scrolling stops |
+| On hover / focus | A link the pointer or the keyboard rests on |
+| On screen-view | Every link that is on screen, once scrolling stops. This is the default |
 | On render | Every link on the page, up to 20 pages a visit |
 
 Prefetches wait until the open page has loaded, run up to six at a time, and stop for a minute when GitHub's request limit is
