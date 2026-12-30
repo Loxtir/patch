@@ -1,0 +1,274 @@
+namespace patch_gui.theme_tests
+
+const NOW: i64 = 1_800_000_000
+
+test "a theme is read as it is kept, and the system's stands for anything else" {
+    for s in ["", " \n", "auto", "AUTO", "system", "lights", "dark mode"] { assert patch_gui.ThemeMode.parse(s) == .Auto }
+    for s in ["light", " Light\n", "LIGHT\r\n"] { assert patch_gui.ThemeMode.parse(s) == .Light }
+    for s in ["dark", "\tDark ", "DARK\n"] { assert patch_gui.ThemeMode.parse(s) == .Dark }
+    for m in [patch_gui.ThemeMode.Auto, .Light, .Dark] { assert patch_gui.ThemeMode.parse(m.name()) == m }
+    assert patch_gui.ThemeMode.Auto.name() == "auto" && patch_gui.ThemeMode.Light.name() == "light" && patch_gui.ThemeMode.Dark.name() == "dark"
+}
+
+test "only the automatic theme follows the system" {
+    for system in [true, false] {
+        assert patch_gui.ThemeMode.Auto.is_dark(system) == system
+        assert !patch_gui.ThemeMode.Light.is_dark(system)
+        assert patch_gui.ThemeMode.Dark.is_dark(system)
+    }
+}
+
+test "macOS only has the key while it is dark" {
+    let gone = "2026-12-30 10:00:00.000 defaults[123:456] \nThe domain/default pair of (kCFPreferencesAnyApplication, AppleInterfaceStyle) does not exist\n"
+    assert patch_gui.mac_is_dark(.Code(0), "Dark\n", "") == .Some(true)
+    assert patch_gui.mac_is_dark(.Code(0), "dark", "") == .Some(true)
+    assert patch_gui.mac_is_dark(.Code(1), "", gone) == .Some(false)
+    assert patch_gui.mac_is_dark(.Code(1), "", "Could not connect to the preferences daemon") is .None
+    assert patch_gui.mac_is_dark(.Code(0), "", "") is .None
+    assert patch_gui.mac_is_dark(.Signal(9), "", gone) is .None
+}
+
+/// What `reg` prints for the value.
+fn said(v: str) -> str { "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\r\n    AppsUseLightTheme    $v\r\n\r\n" }
+
+test "Windows says whether apps are light" {
+    assert patch_gui.windows_is_dark(said("REG_DWORD    0x0")) == .Some(true)
+    assert patch_gui.windows_is_dark(said("REG_DWORD    0x1")) == .Some(false)
+    assert patch_gui.windows_is_dark(said("REG_DWORD    0xffffffff")) == .Some(false)
+    for v in ["REG_DWORD", "REG_DWORD    0x", "REG_DWORD    dark", "REG_SZ    0x0"] { assert patch_gui.windows_is_dark(said(v)) is .None }
+    assert patch_gui.windows_is_dark("") is .None
+    assert patch_gui.windows_is_dark("    SystemUsesLightTheme    REG_DWORD    0x0\r\n") is .None
+}
+
+test "the portal's answer reads the same from either tool" {
+    for s in ["(<<uint32 1>>,)\n", "(<uint32 1>,)", "v v u 1\n", "v u 1"] { assert patch_gui.portal_is_dark(s) == .Some(true) }
+    for s in ["(<<uint32 2>>,)\n", "(<uint32 2>,)", "v v u 2\n", "v u 2"] { assert patch_gui.portal_is_dark(s) == .Some(false) }
+    for s in ["(<<uint32 0>>,)\n", "v v u 0\n", "(<<uint32 12>>,)", "", "()", "uint32", "Error: no such interface"] { assert patch_gui.portal_is_dark(s) is .None }
+}
+
+test "GNOME's settings, and the name of its GTK theme" {
+    assert patch_gui.gnome_is_dark("'prefer-dark'\n") == .Some(true)
+    assert patch_gui.gnome_is_dark("'prefer-light'\n") == .Some(false)
+    for s in ["'default'\n", "", "No such key"] { assert patch_gui.gnome_is_dark(s) is .None }
+    for s in ["'Adwaita-dark'\n", "'Yaru-Dark'", "'Mint-Y-Dark-Aqua'", "'Adwaita:dark'", "'Dark'"] { assert patch_gui.gtk_theme_is_dark(s) == .Some(true) }
+    for s in ["'Adwaita'\n", "'Mint-Y-Aqua'", "'Arc-Darker'"] { assert patch_gui.gtk_theme_is_dark(s) == .Some(false) }
+    for s in ["", "''\n"] { assert patch_gui.gtk_theme_is_dark(s) is .None }
+}
+
+test "GTK's file counts under its own heading" {
+    let key = "gtk-application-prefer-dark-theme"
+    for v in ["1", "true", " TRUE "] { assert patch_gui.gtk_file_is_dark("[Settings]\ngtk-theme-name=Adwaita\n$key=$v\n") == .Some(true) }
+    for v in ["0", "false", " False"] { assert patch_gui.gtk_file_is_dark("[Settings]\r\n$key = $v\r\n") == .Some(false) }
+    assert patch_gui.gtk_file_is_dark("# ours\n[Settings]\n#$key=1\n$key=0\n") == .Some(false)
+    assert patch_gui.gtk_file_is_dark("[Settings]\n$key=0\n$key=1\n") == .Some(true)
+    for s in ["", "[Settings]\n#$key=1\n", "[Other]\n$key=1\n", "[Settings]\n$key=\n", "[Settings]\n$key-too=1\n"] { assert patch_gui.gtk_file_is_dark(s) is .None }
+}
+
+/// A system that gives these answers, then has the worker stop.
+layer Sky(answers: std.sync.Channel<Option<bool>>, watch: std.sync.Channel<bool>, calls: std.sync.Channel<()>): patch_gui.SystemTheme {
+    fn is_dark() -> Option<bool> {
+        let _ = calls.try_send(())
+        if answers.try_recv() is .Ok(x) { return x }
+        watch.close()
+        .None
+    }
+}
+
+/// What the worker sends when the system gives `answers`, one after another.
+fn seen(known: Option<bool>, answers: Vec<Option<bool>>) -> Vec<bool> {
+    let from = std.sync.Channel.new<Option<bool>>(0)
+    let watch = std.sync.Channel.new<bool>(0)
+    let calls = std.sync.Channel.new<()>(0)
+    let themes = std.sync.Channel.new<bool>(0)
+    for x in answers { let _ = from.try_send(x) }
+    provide { Sky(from, watch, calls) } { patch_gui.watch_theme(known, true, 1000, watch, themes) }
+    std.sync.Channel.release(move from)
+    std.sync.Channel.release(move watch)
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.into_vec(move themes)
+}
+
+test "the worker only sends what changed" {
+    assert seen(.Some(true), [.Some(true), .Some(false), .Some(false), .Some(true)]) == [false, true]
+    // The first answer is news when nothing was known, and no answer never is.
+    assert seen(.None, [.Some(true), .None, .Some(true)]) == [true]
+    assert seen(.Some(false), [.None, .None]).len() == 0
+}
+
+test "a pinned theme pauses OS polling until Auto is chosen again" {
+    let from = std.sync.Channel.new<Option<bool>>(0)
+    let watch = std.sync.Channel.new<bool>(4)
+    let calls = std.sync.Channel.new<()>(0)
+    let themes = std.sync.Channel.new<bool>(0)
+    let _ = from.try_send(.Some(false))
+    // Start pinned (auto = false): closing without enabling Auto must never probe.
+    watch.close()
+    provide { Sky(from, watch, calls) } { patch_gui.watch_theme(.None, false, 1000, watch, themes) }
+    assert std.sync.Channel.into_vec(move calls).len() == 0
+    assert std.sync.Channel.into_vec(move themes).len() == 0
+    std.sync.Channel.release(move from)
+    std.sync.Channel.release(move watch)
+
+    // Switching from pinned to Auto probes immediately.
+    let from = std.sync.Channel.new<Option<bool>>(0)
+    let watch = std.sync.Channel.new<bool>(4)
+    let calls = std.sync.Channel.new<()>(0)
+    let themes = std.sync.Channel.new<bool>(0)
+    let _ = from.try_send(.Some(false))
+    let _ = watch.try_send(true)
+    provide { Sky(from, watch, calls) } { patch_gui.watch_theme(.Some(true), false, 1000, watch, themes) }
+    assert std.sync.Channel.into_vec(move themes) == [false]
+    assert std.sync.Channel.into_vec(move calls).len() >= 1
+    std.sync.Channel.release(move from)
+    std.sync.Channel.release(move watch)
+}
+
+fn mode_of(args: Vec<str>, kept: str) -> patch_gui.ThemeMode { patch_gui.read_flags(args, patch_gui.ThemeMode.parse(kept)).theme }
+
+test "a flag goes before the theme that was kept" {
+    assert mode_of([], "") == .Auto && mode_of(["cli/cli"], "auto") == .Auto
+    assert mode_of([], "light") == .Light && mode_of([], "dark") == .Dark
+    for kept in ["", "auto", "light", "dark"] {
+        assert mode_of(["--auto"], kept) == .Auto
+        assert mode_of(["--light"], kept) == .Light
+        assert mode_of(["cli/cli", "--dark"], kept) == .Dark
+    }
+    let f = patch_gui.read_flags(["--shot", "a.png", "--menu", "theme", "--light"], .Auto)
+    assert f.shot == "a.png" && f.menu == .Theme && f.theme == .Light
+}
+
+layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures } { patch_gui.draw(a, mut v) } }
+
+fn update(mut a: patch_gui.App, move m: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.act(move m); c }
+
+/// The whole app in a window that isn't there.
+struct Desk { a: patch_gui.App, scene: ui.Scene<patch_gui.Do>, sh: ui.FakeShell }
+
+fn desk(system_dark: bool, w: f32) -> Desk {
+    let a = patch_gui.App.new(.Home { search: "" }, system_dark, NOW)
+    a.w = w
+    let d = Desk { a, scene: ui.Scene.open<patch_gui.Do>(512, w, 500.0), sh: ui.FakeShell {} }
+    d.show()
+    d
+}
+
+fn Desk.show(mut d: Desk) {
+    d.scene.invalidate()
+    let _ = d.scene.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+}
+
+fn Desk.find(d: Desk, names: Vec<str>) -> Option<ui.Rect> {
+    let id = ui.key("root").child("top")
+    for n in names { id = id.child(n) }
+    d.scene.rect_of(id)
+}
+
+/// Moves to the middle of something and presses `button` there. What it did is up to the app.
+fn Desk.press(mut d: Desk, names: Vec<str>, button: ui.Button) needs { std.r#test.Asserts } {
+    let at = d.find(names)
+    assert at is .Some(_)
+    let r = at ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+        let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.scene, ev, 0, ui.engine.InputMeta { button, time_ns: 1 })
+        let pump = first
+        loop {
+            match move pump {
+                .Done => break
+                .Draw => { draw(d.a, mut d.scene.draft); pump = drv.after_draw(mut d.scene) }
+                .On { msg } => {
+                    let sink = ui.dispatch_prepare(mut d.scene)
+                    ui.dispatch_enqueue(mut d.scene, update(mut d.a, move msg, move sink))
+                    pump = drv.after_on(mut d.scene)
+                }
+            }
+        }
+        d.show()
+    }
+}
+
+fn Desk.click(mut d: Desk, names: Vec<str>) needs { std.r#test.Asserts } { d.press(names, .Left) }
+
+fn Desk.bar(d: Desk) -> Vec<Option<ui.Rect>> { [d.find([name.clone()]) for name in ["Back", "Forward", "home", "goto", "Refresh", "Open on github.com", "Theme", "me"]] }
+
+test "the app starts in the system's theme, and follows it live" {
+    for system in [true, false] {
+        let a = patch_gui.App.new(.Home { search: "" }, system, NOW)
+        assert a.theme_mode == .Auto && a.system_dark == system && a.dark == system
+        a.act(.SystemTheme { dark: !system })
+        assert a.dark == !system && a.look().dark == !system
+        // Nobody chose anything, so there is nothing to remember.
+        assert a.chores.len() == 0
+    }
+}
+
+test "a chosen theme stays when the system's changes" {
+    for mode in [patch_gui.ThemeMode.Light, .Dark] {
+        let a = patch_gui.App.new(.Home { search: "" }, true, NOW)
+        a.act(.SetTheme { mode })
+        for system in [false, true, false] {
+            a.act(.SystemTheme { dark: system })
+            assert a.dark == (mode == .Dark) && a.system_dark == system
+        }
+        a.act(.SetTheme { mode: .Auto })
+        assert !a.dark
+    }
+}
+
+test "the menu chooses a theme, closes, and has it remembered" {
+    for w in [patch_gui.MIN_W, 1280.0] {
+        let d = desk(true, w)
+        let before = d.bar()
+        for mode in [patch_gui.ThemeMode.Light, .Dark, .Auto] {
+            assert d.find(["Theme", "theme_menu"]) is .None
+            d.click(["Theme"])
+            assert d.a.menu == .Theme
+            // It floats: nothing on the bar makes room for it.
+            assert d.bar() == before
+            assert d.find(["Theme"]) is .Some(at) && at.w == 32.0 && at.h == 32.0
+            assert d.find(["Theme", "theme_menu"]) is .Some(r) && r.w == 180.0 && r.x >= 0.0 && r.x + r.w <= w - 16.0 && r.y >= 44.0
+            d.click(["Theme", "theme_menu", mode.name()])
+            assert d.a.theme_mode == mode && d.a.dark == (mode != .Light) && d.a.menu == .None
+            assert d.a.chores.len() == 1 && d.a.chores[0] is .KeepTheme { mode: kept } && kept == mode
+            d.a.chores.clear()
+        }
+    }
+}
+
+test "only the theme that is on has a tick" {
+    let d = desk(true, 1280.0)
+    for on in [patch_gui.ThemeMode.Auto, .Light, .Dark] {
+        d.a.act(.SetTheme { mode: on })
+        d.a.act(.Pop { menu: .Theme })
+        d.show()
+        for mode in [patch_gui.ThemeMode.Auto, .Light, .Dark] {
+            assert d.find(["Theme", "theme_menu", mode.name(), "tick"]) is .Some(r) && (r.h > 0.0) == (mode == on)
+        }
+    }
+}
+
+test "Escape and a second click close the menu" {
+    let d = desk(true, 1280.0)
+    d.click(["Theme"])
+    assert d.a.menu == .Theme
+    d.scene.input_with(mut d.a, .Key { key: .Escape, mods: ui.Mods {} }, draw, update)
+    d.show()
+    assert d.a.menu == .None && d.find(["Theme", "theme_menu"]) is .None
+    d.click(["Theme"])
+    d.click(["Theme"])
+    assert d.a.menu == .None && d.a.chores.len() == 0
+}
+
+test "the button and the choices are buttons, not links" {
+    let d = desk(true, 1280.0)
+    d.press(["Theme"], .Middle)
+    assert d.a.menu == .None && patch_gui.cursor_on(d.scene) == .Default
+    d.click(["Theme"])
+    for mode in [patch_gui.ThemeMode.Auto, .Light, .Dark] {
+        d.press(["Theme", "theme_menu", mode.name()], .Middle)
+        assert patch_gui.cursor_on(d.scene) == .Default
+    }
+    assert d.a.menu == .Theme && d.a.theme_mode == .Auto && d.a.chores.len() == 0
+}

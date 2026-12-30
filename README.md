@@ -41,6 +41,9 @@ scripts/build.sh 0.1.0 out                         # release builds, packed for 
 
 `patch-gui … --shot page.png --headless-daemon` saves a picture of a page without opening a window.
 
+The desktop app follows the system's theme until another is chosen from the top bar. `--auto`, `--light` and `--dark`
+pick one for a single launch.
+
 ## Releases and updates
 
 [apps.yml](.github/workflows/apps.yml) checks and tests every push that touches the apps. On `main` it also builds

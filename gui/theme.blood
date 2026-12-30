@@ -1,6 +1,22 @@
 /// GitHub's colours (the light and dark themes of Primer) and type sizes.
 namespace patch_gui
 
+/// The theme a person chose. `.Auto` is the system's own, as long as nobody chooses.
+@derive(Copy, Eq, Show)
+pub enum ThemeMode { Auto, Light, Dark }
+
+/// Reads a mode as `name` writes it. Whatever else was kept is `.Auto`.
+pub fn ThemeMode.parse(s: str) -> ThemeMode {
+    match std.text.ascii_lower_str(s.trim()) { "light" => .Light, "dark" => .Dark, _ => .Auto }
+}
+
+pub fn ThemeMode.name(m: ThemeMode) -> str { match m { .Auto => "auto", .Light => "light", .Dark => "dark" } }
+
+/// The same, for a person to read.
+pub fn ThemeMode.title(m: ThemeMode) -> str { match m { .Auto => "Auto", .Light => "Light", .Dark => "Dark" } }
+
+pub fn ThemeMode.is_dark(m: ThemeMode, system_dark: bool) -> bool { match m { .Auto => system_dark, .Light => false, .Dark => true } }
+
 @derive(Copy)
 pub struct Look {
     pub dark: bool
