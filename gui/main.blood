@@ -96,8 +96,8 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
     defer std.sync.Channel.release(move reports)
     let themes = std.sync.Channel.new<bool>(0)
     defer std.sync.Channel.release(move themes)
-    let stop_themes = std.sync.Channel.new<()>(0)
-    defer std.sync.Channel.release(move stop_themes)
+    let watch_themes = std.sync.Channel.new<bool>(4)
+    defer std.sync.Channel.release(move watch_themes)
     let status: u8 = 0
     let config = std.sys.config_dir() ?? ""
     // Known before the window opens, so that it opens in the right theme. A chosen one doesn't wait.
@@ -114,10 +114,11 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
         if flags.shot.is_empty() {
             let t = fork { patch.keep_updated(site, ask_update, news) }
             tasks.push_linear(move t)
-            let t = fork { provide { SystemTheme.Tools(config.clone()) } { watch_theme(system, THEME_EVERY_S.to_u64() * 1_000_000_000, stop_themes, themes) } }
+            let auto = flags.theme == .Auto
+            let t = fork { provide { SystemTheme.Tools(config.clone()) } { watch_theme(system, auto, THEME_EVERY_S.to_u64() * 1_000_000_000, watch_themes, themes) } }
             tasks.push_linear(move t)
         }
-        status = window(flags.clone(), system ?? DARK_BY_DEFAULT, icons, jobs, landed, wishes, wanted, art, ask_update, news, errands, reports, themes)
+        status = window(flags.clone(), system ?? DARK_BY_DEFAULT, icons, jobs, landed, wishes, wanted, art, ask_update, news, errands, reports, themes, watch_themes)
         // A cancelled task still waits for its `gh`, and nobody is waiting for the answer.
         std.os.exit(status)
         jobs.close()
@@ -125,7 +126,7 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
         ask_update.close()
         errands.close()
         news.close()
-        stop_themes.close()
+        watch_themes.close()
         Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.cancel<(), std.tasks.NoError>(move t) }
     }
     status
@@ -149,7 +150,7 @@ pub fn window_spec(macos: bool, w: f32, h: f32, dark: bool) -> ui.app.WindowSpec
 /// The window's own thread: draw, take what has arrived, ask for what is missing.
 priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.Channel<patch.Query>, landed: std.sync.Channel<patch.Landed>, wishes: std.sync.Channel<str>,
     wanted: std.sync.Channel<str>, art: std.sync.Channel<Art>, ask_update: std.sync.Channel<()>, news: std.sync.Channel<patch.UpdateStatus>,
-    errands: std.sync.Channel<Errand>, reports: std.sync.Channel<Report>, themes: std.sync.Channel<bool>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    errands: std.sync.Channel<Errand>, reports: std.sync.Channel<Report>, themes: std.sync.Channel<bool>, watch_themes: std.sync.Channel<bool>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let a = App.new(flags.page.clone(), system_dark, now())
     a.wear(flags.theme)
     a.w = flags.w
@@ -228,6 +229,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.
                 }
                 .Browse { url } => patch.browse(url)
                 .KeepTheme { mode } => {
+                    let _ = watch_themes.try_send(mode == .Auto)
                     let at = theme_file()
                     let _ = try std.sys.Fs.make_dir_all(std.path.parent(at) ?? "")
                     let _ = try std.sys.write_text(at, mode.name())

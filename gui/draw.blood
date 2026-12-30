@@ -108,7 +108,9 @@ priv fn theme_button(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
     v.col("Theme", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .End }) { mut v =>
         round_face(mut v, l, "open", if a.dark { .Moon } else { .Sun }, true)
         on_act(mut v, .Pop { menu: .Theme })
-        v.describe_click_label("Theme: ${a.theme_mode.title()}")
+        let label = "Theme: ${a.theme_mode.title()}"
+        v.describe_label(label.clone())
+        v.describe_click_label(label)
         if a.menu == .Theme { theme_menu(a, l, mut v) }
     }
 }
@@ -128,6 +130,8 @@ priv fn theme_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
                 }
             }
             on_act(mut v, .SetTheme { mode })
+            v.describe_label(mode.title())
+            v.describe_radio(mode == a.theme_mode)
         }
     }
 }

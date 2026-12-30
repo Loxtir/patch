@@ -21,7 +21,7 @@ pub shareable service SystemTheme {
 pub layer SystemTheme.Tools(move config: str): SystemTheme needs { std.sys.Process, std.sys.Fs } {
     fn is_dark() -> Option<bool> {
         match std.os.target() {
-            .MacOs => match ask(["defaults", "read", "-g", "AppleInterfaceStyle"]) {
+            .MacOs => match ask(["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"]) {
                 .Said { status, out, err } => mac_is_dark(status, out, err)
                 _ => .None
             }
@@ -31,19 +31,31 @@ pub layer SystemTheme.Tools(move config: str): SystemTheme needs { std.sys.Proce
     }
 }
 
-/// Looks once more every `every_ns`, and sends what the system changed to since `known`. Ends when
-/// `stop` or `themes` closes.
-pub fn watch_theme(known: Option<bool>, every_ns: u64, stop: std.sync.Channel<()>, themes: std.sync.Channel<bool>) needs { SystemTheme } {
+/// Looks once more every `every_ns` while `auto` is on, and sends what the system changed to since
+/// `known`. While paused it blocks without spawning tools; turning `auto` back on probes at once.
+/// Ends when `watch` or `themes` closes.
+pub fn watch_theme(known: Option<bool>, auto: bool, every_ns: u64, watch: std.sync.Channel<bool>, themes: std.sync.Channel<bool>) needs { SystemTheme } {
     let last = known
+    let on = auto
     // What was just looked up needn't be again.
-    let due = known is .None
+    let due = on && known is .None
     loop {
-        if due && SystemTheme.is_dark() is .Some(dark) && last != .Some(dark) {
+        if on && due && SystemTheme.is_dark() is .Some(dark) && last != .Some(dark) {
             if themes.send(dark) is .Err(_) { return }
             last = .Some(dark)
         }
-        due = true
-        if stop.recv_timeout(every_ns) is .Err(.Closed) { return }
+        if !on {
+            match try watch.recv() {
+                .Ok(next) => { on = next; due = next }
+                .Err(_) => return
+            }
+            continue
+        }
+        match watch.recv_timeout(every_ns) {
+            .Ok(next) => { on = next; due = next }
+            .Err(.Timeout) => due = true
+            .Err(.Closed) => return
+        }
     }
 }
 
@@ -77,15 +89,17 @@ priv fn linux_is_dark(config: str) -> Option<bool> needs { std.sys.Process, std.
     if portal_is_dark(portal.words()) is .Some(dark) { return .Some(dark) }
 
     let scheme = ask(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"])
-    if !(scheme is .Missing) {
-        if gnome_is_dark(scheme.words()) is .Some(dark) { return .Some(dark) }
-        if gtk_theme_is_dark(heard(["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"])) is .Some(dark) { return .Some(dark) }
+    if !(scheme is .Missing) && gnome_is_dark(scheme.words()) is .Some(dark) { return .Some(dark) }
+
+    if !config.is_empty() {
+        for v in ["gtk-3.0", "gtk-4.0"] {
+            let words: Option<str> = try std.sys.Fs.read_text(std.path.join(std.path.join(config, v), "settings.ini"))
+            if gtk_file_is_dark(words ?? "") is .Some(dark) { return .Some(dark) }
+        }
     }
 
-    if config.is_empty() { return .None }
-    for v in ["gtk-3.0", "gtk-4.0"] {
-        let words: Option<str> = try std.sys.Fs.read_text(std.path.join(std.path.join(config, v), "settings.ini"))
-        if gtk_file_is_dark(words ?? "") is .Some(dark) { return .Some(dark) }
+    if !(scheme is .Missing) {
+        return gtk_theme_is_dark(heard(["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"]))
     }
     .None
 }
@@ -128,11 +142,15 @@ pub fn gnome_is_dark(out: str) -> Option<bool> {
     match unquoted(out) { "prefer-dark" => .Some(true), "prefer-light" => .Some(false), _ => .None }
 }
 
-/// GNOME's `gtk-theme`, such as `'Adwaita-dark'`. Any other name is of a light theme.
+/// GNOME's `gtk-theme`, such as `'Adwaita-dark'`. Matches a whole `dark` token so light themes
+/// with dark headers such as `Arc-Darker` aren't mistaken for dark.
 pub fn gtk_theme_is_dark(out: str) -> Option<bool> {
     let name = std.text.ascii_lower_str(unquoted(out))
     if name.is_empty() { return .None }
-    .Some(name.ends_with("dark") || name.contains("-dark") || name.contains(":dark"))
+    let plain = name.clone()
+    for sep in ["-", "_", ":"] { plain = std.text.replace(plain, sep, " ") }
+    for tok in std.text.split_whitespace(plain) { if tok == "dark" { return .Some(true) } }
+    .Some(false)
 }
 
 priv fn unquoted(s: str) -> str { std.text.trim_matches(s.trim(), "'").trim() }

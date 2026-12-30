@@ -50,8 +50,8 @@ test "GNOME's settings, and the name of its GTK theme" {
     assert patch_gui.gnome_is_dark("'prefer-dark'\n") == .Some(true)
     assert patch_gui.gnome_is_dark("'prefer-light'\n") == .Some(false)
     for s in ["'default'\n", "", "No such key"] { assert patch_gui.gnome_is_dark(s) is .None }
-    for s in ["'Adwaita-dark'\n", "'Yaru-Dark'", "'Mint-Y-Dark-Aqua'", "'Adwaita:dark'", "'Arcdark'"] { assert patch_gui.gtk_theme_is_dark(s) == .Some(true) }
-    for s in ["'Adwaita'\n", "'Mint-Y-Aqua'"] { assert patch_gui.gtk_theme_is_dark(s) == .Some(false) }
+    for s in ["'Adwaita-dark'\n", "'Yaru-Dark'", "'Mint-Y-Dark-Aqua'", "'Adwaita:dark'", "'Dark'"] { assert patch_gui.gtk_theme_is_dark(s) == .Some(true) }
+    for s in ["'Adwaita'\n", "'Mint-Y-Aqua'", "'Arc-Darker'"] { assert patch_gui.gtk_theme_is_dark(s) == .Some(false) }
     for s in ["", "''\n"] { assert patch_gui.gtk_theme_is_dark(s) is .None }
 }
 
@@ -65,10 +65,11 @@ test "GTK's file counts under its own heading" {
 }
 
 /// A system that gives these answers, then has the worker stop.
-layer Sky(answers: std.sync.Channel<Option<bool>>, stop: std.sync.Channel<()>): patch_gui.SystemTheme {
+layer Sky(answers: std.sync.Channel<Option<bool>>, watch: std.sync.Channel<bool>, calls: std.sync.Channel<()>): patch_gui.SystemTheme {
     fn is_dark() -> Option<bool> {
+        let _ = calls.try_send(())
         if answers.try_recv() is .Ok(x) { return x }
-        stop.close()
+        watch.close()
         .None
     }
 }
@@ -76,12 +77,14 @@ layer Sky(answers: std.sync.Channel<Option<bool>>, stop: std.sync.Channel<()>): 
 /// What the worker sends when the system gives `answers`, one after another.
 fn seen(known: Option<bool>, answers: Vec<Option<bool>>) -> Vec<bool> {
     let from = std.sync.Channel.new<Option<bool>>(0)
-    let stop = std.sync.Channel.new<()>(0)
+    let watch = std.sync.Channel.new<bool>(0)
+    let calls = std.sync.Channel.new<()>(0)
     let themes = std.sync.Channel.new<bool>(0)
     for x in answers { let _ = from.try_send(x) }
-    provide { Sky(from, stop) } { patch_gui.watch_theme(known, 1000, stop, themes) }
+    provide { Sky(from, watch, calls) } { patch_gui.watch_theme(known, true, 1000, watch, themes) }
     std.sync.Channel.release(move from)
-    std.sync.Channel.release(move stop)
+    std.sync.Channel.release(move watch)
+    std.sync.Channel.release(move calls)
     std.sync.Channel.into_vec(move themes)
 }
 
@@ -90,6 +93,34 @@ test "the worker only sends what changed" {
     // The first answer is news when nothing was known, and no answer never is.
     assert seen(.None, [.Some(true), .None, .Some(true)]) == [true]
     assert seen(.Some(false), [.None, .None]).len() == 0
+}
+
+test "a pinned theme pauses OS polling until Auto is chosen again" {
+    let from = std.sync.Channel.new<Option<bool>>(0)
+    let watch = std.sync.Channel.new<bool>(4)
+    let calls = std.sync.Channel.new<()>(0)
+    let themes = std.sync.Channel.new<bool>(0)
+    let _ = from.try_send(.Some(false))
+    // Start pinned (auto = false): closing without enabling Auto must never probe.
+    watch.close()
+    provide { Sky(from, watch, calls) } { patch_gui.watch_theme(.None, false, 1000, watch, themes) }
+    assert std.sync.Channel.into_vec(move calls).len() == 0
+    assert std.sync.Channel.into_vec(move themes).len() == 0
+    std.sync.Channel.release(move from)
+    std.sync.Channel.release(move watch)
+
+    // Switching from pinned to Auto probes immediately.
+    let from = std.sync.Channel.new<Option<bool>>(0)
+    let watch = std.sync.Channel.new<bool>(4)
+    let calls = std.sync.Channel.new<()>(0)
+    let themes = std.sync.Channel.new<bool>(0)
+    let _ = from.try_send(.Some(false))
+    let _ = watch.try_send(true)
+    provide { Sky(from, watch, calls) } { patch_gui.watch_theme(.Some(true), false, 1000, watch, themes) }
+    assert std.sync.Channel.into_vec(move themes) == [false]
+    assert std.sync.Channel.into_vec(move calls).len() >= 1
+    std.sync.Channel.release(move from)
+    std.sync.Channel.release(move watch)
 }
 
 fn mode_of(args: Vec<str>, kept: str) -> patch_gui.ThemeMode { patch_gui.read_flags(args, patch_gui.ThemeMode.parse(kept)).theme }
