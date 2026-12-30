@@ -18,6 +18,7 @@ fail() { printf 'Patch: %s\n' "$*" >&2; exit 1; }
 main() {
   quiet=0
   remove=0
+  expected_version=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --update) quiet=1 ;;
@@ -28,6 +29,12 @@ main() {
         channel="$1"
         ;;
       --channel=*) channel="${1#--channel=}" ;;
+      --version)
+        shift
+        [ "$#" -gt 0 ] || fail "--version needs a version."
+        expected_version="$1"
+        ;;
+      --version=*) expected_version="${1#--version=}" ;;
       *) fail "I don't know $1." ;;
     esac
     shift
@@ -131,10 +138,7 @@ main() {
               else if (esc == "n") val = val "\n"
               else if (esc == "r") val = val "\r"
               else if (esc == "t") val = val "\t"
-              else if (esc == "u") {
-                if (p + 4 > n) { err = 1; break }
-                p += 4
-              } else { err = 1; break }
+              else { err = 1; break }
               p++
             } else {
               val = val ch
@@ -181,6 +185,9 @@ EOF
     "$site/release/"*) ;;
     *) fail "invalid download URL in manifest." ;;
   esac
+  if [ -n "$expected_version" ] && [ "$version" != "$expected_version" ]; then
+    fail "manifest version changed ($version, expected $expected_version)."
+  fi
   case "$size" in
     ""|*[!0123456789]*) fail "invalid manifest size." ;;
   esac

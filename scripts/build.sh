@@ -57,7 +57,7 @@ mac_app() { # folder arch
   <key>CFBundleExecutable</key><string>patch-gui</string>
   <key>CFBundleIconFile</key><string>Patch</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleShortVersionString</key><string>$base_version</string>
   <key>CFBundleVersion</key><string>$base_version</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>

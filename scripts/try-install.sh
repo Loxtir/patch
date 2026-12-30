@@ -13,6 +13,7 @@ version=${2:?which version?}
 mkdir -p "${3:?where do the pictures go?}"
 pictures="$(cd "$3" && pwd)"
 channel=${4:-stable}
+[[ $channel =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || { echo "try-install.sh: invalid channel '$channel'" >&2; exit 2; }
 cd "$(dirname "$0")/.."
 
 port=8099
@@ -74,23 +75,27 @@ os.replace(tmp, desktop_dir / f"{channel}.json")
 PY
 }
 
-write_manifest "$version"
-"$python" - "website/src/install" "$web" "$at" "$channel" <<'PY'
+write_installers() { # default_channel
+  "$python" - "website/src/install" "$web" "$at" "$1" <<'PY'
 import pathlib, sys
 
 src_dir = pathlib.Path(sys.argv[1])
 web_dir = pathlib.Path(sys.argv[2])
 base_url = sys.argv[3]
-channel = sys.argv[4]
+default_channel = sys.argv[4]
 
 sh = (src_dir / "install.sh").read_text(encoding="utf-8")
-sh = sh.replace("https://patch.smr.gg", base_url).replace('channel="stable"', f'channel="{channel}"', 1)
+sh = sh.replace("https://patch.smr.gg", base_url).replace('channel="stable"', f'channel="{default_channel}"', 1)
 (web_dir / "install.sh").write_text(sh, encoding="utf-8")
 
 ps1 = (src_dir / "install.ps1").read_text(encoding="utf-8")
-ps1 = ps1.replace("https://patch.smr.gg", base_url).replace("$channel = 'stable'", f"$channel = '{channel}'", 1)
+ps1 = ps1.replace("https://patch.smr.gg", base_url).replace("$channel = 'stable'", f"$channel = '{default_channel}'", 1)
 (web_dir / "install.ps1").write_text(ps1, encoding="utf-8")
 PY
+}
+
+write_manifest "$version"
+write_installers "$channel"
 
 "$python" - "$web" "$port" 2> "$web/log" <<'PY' &
 import functools, hashlib, http.server, os, sys
@@ -161,6 +166,8 @@ shot diff cli/cli/pull/9000/files
 wait "$code"
 
 echo "--- update while it is open"
+# Serve stable-default installers here so preview builds must pass --channel / -Channel explicitly.
+write_installers stable
 next_version="${version%.*}.$((${version##*.} + 1))"
 write_manifest "$next_version"
 : > "$web/log"

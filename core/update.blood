@@ -45,8 +45,8 @@ pub enum ManifestReply {
 pub shareable service Releases {
     /// Reads the manifest for `channel`, sending `etag` in `If-None-Match` when non-empty.
     fn manifest(channel: str, etag: str) -> ManifestReply
-    /// Puts the newest version of `channel` in place of the installed one.
-    fn install(channel: str) -> bool
+    /// Puts `expected_version` from `channel` in place of the installed copy.
+    fn install(channel: str, expected_version: str) -> bool
 }
 
 /// The website at an address. `curl` comes with macOS, Windows and most of Linux, and its
@@ -66,13 +66,13 @@ pub layer Releases.Website(move site: str): Releases needs { std.sys.Process } {
         if !(out.status is .Code(0)) || out.stdout.len() > MAX_MANIFEST_BYTES { return .Error }
         parse_manifest_response(std.text.from_utf8_lossy(out.stdout))
     }
-    fn install(channel: str) -> bool {
-        if !is_valid_site(site) || !is_valid_channel(channel) { return false }
+    fn install(channel: str, expected_version: str) -> bool {
+        if !is_valid_site(site) || !is_valid_channel(channel) || !is_valid_version(expected_version) { return false }
         let cmd = if std.os.windows() { std.sys.command("powershell") } else { std.sys.command("sh") }
         if std.os.windows() {
-            for a in ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "& ([scriptblock]::Create((irm '$site/install.ps1'))) -Update -Channel '$channel'"] { std.sys.arg(mut cmd, a) }
+            for a in ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "& ([scriptblock]::Create((irm '$site/install.ps1'))) -Update -Channel '$channel' -Version '$expected_version'"] { std.sys.arg(mut cmd, a) }
         } else {
-            for a in ["-c", "set -eu; f=\"$$(mktemp)\"; trap 'rm -f \"$$f\"' EXIT; curl -fsSL --max-time 60 \"$$0/install.sh\" -o \"$$f\" && sh \"$$f\" --update --channel \"$$1\"", site.clone(), channel.clone()] { std.sys.arg(mut cmd, a) }
+            for a in ["-c", "set -eu; f=\"$$(mktemp)\"; trap 'rm -f \"$$f\"' EXIT; curl -fsSL --max-time 60 \"$$0/install.sh\" -o \"$$f\" && sh \"$$f\" --update --channel \"$$1\" --version \"$$2\"", site.clone(), channel.clone(), expected_version.clone()] { std.sys.arg(mut cmd, a) }
         }
         cmd.timeout_ns = 600_000_000_000
         (try std.sys.run_bytes(cmd, 0)) is .Ok(out) && out.status is .Code(0)
@@ -330,7 +330,7 @@ priv fn check(
         return if ready { .Ready { version: have.clone() } } else { .UpToDate { latest: have.clone() } }
     }
     let _ = news.send(.Installing { version: m.version.clone() })
-    if Releases.install(active_channel) {
+    if Releases.install(active_channel, m.version) {
         have = m.version.clone()
         return if have == version { .UpToDate { latest: m.version } } else { .Ready { version: m.version } }
     }

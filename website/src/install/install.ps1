@@ -5,16 +5,17 @@
 # Everything goes in your own folders, so it needs no administrator. To remove Patch:
 #
 #   & ([scriptblock]::Create((irm https://patch.smr.gg/install.ps1))) -Uninstall
-param([switch]$Update, [switch]$Uninstall, [string]$Channel)
+param([switch]$Update, [switch]$Uninstall, [string]$Channel, [string]$Version)
 
 & {
-  param($Update, $Uninstall, $Channel)
+  param($Update, $Uninstall, $RequestedChannel, $ExpectedVersion)
   $ErrorActionPreference = 'Stop'
   $ProgressPreference = 'SilentlyContinue' # the progress bar makes Windows PowerShell's downloads many times slower
   $site = 'https://patch.smr.gg'
   $channel = 'stable'
-  if ($Channel) { $channel = $Channel }
+  if ($RequestedChannel) { $channel = $RequestedChannel }
   if ($channel -cnotmatch '^[a-z0-9]+(-[a-z0-9]+)*$') { throw "Invalid channel: $channel" }
+  if ($ExpectedVersion -and $ExpectedVersion -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') { throw "Invalid version: $ExpectedVersion" }
   $dir = Join-Path $env:LOCALAPPDATA 'Programs\Patch'
   $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Patch.lnk'
   function Say($words) { if (-not $Update) { Write-Host $words } }
@@ -36,6 +37,9 @@ param([switch]$Update, [switch]$Uninstall, [string]$Channel)
   try {
     $manifest = Invoke-RestMethod "$site/release/desktop/$channel.json" -UseBasicParsing
     $version = "$($manifest.version)".Trim()
+    if ($ExpectedVersion -and $version -cne $ExpectedVersion) {
+      throw "Manifest version changed ($version, expected $ExpectedVersion)."
+    }
     $targetProp = if ($manifest -and $manifest.targets) { $manifest.targets.PSObject.Properties['windows-x64'] } else { $null }
     $target = if ($targetProp) { $targetProp.Value } else { $null }
     if (-not $version -or -not $target -or -not $target.url -or -not $target.sha256 -or $null -eq $target.size) {
@@ -85,4 +89,4 @@ param([switch]$Update, [switch]$Uninstall, [string]$Channel)
   } finally {
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
   }
-} $Update $Uninstall $Channel
+} $Update $Uninstall $Channel $Version

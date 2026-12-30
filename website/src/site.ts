@@ -3,10 +3,12 @@ import { HOST } from "../scripts/branch.mjs"
 
 /** Where this copy of the site is: a preview has its own host. */
 export const host = process.env["SITE_HOST"] ?? HOST
+if (!/^[a-z0-9.-]+$/.test(host)) throw new Error(`Invalid SITE_HOST: ${host}`)
 export const real = host === HOST
 
 /** The release.smr.gg channel that this copy of the site installs from. */
 export const channel = process.env["RELEASE_CHANNEL"] || "stable"
+if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(channel)) throw new Error(`Invalid RELEASE_CHANNEL: ${channel}`)
 
 /** The version that is here to install. website.yml reads it from release.smr.gg before building. */
 const file = "public/releases/version.txt"

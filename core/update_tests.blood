@@ -60,7 +60,7 @@ test "what an update's status says of itself" {
 /// A mock release server returning a single manifest reply for every channel.
 layer Shelf(move reply_: patch.ManifestReply, installs: bool): patch.Releases {
     fn manifest(_channel: str, _etag: str) -> patch.ManifestReply { reply_.clone() }
-    fn install(_channel: str) -> bool { installs }
+    fn install(_channel: str, _expected_version: str) -> bool { installs }
 }
 
 /// What the worker of a copy at `version` says when `asks` clicks are waiting for it as it starts.
@@ -123,8 +123,8 @@ layer FallbackServer(installed: std.sync.Channel<str>, move stable_ver: str): pa
             .NotFound
         }
     }
-    fn install(channel: str) -> bool {
-        let _ = installed.try_send(channel.clone())
+    fn install(channel: str, expected_version: str) -> bool {
+        let _ = installed.try_send("$channel:$expected_version")
         true
     }
 }
@@ -141,7 +141,7 @@ test "preview channel 404 falls back to stable channel" {
     let statuses = std.sync.Channel.into_vec(move news)
     let channels = std.sync.Channel.into_vec(move installed)
     assert statuses == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.40" }, .Ready { version: "0.1.40" }]
-    assert channels == ["stable"]
+    assert channels == ["stable:0.1.40"]
 }
 
 /// Returns 200 on first request (empty etag), then 304 when matching etag is sent back.
@@ -154,7 +154,7 @@ layer EtagServer(seen_etags: std.sync.Channel<str>): patch.Releases {
             .Changed { version: "0.1.2", rollout_percent: 100, required: false, etag: "\"v1\"" }
         }
     }
-    fn install(_channel: str) -> bool { true }
+    fn install(_channel: str, _expected_version: str) -> bool { true }
 }
 
 test "etag is cached and 304 NotModified reuses last manifest" {

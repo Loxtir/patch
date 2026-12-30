@@ -20,7 +20,7 @@ export const stageOf = (branch) => (branch === "main" ? "production" : `branch-$
 
 /** The release.smr.gg channel for a branch: `stable` on main, `preview-<slug>` otherwise (no DNS truncation). */
 export const channelOf = (branch) =>
-  branch === "main" ? "stable" : `preview-${plain(branch.toLowerCase().replace(/[^a-z0-9]+/g, "-"))}`
+  branch === "main" ? "stable" : `preview-${plain(branch.replace(/[^A-Za-z0-9]+/g, "-")).toLowerCase()}`
 
 /** Legacy GitHub preview release tag, kept so `remove` can clean up pre-migration releases. */
 export const releaseOf = (branch) => (branch === "main" ? "" : `preview-${alias(branch)}`)

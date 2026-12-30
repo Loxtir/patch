@@ -59,14 +59,34 @@ jobs:
           BRANCH: ${{ github.ref_name }}
           CHANNEL: ${{ steps.place.outputs.channel }}
         run: |
+          fetch_manifest() {
+            local url="$1" out="$2" code
+            code="$(curl -sS --max-time 20 --retry 5 --retry-all-errors -o "$out" -w '%{http_code}' "$url")"
+            case "$code" in
+              200) return 0 ;;
+              404) rm -f "$out"; return 2 ;;
+              *) echo "::error::release manifest lookup failed ($code) for $url" >&2; return 1 ;;
+            esac
+          }
           channel="$CHANNEL"
+          tmp="$(mktemp)"
+          trap 'rm -f "$tmp"' EXIT
           manifest=""
-          if manifest="$(curl -fsS --max-time 20 "https://patch.smr.gg/release/desktop/$channel.json" 2>/dev/null)"; then
-            :
-          elif [ "$channel" != stable ] && manifest="$(curl -fsS --max-time 20 "https://patch.smr.gg/release/desktop/stable.json" 2>/dev/null)"; then
-            channel=stable
-          else
-            manifest=""
+          rc=0
+          fetch_manifest "https://patch.smr.gg/release/desktop/$channel.json" "$tmp" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            manifest="$(cat "$tmp")"
+          elif [ "$rc" -eq 2 ] && [ "$channel" != stable ]; then
+            rc=0
+            fetch_manifest "https://patch.smr.gg/release/desktop/stable.json" "$tmp" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              channel=stable
+              manifest="$(cat "$tmp")"
+            elif [ "$rc" -ne 2 ]; then
+              exit 1
+            fi
+          elif [ "$rc" -ne 2 ]; then
+            exit 1
           fi
           version=""
           if [ -n "$manifest" ]; then
