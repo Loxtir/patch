@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the app for this system and packs it the way the installers unpack it.
 #
-#   scripts/build.sh 0.1.7 out
+#   scripts/build.sh 0.1.7 out [channel]
 #
 # Linux gives patch-linux-x64.tar.gz, Windows patch-windows-x64.zip, and a Mac with Apple silicon
 # gives patch-macos-arm64.tar.gz and patch-macos-x64.tar.gz.
@@ -9,12 +9,15 @@ set -euo pipefail
 
 version=${1:?which version?}
 out=${2:?where to?}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "build.sh: $version is not like 0.1.7" >&2; exit 2; }
+channel=${3:-stable}
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "build.sh: $version is not a valid semver version" >&2; exit 2; }
+[[ $channel =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || { echo "build.sh: $channel is not a valid channel" >&2; exit 2; }
+base_version="${version%%-*}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 cd "$(dirname "$0")/.."
 
-# The version is compiled in. The files go back to how they were at the end.
+# The version and channel are compiled in. The files go back to how they were at the end.
 stamped=(core/version.blood gui/package.blood)
 kept="$(mktemp -d)"
 work="$(mktemp -d)"
@@ -22,8 +25,10 @@ cp --parents "${stamped[@]}" "$kept" 2>/dev/null || for f in "${stamped[@]}"; do
 trap 'for f in "${stamped[@]}"; do cp "$kept/$f" "$f"; done; rm -rf "$kept" "$work"' EXIT
 stamp() { sed "$1" "$2" > "$work/stamp"; cat "$work/stamp" > "$2"; }
 stamp "s/VERSION: str = \"dev\"/VERSION: str = \"$version\"/" core/version.blood
-stamp "s/version: \"0.1.0\"/version: \"$version\"/" gui/package.blood
-grep -q "\"$version\"" core/version.blood
+stamp "s/CHANNEL: str = \"stable\"/CHANNEL: str = \"$channel\"/" core/version.blood
+stamp "s/version: \"0.1.0\"/version: \"$base_version\"/" gui/package.blood
+grep -q "VERSION: str = \"$version\"" core/version.blood
+grep -q "CHANNEL: str = \"$channel\"" core/version.blood
 
 build() { # target folder [suffix]
   mkdir -p "$2"
@@ -52,8 +57,8 @@ mac_app() { # folder arch
   <key>CFBundleExecutable</key><string>patch-gui</string>
   <key>CFBundleIconFile</key><string>Patch</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>$version</string>
-  <key>CFBundleVersion</key><string>$version</string>
+  <key>CFBundleShortVersionString</key><string>$base_version</string>
+  <key>CFBundleVersion</key><string>$base_version</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>

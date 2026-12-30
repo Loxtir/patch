@@ -1,7 +1,9 @@
 # Checks the app on every push that touches it. On main, and on branches named preview/…, it also
-# builds it for Linux, macOS and Windows, tries the installers there, makes a release of it and
-# puts the website up again with it. Installed copies on main's website then update themselves.
-# The version is 0.1.<the number of the run>, so this file has to keep its name.
+# builds it for Linux, macOS and Windows, tries the installers there, publishes it to release.smr.gg
+# (and creates a GitHub Release on main), and puts the website up again with it. Installed copies
+# poll their channel manifest on https://patch.smr.gg/release/desktop/<channel>.json and update
+# themselves. The stable version is 0.1.<run number> and preview versions are 0.0.0-preview.<run
+# number>, so this file has to keep its name.
 name: Apps
 
 on:
@@ -45,18 +47,27 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
-      VERSION: 0.1.${{ github.run_number }}
       # The app reads GitHub with it, for the pictures.
       GH_TOKEN: ${{ github.token }}
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
+      - name: Version and channel
+        run: |
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            channel=stable
+            version="0.1.$GITHUB_RUN_NUMBER"
+          else
+            channel="preview-$(printf %s "$GITHUB_REF_NAME" | tr A-Z a-z | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//')"
+            version="0.0.0-preview.$GITHUB_RUN_NUMBER"
+          fi
+          printf 'CHANNEL=%s\nVERSION=%s\n' "$channel" "$version" >> "$GITHUB_ENV"
       - run: scripts/setup.sh "$RUNNER_TEMP/blood"
-      - run: scripts/build.sh "$VERSION" out
+      - run: scripts/build.sh "$VERSION" out "$CHANNEL"
       - name: A graphics driver, in software
         if: runner.os == 'Linux'
         run: sudo apt-get install -qy --no-install-recommends mesa-vulkan-drivers
-      - run: scripts/try-install.sh out "$VERSION" pictures
+      - run: scripts/try-install.sh out "$VERSION" pictures "$CHANNEL"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -77,26 +88,61 @@ jobs:
     permissions:
       contents: write
       actions: write
+      id-token: write
     env:
-      VERSION: 0.1.${{ github.run_number }}
       BRANCH: ${{ github.ref_name }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
+      - name: Version and channel
+        run: |
+          if [ "$BRANCH" = main ]; then
+            channel=stable
+            version="0.1.$GITHUB_RUN_NUMBER"
+          else
+            channel="preview-$(printf %s "$BRANCH" | tr A-Z a-z | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//')"
+            version="0.0.0-preview.$GITHUB_RUN_NUMBER"
+          fi
+          printf 'CHANNEL=%s\nVERSION=%s\n' "$channel" "$version" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v8
         with:
           pattern: app-*
           path: out
           merge-multiple: true
-      - name: Release it
+      - name: Create GitHub release
+        if: github.ref_name == 'main'
         run: |
           cd out
           sha256sum patch-* | tee SHA256SUMS
-          echo "$VERSION" > version.txt
-          tag="$(node ../website/scripts/branch.mjs "$BRANCH" | sed -n 's/^release=//p')"
-          # Main's releases stay. A branch has one, which is always its newest.
-          if [ "$BRANCH" = main ]; then tag="v$VERSION"; kind=--latest; else kind=--prerelease; fi
-          gh release delete "$tag" --yes --cleanup-tag 2> /dev/null || true
-          gh release create "$tag" ./* "$kind" --target "$GITHUB_SHA" --title "Patch $VERSION" --generate-notes
+          gh release delete "v$VERSION" --yes --cleanup-tag 2> /dev/null || true
+          gh release create "v$VERSION" patch-* SHA256SUMS --latest --target "$GITHUB_SHA" --title "Patch $VERSION" --generate-notes
+      - name: Publish to release.smr.gg
+        run: |
+          sed "s/^channel=\"stable\"/channel=\"$CHANNEL\"/" website/src/install/install.sh > out/install.sh
+          grep -q "^channel=\"$CHANNEL\"$" out/install.sh
+          python3 - <<'PY'
+          import os, pathlib
+          src = pathlib.Path("website/src/install/install.ps1").read_text(encoding="utf-8")
+          needle = "$channel = 'stable'"
+          assert needle in src, "missing channel default in install.ps1"
+          pathlib.Path("out/install.ps1").write_text(
+              src.replace(needle, f"$channel = '{os.environ['CHANNEL']}'", 1),
+              encoding="utf-8",
+          )
+          PY
+          curl -fsSL --retry 5 https://release.smr.gg/client.sh -o "$RUNNER_TEMP/release.sh"
+          if [ "$BRANCH" = main ]; then
+            set -- --channel stable --version "$VERSION" --notes-url "https://github.com/smrdotgg/patch/releases/tag/v$VERSION"
+          else
+            set -- --channel preview --version "$VERSION"
+          fi
+          bash "$RUNNER_TEMP/release.sh" publish \
+            --app patch --artifact desktop "$@" \
+            macos-arm64=out/patch-macos-arm64.tar.gz \
+            macos-x64=out/patch-macos-x64.tar.gz \
+            linux-x64=out/patch-linux-x64.tar.gz \
+            windows-x64=out/patch-windows-x64.zip \
+            install-sh=out/install.sh \
+            install-ps1=out/install.ps1
       - name: Put the website up with it
         run: gh workflow run website.yml --ref "$BRANCH"

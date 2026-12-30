@@ -1,12 +1,16 @@
-/// Keeps an installed copy up to date: asks the website for the newest version, and runs the same
-/// installer that put this copy here. The new version opens the next time, or at once with `relaunch`.
+/// Keeps an installed copy up to date: polls the channel manifest on `release.smr.gg` with `ETag`,
+/// respects rollout percentages and rollbacks, and runs the same installer that put this copy here.
+/// The new version opens the next time, or at once with `relaunch`.
 namespace patch
 
-/// Where the installers and the releases are.
+/// Where the installers and the release manifests are.
 pub const SITE: str = "https://patch.smr.gg"
 
 /// Six hours.
 priv const UPDATE_EVERY_S: u64 = 21_600
+
+/// Maximum manifest HTTP response size accepted from curl (256 KiB).
+priv const MAX_MANIFEST_BYTES: u64 = 262_144
 
 /// How updating stands.
 @derive(Eq, Show)
@@ -28,39 +32,137 @@ pub fn UpdateStatus.is_busy(u: UpdateStatus) -> bool { u is .Checking { .. } | .
 /// The version that opens next time, or nothing.
 pub fn UpdateStatus.ready_version(u: UpdateStatus) -> str { if u is .Ready { version } { version.clone() } else { "" } }
 
+/// Response from fetching a channel manifest.
+@derive(Eq, Show)
+pub enum ManifestReply {
+    Changed { version: str, rollout_percent: u64, required: bool, etag: str }
+    NotModified
+    NotFound
+    Error
+}
+
 /// Where new versions come from.
 pub shareable service Releases {
-    /// The number of the newest version, unless it can't be read.
-    fn newest() -> Option<str>
-    /// Puts the newest version in place of the installed one.
-    fn install() -> bool
+    /// Reads the manifest for `channel`, sending `etag` in `If-None-Match` when non-empty.
+    fn manifest(channel: str, etag: str) -> ManifestReply
+    /// Puts `expected_version` from `channel` in place of the installed copy.
+    fn install(channel: str, expected_version: str) -> bool
 }
 
 /// The website at an address. `curl` comes with macOS, Windows and most of Linux, and its
 /// certificates are the system's.
 pub layer Releases.Website(move site: str): Releases needs { std.sys.Process } {
-    fn newest() -> Option<str> {
-        if !is_valid_site(site) { return .None }
+    fn manifest(channel: str, etag: str) -> ManifestReply {
+        if !is_valid_site(site) || !is_valid_channel(channel) { return .Error }
         let cmd = std.sys.command("curl")
-        for a in ["-fsSL", "--max-time", "20", "$site/releases/version.txt"] { std.sys.arg(mut cmd, a) }
+        for a in ["-sSL", "--max-time", "20", "-i"] { std.sys.arg(mut cmd, a) }
+        if !etag.is_empty() && is_safe_header_value(etag) {
+            std.sys.arg(mut cmd, "-H")
+            std.sys.arg(mut cmd, "If-None-Match: $etag")
+        }
+        std.sys.arg(mut cmd, "$site/release/desktop/$channel.json")
         cmd.timeout_ns = 30_000_000_000
-        let .Ok(out) = try std.sys.run_bytes(cmd, 0) else { return .None }
-        if !(out.status is .Code(0)) || out.stdout.len() > 40 { return .None }
-        let v = std.text.from_utf8_lossy(out.stdout).trim()
-        if read_version(v) is .None { return .None }
-        .Some(v)
+        let .Ok(out) = try std.sys.run_bytes(cmd, 0) else { return .Error }
+        if !(out.status is .Code(0)) || out.stdout.len() > MAX_MANIFEST_BYTES { return .Error }
+        parse_manifest_response(std.text.from_utf8_lossy(out.stdout))
     }
-    fn install() -> bool {
-        if !is_valid_site(site) { return false }
+    fn install(channel: str, expected_version: str) -> bool {
+        if !is_valid_site(site) || !is_valid_channel(channel) || !is_valid_version(expected_version) { return false }
         let cmd = if std.os.windows() { std.sys.command("powershell") } else { std.sys.command("sh") }
         if std.os.windows() {
-            for a in ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "& ([scriptblock]::Create((irm '$site/install.ps1'))) -Update"] { std.sys.arg(mut cmd, a) }
+            for a in ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "& ([scriptblock]::Create((irm '$site/install.ps1'))) -Update -Channel '$channel' -Version '$expected_version'"] { std.sys.arg(mut cmd, a) }
         } else {
-            for a in ["-c", "set -eu; f=\"$$(mktemp)\"; trap 'rm -f \"$$f\"' EXIT; curl -fsSL --max-time 60 \"$$0/install.sh\" -o \"$$f\" && sh \"$$f\" --update", site.clone()] { std.sys.arg(mut cmd, a) }
+            for a in ["-c", "set -eu; f=\"$$(mktemp)\"; trap 'rm -f \"$$f\"' EXIT; curl -fsSL --max-time 60 \"$$0/install.sh\" -o \"$$f\" && sh \"$$f\" --update --channel \"$$1\" --version \"$$2\"", site.clone(), channel.clone(), expected_version.clone()] { std.sys.arg(mut cmd, a) }
         }
         cmd.timeout_ns = 600_000_000_000
         (try std.sys.run_bytes(cmd, 0)) is .Ok(out) && out.status is .Code(0)
     }
+}
+
+/// Parses a raw HTTP response (possibly containing redirect blocks from `curl -sSL -i`) into a
+/// `ManifestReply`.
+pub fn parse_manifest_response(raw: str) -> ManifestReply {
+    let rest = raw.clone()
+    if !rest.starts_with("HTTP/") { return .Error }
+    let head = ""
+    let body = ""
+    loop {
+        let .Some((i, sep)) = find_header_end(rest) else { return .Error }
+        head = rest[0..i].clone()
+        let after = rest[(i + sep)..rest.len()].clone()
+        if after.starts_with("HTTP/") {
+            rest = after
+            continue
+        }
+        body = after
+        break
+    }
+    let lines = head.split("\n")
+    if lines.len() == 0 { return .Error }
+    let .Some(status) = parse_http_status(lines[0]) else { return .Error }
+    if status == 304 { return .NotModified }
+    if status == 404 { return .NotFound }
+    if status != 200 { return .Error }
+    let etag = ""
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if (try line.find(":")).ok() is .Some(colon) {
+            let name = std.text.ascii_lower_str(line[0..colon].trim())
+            if name == "etag" {
+                let val = line[(colon + 1)..line.len()].trim()
+                if is_safe_header_value(val) { etag = val }
+            }
+        }
+    }
+    let v = std.json.Value.parse(body) catch { _ => return .Error }
+    let version = text(v, "version")
+    if !is_valid_version(version) { return .Error }
+    let rollout_percent = read_rollout_percent(v)
+    let required = flag(v, "required")
+    .Changed { version, rollout_percent, required, etag }
+}
+
+priv fn find_header_end(s: str) -> Option<(u64, u64)> {
+    let crlf = (try s.find("\r\n\r\n")).ok()
+    let lf = (try s.find("\n\n")).ok()
+    match (crlf, lf) {
+        (.Some(a), .Some(b)) => if a <= b { .Some((a, 4)) } else { .Some((b, 2)) }
+        (.Some(a), .None) => .Some((a, 4))
+        (.None, .Some(b)) => .Some((b, 2))
+        (.None, .None) => .None
+    }
+}
+
+priv fn parse_http_status(line: str) -> Option<u64> {
+    let clean = line.trim()
+    if !clean.starts_with("HTTP/") { return .None }
+    let sp = (try clean.find(" ")).ok()?
+    let rest = clean[(sp + 1)..clean.len()].trim()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' { end += 1 }
+    if end != 3 { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(rest[0..3])
+    parsed
+}
+
+priv fn read_rollout_percent(v: std.json.Value) -> u64 {
+    let .Some(x) = at(v, "rollout_percent") else { return 100 }
+    if x.as_u64() is .Some(n) { return if n > 100 { 100 } else { n } }
+    if x.as_i64() is .Some(n) {
+        if n <= 0 { return 0 }
+        if n >= 100 { return 100 }
+        return n.to_u64()
+    }
+    100
+}
+
+priv fn is_safe_header_value(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F { return false }
+    }
+    true
 }
 
 /// Whether `site` is a plain `http://` or `https://` base URL safe to pass to `curl` / PowerShell.
@@ -77,23 +179,98 @@ pub fn is_valid_site(site: str) -> bool {
     true
 }
 
-/// One worker: looks for a new version now, every few hours, and whenever something comes in on
-/// `ask`, and says on `news` how that goes. Ends when both close. `site` is empty for the usual one.
-pub fn keep_updated(site: str, ask: std.sync.Channel<()>, news: std.sync.Channel<UpdateStatus>) needs { std.sys.Process } {
-    let from = if site.is_empty() { SITE } else { site.clone() }
-    provide { Releases.Website(move from) } { watch_releases(VERSION, ask, news) }
+/// Whether `channel` matches `^[a-z0-9]+(-[a-z0-9]+)*$`.
+pub fn is_valid_channel(channel: str) -> bool {
+    if channel.is_empty() { return false }
+    let prev_dash = true
+    for i in 0..channel.len() {
+        let b = channel.byte(i)
+        if b == '-' {
+            if prev_dash { return false }
+            prev_dash = true
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            prev_dash = false
+        } else {
+            return false
+        }
+    }
+    !prev_dash
 }
 
-/// The same for a copy that is at `version`.
-pub fn watch_releases(version: str, ask: std.sync.Channel<()>, news: std.sync.Channel<UpdateStatus>) needs { Releases } {
+/// Whether `v` is a semantic version `X.Y.Z` or `X.Y.Z-prerelease`.
+pub fn is_valid_version(v: str) -> bool {
+    if v.is_empty() { return false }
+    let (core, pre): (str, Option<str>) = match (try v.find("-")).ok() {
+        .Some(i) => (v[0..i].clone(), Option.Some(v[(i + 1)..v.len()].clone()))
+        .None => (v.clone(), Option.None)
+    }
+    let parts = core.split(".")
+    if parts.len() != 3 { return false }
+    for p in parts {
+        if p.is_empty() || (p.len() > 1 && p.byte(0) == '0') { return false }
+        for i in 0..p.len() {
+            let b = p.byte(i)
+            if b < '0' || b > '9' { return false }
+        }
+        let parsed: Option<u64> = try std.num.parse_u64(p)
+        if parsed is .None { return false }
+    }
+    if pre is .Some(pr) {
+        if pr.is_empty() { return false }
+        for id in pr.split(".") {
+            if id.is_empty() { return false }
+            for i in 0..id.len() {
+                let b = id.byte(i)
+                let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-'
+                if !ok { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Stable rollout bucket (`0..99`) for this installation, persisted in the config directory.
+pub fn rollout_bucket() -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let dir = std.path.join(std.sys.config_dir() ?? std.sys.temp_dir(), "patch")
+    let at = std.path.join(dir, "rollout")
+    let raw: Option<str> = try std.sys.Fs.read_text(at)
+    if raw is .Some(text) {
+        let parsed: Option<u64> = try std.num.parse_u64(text.trim())
+        if parsed is .Some(n) && n < 100 { return n }
+    }
+    let now_ns = std.sys.Clock.now()
+    let seed = (now_ns ^ (now_ns / 1_000)) % 100
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let _ = try std.sys.write_text(at, "$seed\n")
+    seed
+}
+
+/// One worker: looks for a new version now, every few hours, and whenever something comes in on
+/// `ask`, and says on `news` how that goes. Ends when both close. `site` is empty for the usual one.
+pub fn keep_updated(site: str, rollout_bucket: u64, ask: std.sync.Channel<()>, news: std.sync.Channel<UpdateStatus>) needs { std.sys.Process } {
+    let from = if site.is_empty() { SITE } else { site.clone() }
+    provide { Releases.Website(move from) } { watch_releases(VERSION, CHANNEL, rollout_bucket, ask, news) }
+}
+
+priv struct CachedManifest {
+    version: str
+    rollout_percent: u64
+    required: bool
+}
+
+/// The same for a copy that is at `version` on `channel`, with stable rollout bucket `0..99`.
+pub fn watch_releases(version: str, channel: str, rollout_bucket: u64, ask: std.sync.Channel<()>, news: std.sync.Channel<UpdateStatus>) needs { Releases } {
     let is_dev = version == "dev"
     let have = version.clone()
+    let active_channel = if is_valid_channel(channel) { channel.clone() } else { "stable" }
+    let etag = ""
+    let cached: Option<CachedManifest> = .None
     let manual = false
     let due = !is_dev
     while !news.is_closed() {
         if due {
             let _ = news.send(.Checking { manual })
-            let end = check(version, mut have, news)
+            let end = check(version, mut active_channel, mut etag, mut cached, rollout_bucket, mut have, news)
             // Whoever asked in the meantime has this answer too. After `end` is sent it would be too
             // late: the next click could be among what is dropped.
             while ask.try_recv() is .Ok(_) { manual = true }
@@ -112,18 +289,50 @@ pub fn watch_releases(version: str, ask: std.sync.Channel<()>, news: std.sync.Ch
     }
 }
 
-/// Looks once, and installs what is newer than `have`, the version that opens next time. `.Idle`
-/// says that nothing could be learned.
-priv fn check(version: str, mut have: str, news: std.sync.Channel<UpdateStatus>) -> UpdateStatus needs { Releases } {
-    let found = Releases.newest()
-    if version == "dev" { return .Dev { latest: found ?? "" } }
+/// Looks once, and installs any differing version allowed by rollout gating (including rollbacks).
+/// `.Idle` says that nothing could be learned.
+priv fn check(
+    version: str,
+    mut active_channel: str,
+    mut etag: str,
+    mut cached: Option<CachedManifest>,
+    rollout_bucket: u64,
+    mut have: str,
+    news: std.sync.Channel<UpdateStatus>,
+) -> UpdateStatus needs { Releases } {
+    let reply = Releases.manifest(active_channel, etag)
+    if reply is .NotFound && active_channel != "stable" {
+        active_channel = "stable"
+        etag = ""
+        cached = .None
+        reply = Releases.manifest(active_channel, etag)
+    }
+    let found: Option<CachedManifest> = match move reply {
+        .Changed { version: v, rollout_percent, required, etag: next_etag } => {
+            etag = next_etag
+            let m = CachedManifest { version: v, rollout_percent, required }
+            cached = .Some(m.clone())
+            .Some(m)
+        }
+        .NotModified => cached.clone()
+        .NotFound | .Error => .None
+    }
+    if version == "dev" {
+        let latest = if found is .Some(m) { m.version } else { "" }
+        return .Dev { latest }
+    }
     let ready = have != version
-    let .Some(v) = found else { return if ready { .Ready { version: have.clone() } } else { .Idle } }
-    if !is_newer(v, have) { return if ready { .Ready { version: have.clone() } } else { .UpToDate { latest: v } } }
-    let _ = news.send(.Installing { version: v.clone() })
-    if Releases.install() {
-        have = v.clone()
-        return .Ready { version: v }
+    let .Some(m) = found else { return if ready { .Ready { version: have.clone() } } else { .Idle } }
+    if m.version == have {
+        return if ready { .Ready { version: have.clone() } } else { .UpToDate { latest: m.version } }
+    }
+    if !m.required && rollout_bucket >= m.rollout_percent {
+        return if ready { .Ready { version: have.clone() } } else { .UpToDate { latest: have.clone() } }
+    }
+    let _ = news.send(.Installing { version: m.version.clone() })
+    if Releases.install(active_channel, m.version) {
+        have = m.version.clone()
+        return if have == version { .UpToDate { latest: m.version } } else { .Ready { version: m.version } }
     }
     if ready { .Ready { version: have.clone() } } else { .Failed { why: "Update couldn't be installed" } }
 }
@@ -175,24 +384,4 @@ priv fn is_page_url(url: str) -> bool {
     if !url.starts_with(site) || url.len() == site.len() { return false }
     for i in 0..url.len() { if url.byte(i) <= 0x20 || url.byte(i) == 0x7F { return false } }
     true
-}
-
-/// `1.2.3` as numbers.
-priv fn read_version(s: str) -> Option<(u64, u64, u64)> {
-    let parts = s.split(".")
-    if parts.len() != 3 { return .None }
-    let n: Vec<u64> = []
-    for p in parts {
-        let x: Option<u64> = try std.num.parse_u64(p)
-        let .Some(x) = x else { return .None }
-        n.push(x)
-    }
-    .Some((n[0], n[1], n[2]))
-}
-
-pub fn is_newer(a: str, than: str) -> bool {
-    let (.Some(x), .Some(y)) = (read_version(a), read_version(than)) else { return false }
-    if x.0 != y.0 { return x.0 > y.0 }
-    if x.1 != y.1 { return x.1 > y.1 }
-    x.2 > y.2
 }
