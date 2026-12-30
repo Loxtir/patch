@@ -70,8 +70,10 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
     let bg = v.style(ui.Style { bg: .Some(l.inset) })
     let pad = ui.Insets { left, right: 16.0, top: 0.0, bottom: 0.0, specified: true }
     v.row("top", ui.Box { h: .Fixed(h), gap: 8.0, align: .Center, pad, style: bg }) { mut v =>
-        round_button(mut v, l, "Back", .ArrowLeft, a.back.len() > 0, .Plain { act: .Back })
-        round_button(mut v, l, "Forward", .ArrowRight, a.forward.len() > 0, .Plain { act: .Forward })
+        let back_prefetch: Prefetch = if a.back.len() > 0 { .Page { page: a.back[a.back.len() - 1].clone() } } else { .None }
+        let forward_prefetch: Prefetch = if a.forward.len() > 0 { .Page { page: a.forward[a.forward.len() - 1].clone() } } else { .None }
+        round_button(mut v, l, "Back", .ArrowLeft, a.back.len() > 0, .Plain { act: .Back, prefetch: back_prefetch })
+        round_button(mut v, l, "Forward", .ArrowRight, a.forward.len() > 0, .Plain { act: .Forward, prefetch: forward_prefetch })
         let logo = v.style(ui.Style { font: ui.Font.sized(28.0, ICONS), color: .Some(l.fg) })
         v.text("home", Icon.MarkGithub.text(), logo)
         on_link(mut v, .Page { page: .Home { search: "" } })

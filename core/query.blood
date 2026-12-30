@@ -1,6 +1,7 @@
 /// Every question the screens ask GitHub, and how each is asked and read.
 namespace patch
 
+@derive(Eq, Hash)
 pub enum Query {
     Me
     MyRepos
