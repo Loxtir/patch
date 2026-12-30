@@ -15,7 +15,7 @@ priv fn read_flags(args: Vec<str>, was_dark: bool) -> Flags {
             "--light" => f.dark = false
             "--dark" => f.dark = true
             "--split" => f.split = true
-            "--menu" => { f.menu = if next == "clone" { .Clone } else if next == "app" { .App } else { .Refs }; i += 1 }
+            "--menu" => { f.menu = if next == "clone" { .Clone } else if next == "app" { .App } else if next == "labels" { .Labels } else if next == "assignees" { .Assignees } else { .Refs }; i += 1 }
             "--shot" => { f.shot = next; i += 1 }
             "--down" => { f.down = (std.num.parse_u64(next) ?? 0).to_f32(); i += 1 }
             "--flip" => { f.flips.push(next); i += 1 }
@@ -53,6 +53,8 @@ priv fn kept_theme() -> str needs { std.sys.Env, std.sys.Fs } {
 
 priv const WORKERS: u64 = 6
 priv const PAINTERS: u64 = 6
+/// Errands have workers of their own, so that creating an issue never waits for a page to load.
+priv const RUNNERS: u64 = 2
 
 /// Once this many pictures are loaded, the next page lets go of them.
 priv const PICTURES: u64 = 120
@@ -85,6 +87,10 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
     defer std.sync.Channel.release(move news)
     let ask_update = std.sync.Channel.new<()>(4)
     defer std.sync.Channel.release(move ask_update)
+    let errands = std.sync.Channel.new<Errand>(0)
+    defer std.sync.Channel.release(move errands)
+    let reports = std.sync.Channel.new<Report>(0)
+    defer std.sync.Channel.release(move reports)
     let status: u8 = 0
     // Another place to update from, for trying a release out.
     let site = std.sys.Env.var("PATCH_SITE") ?? ""
@@ -94,16 +100,18 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..WORKERS { let t = fork { patch.work(jobs, landed) { => {} } }; tasks.push_linear(move t) }
         for _ in 0..PAINTERS { let t = fork { paint_worker(avatars, wanted, art) }; tasks.push_linear(move t) }
+        for _ in 0..RUNNERS { let t = fork { run_errands(errands, reports) }; tasks.push_linear(move t) }
         if flags.shot.is_empty() {
             let t = fork { patch.keep_updated(site, ask_update, news) }
             tasks.push_linear(move t)
         }
-        status = window(flags.clone(), icons, jobs, landed, wishes, wanted, art, ask_update, news)
+        status = window(flags.clone(), icons, jobs, landed, wishes, wanted, art, ask_update, news, errands, reports)
         // A cancelled task still waits for its `gh`, and nobody is waiting for the answer.
         std.os.exit(status)
         jobs.close()
         wanted.close()
         ask_update.close()
+        errands.close()
         news.close()
         Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.cancel<(), std.tasks.NoError>(move t) }
     }
@@ -127,7 +135,8 @@ pub fn window_spec(macos: bool, w: f32, h: f32, dark: bool) -> ui.app.WindowSpec
 
 /// The window's own thread: draw, take what has arrived, ask for what is missing.
 priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query>, landed: std.sync.Channel<patch.Landed>, wishes: std.sync.Channel<str>,
-    wanted: std.sync.Channel<str>, art: std.sync.Channel<Art>, ask_update: std.sync.Channel<()>, news: std.sync.Channel<patch.UpdateStatus>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    wanted: std.sync.Channel<str>, art: std.sync.Channel<Art>, ask_update: std.sync.Channel<()>, news: std.sync.Channel<patch.UpdateStatus>,
+    errands: std.sync.Channel<Errand>, reports: std.sync.Channel<Report>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let a = App.new(flags.page.clone(), flags.dark, now())
     a.w = flags.w
     a.h = flags.h
@@ -143,6 +152,7 @@ priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query
     let named = false
     let painting: u64 = 0
     let quiet: u64 = 0
+    let caret: Option<ui.Rect> = .None
     let going = true
     while going {
         a.now = now()
@@ -152,16 +162,18 @@ priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query
                 sh.window_with(ui.app.MAIN, if named { s.title() } else { "Patch GUI" }, window_spec(std.os.macos(), flags.w, flags.h, s.dark))
                 sh.on_change { info => .Sized { w: info.w, h: info.h } }
                 // Answers come from other threads, so while any are due the window looks for them.
-                if s.store.flying > 0 || painting > 0 || s.update.is_busy() || !flags.shot.is_empty() { sh.every("net", std.time.millis(40), .Tick) }
+                if s.store.flying > 0 || s.running > 0 || painting > 0 || s.update.is_busy() || !flags.shot.is_empty() { sh.every("net", std.time.millis(40), .Tick) }
                 if s.is_live() { sh.every("live", std.time.seconds(5), .Poll) }
             },
             { _, s, mut v => provide { Pictures.Loaded(s.pictures, wishes) } { draw(s, mut v) } },
-            { mut s, move act, mut _c => s.act(move act) })
+            { mut s, move act, mut c => s.step(move act, mut c) })
         point(mut r)
         let changed = !named
         named = true
         while move (news.try_recv()) is .Ok(u) { a.hear(move u); changed = true }
         while move (landed.try_recv()) is .Ok(x) { a.land(move x); changed = true }
+        while move (reports.try_recv()) is .Ok(x) { a.report(move x); changed = true }
+        for e in move std.mem.take(mut a.errands) { let _ = errands.try_send(move e) }
         for q in move a.store.take_jobs() { let _ = jobs.try_send(move q) }
         while move (wishes.try_recv()) is .Ok(url) {
             if asked.insert(url.clone()) { let _ = wanted.try_send(url); painting += 1 }
@@ -188,6 +200,11 @@ priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query
         for c in move std.mem.take(mut a.chores) {
             match move c {
                 .Copy { text } => { let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.clipboard_write(text) } }
+                .Paste => {
+                    let text = ""
+                    let _ = r.with_window(ui.app.MAIN) { mut w => text = w.clipboard_read() ?? "" }
+                    if !text.is_empty() { a.write(.Insert { text }); changed = true }
+                }
                 .Browse { url } => patch.browse(url)
                 .KeepTheme { dark } => {
                     let at = theme_file()
@@ -204,9 +221,14 @@ priv fn window(move flags: Flags, icons: str, jobs: std.sync.Channel<patch.Query
         }
         if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to(mut r, a.visit, flags.down); flags.down = 0.0; changed = true }
         if measure(mut r, mut a) { changed = true }
+        let now_at = caret_in(mut r, a)
+        if now_at != caret {
+            caret = now_at
+            let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.set_ime_cursor(if now_at is .Some(at) { ui.ImeCursor.at(at, 0, 0) } else { ui.ImeCursor.inactive() }) }
+        }
         if changed { r.invalidate(ui.app.MAIN) }
         if !flags.shot.is_empty() {
-            quiet = if changed || a.store.flying > 0 || painting > 0 { 0 } else { quiet + 1 }
+            quiet = if changed || a.store.flying > 0 || a.running > 0 || painting > 0 { 0 } else { quiet + 1 }
             if quiet == 6 {
                 let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.screenshot(flags.shot) }
                 return 0
@@ -239,6 +261,23 @@ priv fn point(mut r: ui.app.Runner<ui.app.Main, Do>) needs { ui.WindowHost } {
         let _ = lw.sh.set_cursor(cursor_on(lw.session.scene))
         r.restore_slot(ix, move lw)
     }
+}
+
+/// Where the description's caret is in the window, for an input method to put its choices beside.
+/// The toolkit only says so for its own fields.
+priv fn caret_in(mut r: ui.app.Runner<ui.app.Main, Do>, a: App) -> Option<ui.Rect> {
+    if !a.draft.body.focused || !(a.page is .NewIssue { .. }) { return .None }
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return .None }
+    let at: Option<ui.Rect> = .None
+    if move (r.take_slot(ix)) is .Some(lw) {
+        if lw.session.scene.rect_of(a.in_form("Description")) is .Some(box) {
+            let g = a.sheet()
+            let (row, col) = a.draft.body.caret_at(g)
+            at = .Some(ui.Rect { x: box.x + PAD_X + col.to_f32() * g.adv, y: box.y + a.draft.body.row_y(row), w: 1.5, h: PAD_LEAD })
+        }
+        r.restore_slot(ix, move lw)
+    }
+    at
 }
 
 /// How far a pane can scroll.

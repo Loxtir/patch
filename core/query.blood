@@ -25,6 +25,8 @@ pub enum Query {
     Releases { repo: RepoId, page: u64 }
     /// Issues or pull requests that match a search, 25 to a page.
     Tickets { repo: RepoId, pulls: bool, search: str, page: u64 }
+    /// What a new issue in the repository can have.
+    IssueMeta { repo: RepoId }
     Thread { repo: RepoId, number: u64 }
     /// More of a thread's events. `after` is where they start.
     Events { repo: RepoId, number: u64, after: str }
@@ -58,6 +60,7 @@ pub enum Answer {
     Commit { commit: Commit, files: Vec<FileDiff>, additions: u64, deletions: u64 }
     Releases { releases: Vec<Release>, more: bool }
     Tickets { tickets: Vec<Ticket>, total: u64, open: u64, closed: u64 }
+    IssueMeta { meta: IssueMeta }
     Thread { thread: Thread }
     Events { events: Vec<Event>, more: str }
     ReviewThreads { threads: Vec<ReviewThread> }
@@ -90,6 +93,7 @@ pub fn Query.key(q: Query) -> str {
         .Commit { repo, sha } => "commit ${repo.slug()} $sha"
         .Releases { repo, page } => "releases$page ${repo.slug()}"
         .Tickets { repo, pulls, search, page } => "tickets$page ${repo.slug()} $pulls $search"
+        .IssueMeta { repo } => "issue-meta ${repo.slug()}"
         .Thread { repo, number } => "thread ${repo.slug()} $number"
         .Events { repo, number, after } => "events ${repo.slug()} $number $after"
         .ReviewThreads { repo, number } => "review-threads ${repo.slug()} $number"
@@ -306,6 +310,11 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
                 open: count(v, "data.open.issueCount"), closed: count(v, "data.closed.issueCount"),
             }
         }
+        .IssueMeta { repo } => {
+            let v = ask(graph(repo, ISSUE_META))?
+            let .Some(r) = at(v, "data.repository") else { fail .NotFound }
+            .IssueMeta { meta: read_issue_meta(r) }
+        }
         .Thread { repo, number } => {
             let v = ask(graph(repo, thread_query(number, "")))?
             let .Some(t) = at(v, "data.repository.issueOrPullRequest") else { fail .NotFound }
@@ -474,6 +483,7 @@ priv const CARD: str = "fragment R on Repository{owner{login} name description p
 priv const MY_REPOS: str = "{viewer{repositories(first:60,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){nodes{...R}}}}"
 priv const FIND_REPOS: str = "query($$q:String!){search(query:$$q,type:REPOSITORY,first:30){nodes{...R}}}"
 priv const REPO: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){name owner{login avatarUrl(size:80)} description homepageUrl isPrivate isArchived isFork isTemplate stargazerCount forkCount parent{nameWithOwner} watchers{totalCount} issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} licenseInfo{name spdxId} defaultBranchRef{name} repositoryTopics(first:20){nodes{topic{name}}} languages(first:20,orderBy:{field:SIZE,direction:DESC}){totalSize edges{size node{name color}}} releases{totalCount} latestRelease{name tagName publishedAt} branches:refs(refPrefix:\"refs/heads/\"){totalCount} tags:refs(refPrefix:\"refs/tags/\"){totalCount} packages{totalCount} deployments{totalCount} codeOfConduct{name} securityPolicyUrl contributingGuidelines{url} viewerHasStarred viewerSubscription}}"
+priv const ISSUE_META: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled viewerPermission labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color description}} assignableUsers(first:100){nodes{login avatarUrl(size:80)}}}}"
 priv const REFS: str = "query($$o:String!,$$n:String!,$$q:String!){repository(owner:$$o,name:$$n){branches:refs(refPrefix:\"refs/heads/\",query:$$q,first:100,orderBy:{field:ALPHABETICAL,direction:ASC}){nodes{name}} tags:refs(refPrefix:\"refs/tags/\",query:$$q,first:100,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name}}}}"
 priv const DIR: str = "query($$o:String!,$$n:String!,$$e:String!){repository(owner:$$o,name:$$n){object(expression:$$e){...on Tree{entries{name path type mode object{...on Blob{byteSize}}}}}}}"
 

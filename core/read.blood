@@ -8,7 +8,21 @@ priv fn read_actor(v: std.json.Value, path: str) -> Actor {
 
 priv fn either(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
 
-priv fn read_label(v: std.json.Value) -> Label { Label { name: text(v, "name"), color: color_of(text(v, "color")) } }
+priv fn read_label(v: std.json.Value) -> Label {
+    Label { name: text(v, "name"), color: color_of(text(v, "color")), about: text(v, "description") }
+}
+
+priv fn read_issue_meta(v: std.json.Value) -> IssueMeta {
+    IssueMeta {
+        has_issues: flag(v, "hasIssuesEnabled"),
+        can_triage: match text(v, "viewerPermission") {
+            "ADMIN" | "MAINTAIN" | "WRITE" | "TRIAGE" => true
+            _ => false
+        },
+        labels: each(v, "labels.nodes") { l => read_label(l) },
+        assignees: each(v, "assignableUsers.nodes") { a => read_actor(a, "") },
+    }
+}
 
 priv fn read_card(v: std.json.Value) -> RepoCard {
     RepoCard {

@@ -122,3 +122,12 @@ test "the bar says when a new version is ready, and only then" {
     show(mut a, mut s)
     assert a.contains("Restart to use version 0.1.9")
 }
+
+test "a new issue is written elsewhere" {
+    let s = patch_tui.State.new(.NewIssue { repo: repo() }, true, NOW)
+    let a = app(80, 12)
+    show(mut a, mut s)
+    assert a.contains("Press o to write it on github.com")
+    let _ = s.key('o', 0)
+    assert s.browse == ["https://github.com/a/b/issues/new"]
+}

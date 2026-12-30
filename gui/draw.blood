@@ -11,6 +11,7 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures } {
     v.key(.Left, ui.Mods { opt: true }, .Back)
     v.key(.Right, ui.Mods { opt: true }, .Forward)
     v.key(.Escape, ui.Mods {}, .Shut)
+    if a.page is .NewIssue { .. } { v.key(.Enter, ui.Mods { cmd: true }, .Create) }
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         top_bar(a, l, std.os.macos(), mut v)
         if a.page.repo() is .Some(repo) { tabs(a, l, repo, mut v) } else { rule(mut v, "edge", l.border) }
@@ -41,6 +42,7 @@ priv fn page(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
         .Commit { repo, sha } => commit(a, l, repo, sha, mut v)
         .Releases { repo, page } => releases(a, l, repo, page, mut v)
         .Tickets { repo, pulls, search, page } => tickets(a, l, repo, pulls, search, page, mut v)
+        .NewIssue { repo } => new_issue(a, l, repo, mut v)
         .Thread { repo, number, tab } => thread(a, l, repo, number, tab, mut v)
         .Actions { repo, workflow, page } => actions(a, l, repo, workflow, page, mut v)
         .Run { repo, id, job } => run_page(a, l, repo, id, job, mut v)
@@ -217,6 +219,7 @@ priv fn tabs(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pi
     let pulls: u64 = if info is .Some(i) { i.pulls } else { 0 }
     let at: u64 = match a.page {
         .Tickets { pulls: p, .. } => if p { 2 } else { 1 }
+        .NewIssue { .. } => 1
         .Thread { number, .. } => if a.store.thread(repo, number) is .Some(t) && t.pull is .Some(_) { 2 } else { 1 }
         .Actions { .. } | .Run { .. } => 3
         _ => 0

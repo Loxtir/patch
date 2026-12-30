@@ -1,0 +1,552 @@
+namespace patch_gui.new_issue_tests
+
+const NOW: i64 = 1_800_000_000
+
+layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
+
+/// GitHub, when it says `answer` to everything.
+layer Saying(move answer: Result<str, patch.ApiError>): patch.GitHub {
+    fn send(_r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        match answer { .Ok(body) => std.bytes.of_str(body), .Err(e) => fail e.clone() }
+    }
+}
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+fn person(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+fn label(name: str, about: str) -> patch.Label { patch.Label { name: name.clone(), color: 0xd73a4a, about: about.clone() } }
+fn list() -> patch.Page { .Tickets { repo: repo(), pulls: false, search: patch.OPEN, page: 1 } }
+fn form() -> patch.Page { .NewIssue { repo: repo() } }
+
+/// What kind of repository it is.
+@derive(Copy, Eq)
+enum Kind { Mine, Theirs, Archived, Off }
+
+fn about(kind: Kind) -> patch.RepoInfo {
+    patch.RepoInfo {
+        id: repo(), owner_avatar: "", about: "", homepage: "", is_private: false, is_archived: kind == .Archived, is_fork: false, is_template: false,
+        parent: "", stars: 0, forks: 0, watchers: 0, issues: 1, pulls: 0, license: "", branch: "main", topics: [], languages: [], releases: 0,
+        latest: .None, branches: 1, tags: 0, packages: 0, deployments: 0, conduct: "", security: "", contributing: "", starred: false, watching: false,
+    }
+}
+
+fn answer(q: patch.Query, kind: Kind) -> Option<patch.Answer> {
+    .Some(match q {
+        .Me => .Me { me: person("mona") }
+        .Repo { .. } => .Repo { info: about(kind) }
+        .IssueMeta { .. } => .IssueMeta { meta: patch.IssueMeta {
+            has_issues: kind != .Off, can_triage: kind == .Mine, labels: [label("bug", "Something is broken"), label("docs", ""), label("a rather long label to wrap", "")], assignees: [person("hubot"), person("mona")],
+        } }
+        .Tickets { .. } => .Tickets { tickets: [], total: 0, open: 0, closed: 0 }
+        _ => return .None
+    })
+}
+
+/// The whole app in a window that isn't there.
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, kind: Kind, t: u64 }
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures } { patch_gui.draw(a, mut v) } }
+
+fn open_on(page: patch.Page, w: f32, kind: Kind) -> Desk {
+    let a = patch_gui.App.new(page, true, NOW)
+    a.w = w
+    a.h = 1600.0
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(4096, w, 1600.0), sh: ui.FakeShell {}, kind, t: 1 }
+    d.w.prefer(.Instant)
+    d.load()
+    d
+}
+
+/// The list of issues, and from there the form.
+fn open_form(w: f32) -> Desk {
+    let d = open_on(list(), w, .Mine)
+    let (x, y) = middle(d.w.rect_of(d.inner().child("tickets").child("find").child("new")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    d.press(x, y, .Left)
+    d.load()
+    d
+}
+
+fn Desk.load(mut d: Desk) {
+    for _ in 0..4 { for q in d.a.store.take_jobs() { if answer(q, d.kind) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } } }
+    d.show()
+}
+
+fn Desk.show(mut d: Desk) {
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+    d.sh.set_cursor(patch_gui.cursor_on(d.w))
+}
+
+fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
+
+fn Desk.put(mut d: Desk, ev: ui.Input, button: ui.Button) {
+    d.t += 1_000_000
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button, time_ns: d.t })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(d.a, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut d.w)
+                ui.dispatch_enqueue(mut d.w, step(mut d.a, move msg, move sink))
+                pump = drv.after_on(mut d.w)
+            }
+        }
+    }
+    d.show()
+}
+
+fn Desk.key(mut d: Desk, key: ui.KeyIn, mods: ui.Mods) { d.put(.Key { key, mods }, .Left) }
+
+fn letter(ch: u8) -> ui.KeyIn { .Char { ch: ch.to_u32() } }
+
+/// Types as a keyboard does: Space and Enter are keys, and the rest is text.
+fn Desk.type_in(mut d: Desk, words: str) {
+    for i in 0..words.len() {
+        match words.byte(i) {
+            ' ' => d.key(.Space, ui.Mods {})
+            '\n' => d.key(.Enter, ui.Mods {})
+            _ => d.put(.Commit { text: words[i..i + 1].clone() }, .Left)
+        }
+    }
+}
+
+fn Desk.press(mut d: Desk, x: f32, y: f32, button: ui.Button) {
+    d.put(.Move { x, y }, button)
+    d.put(.Down { x, y }, button)
+    d.put(.Up { x, y }, button)
+}
+
+fn Desk.inner(d: Desk) -> ui.Id { ui.key("root").child("page${d.a.visit}").child("in") }
+
+/// Finds something in the form by its path in the main column, or in the sidebar's.
+fn Desk.find(d: Desk, part: str, names: Vec<str>) -> Option<ui.Rect> {
+    let id = d.inner().child("new_issue")
+    if d.a.is_wide() { id = id.child("cols") }
+    id = id.child(part)
+    for n in names { id = id.child(n) }
+    d.w.rect_of(id)
+}
+
+fn middle(r: ui.Rect) -> (f32, f32) { (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+/// Clicks something in the form.
+fn Desk.click(mut d: Desk, part: str, names: Vec<str>) needs { std.r#test.Asserts } {
+    let at = d.find(part, names)
+    assert at is .Some(_)
+    if at is .Some(r) { let (x, y) = middle(r); d.press(x, y, .Left) }
+}
+
+fn Desk.end(d: Desk) -> str { if d.a.is_wide() { "main" } else { "end" } }
+
+/// Whether something on the screen reads `words`.
+fn Desk.says(d: Desk, words: str) -> bool {
+    for i in 0..d.w.slab.v.decl.len() {
+        let at = d.w.slab.v.decl.text_at[i].to_u64()
+        let n = d.w.slab.v.decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(d.w.slab.v.decl.bytes.slice(at, at + n)) == words { return true }
+    }
+    false
+}
+
+fn Desk.body(d: Desk) -> str { d.a.draft.body.text.clone() }
+
+/// Has a stand-in for GitHub do the errands that are waiting.
+fn Desk.answer(mut d: Desk, said: Result<str, patch.ApiError>) {
+    let done: Vec<patch_gui.Report> = []
+    for e in std.mem.take(mut d.a.errands) { provide { Saying(said.clone()) } { done.push(e.run()) } }
+    for r in move done { d.a.report(move r) }
+    d.load()
+}
+
+const CMD: ui.Mods = ui.Mods { cmd: true }
+const SHIFT: ui.Mods = ui.Mods { shift: true }
+
+test "New issue is a link to the form" {
+    let d = open_on(list(), 1280.0, .Mine)
+    let id = d.inner().child("tickets").child("find").child("new")
+    let at = d.w.rect_of(id)
+    assert at is .Some(_)
+    let (x, y) = middle(at ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    d.put(.Move { x, y }, .Left)
+    assert d.sh.cursor == .Pointer
+    d.press(x, y, .Middle)
+    assert d.a.page == list()
+    let chores = std.mem.take(mut d.a.chores)
+    assert chores.len() == 1 && chores[0] is .Browse { url } && url == "https://github.com/a/b/issues/new"
+    d.press(x, y, .Left)
+    assert d.a.page == form() && d.a.chores.len() == 0
+    // New pull request still goes to the website.
+    let d = open_on(.Tickets { repo: repo(), pulls: true, search: patch.OPEN, page: 1 }, 1280.0, .Mine)
+    d.press(x, y, .Left)
+    assert d.a.chores.len() == 1 && d.a.chores[0] is .Browse { url } && url == "https://github.com/a/b/compare"
+}
+
+test "the form fits in the window at every width" {
+    for w in [640.0f32, 979.0, 980.0, 1280.0, 1800.0] {
+        for menu in [patch_gui.Menu.None, .Labels, .Assignees] {
+            let d = open_form(w)
+            d.a.draft.error = "Can't reach GitHub. Check your connection, then try again."
+            d.a.draft.labels = ["bug", "docs", "a rather long label to wrap"]
+            if menu != .None { d.a.act(.Pop { menu }) }
+            d.show()
+            let (.Some(main_), .Some(side)) = (d.find("main", []), d.find("side", [])) else { assert false; return }
+            assert main_.x >= 24.0 && side.x >= 24.0 && main_.x + main_.w <= w - 24.0 && side.x + side.w <= w - 24.0
+            if w >= 980.0 { assert side.x == main_.x + main_.w + 24.0 && side.w == patch_gui.SIDE && side.y == main_.y } else { assert side.y >= main_.y + main_.h && side.w == main_.w }
+            for name in ["Title", "write"] { assert d.find("main", [name.clone()]) is .Some(r) && r.x == main_.x && r.w == main_.w }
+            assert d.find("main", ["write", "Description"]) is .Some(r) && r.h >= 220.0
+            let (.Some(cancel), .Some(create), .Some(banner)) = (d.find(d.end(), ["end", "Cancel"]), d.find(d.end(), ["end", "Create"]), d.find(d.end(), ["banner"])) else { assert false; return }
+            assert cancel.x + cancel.w <= create.x && create.x + create.w == main_.x + main_.w && banner.y + banner.h <= create.y
+            if w < 980.0 { assert banner.y >= side.y + side.h }
+            // Nothing in the sidebar sticks out of it.
+            for name in ["Assignees", "Labels"] { assert d.find("side", [name.clone()]) is .Some(r) && r.x == side.x && r.w <= side.w }
+        }
+    }
+}
+
+test "it takes a title to create an issue" {
+    let d = open_form(1280.0)
+    // The title has the keyboard from the start.
+    d.type_in("a")
+    assert d.a.draft.title == "a"
+    d.key(.Backspace, ui.Mods {})
+    d.click("main", ["end", "Create"])
+    d.key(.Enter, CMD)
+    assert !d.a.draft.sending && d.a.errands.len() == 0
+    d.click("main", ["Title"])
+    d.type_in("   ")
+    d.click("main", ["end", "Create"])
+    assert !d.a.draft.is_ready() && d.a.errands.len() == 0
+    d.click("main", ["Title"])
+    d.type_in("Crash")
+    assert d.a.draft.title.trim() == "Crash" && d.a.draft.is_ready()
+    // Letters that are shortcuts elsewhere are only letters here.
+    d.type_in("krs[]")
+    assert d.a.draft.title.trim() == "Crashkrs[]" && d.a.page == form()
+    d.click("main", ["end", "Create"])
+    assert d.a.draft.sending && d.a.errands.len() == 1
+}
+
+test "the description is written on several lines, with a keyboard" {
+    let d = open_form(1280.0)
+    d.click("main", ["write", "Description"])
+    assert d.a.draft.body.focused && d.sh.cursor == .Text
+    d.type_in("one two\nthree")
+    assert d.body() == "one two\nthree"
+    d.key(.Backspace, ui.Mods {})
+    d.key(.Backspace, ui.Mods {})
+    assert d.body() == "one two\nthr"
+    // Up keeps to the column, also through a shorter line.
+    d.key(.Up, ui.Mods {})
+    d.type_in("X")
+    assert d.body() == "oneX two\nthr"
+    d.key(.Home, ui.Mods {})
+    d.type_in("> ")
+    d.key(.End, ui.Mods {})
+    d.type_in("!\n")
+    assert d.body() == "> oneX two!\n\nthr"
+    d.key(.Down, ui.Mods {})
+    d.key(.Left, ui.Mods {})
+    // From the start of a line, left goes to the end of the one before.
+    d.key(.Delete, ui.Mods {})
+    assert d.body() == "> oneX two!\nthr"
+    d.key(.Right, ui.Mods {})
+    d.type_in("-")
+    assert d.body() == "> oneX two!\nt-hr"
+    // None of it reached the window's own shortcuts.
+    d.type_in("kr[]")
+    assert d.a.page == form() && d.body() == "> oneX two!\nt-kr[]hr"
+}
+
+test "undo takes back a word at a time, and redo brings it again" {
+    let d = open_form(1280.0)
+    d.click("main", ["write", "Description"])
+    d.type_in("one two\nthree")
+    for want in ["one two\n", "one two", "one ", ""] { d.key(letter('z'), CMD); assert d.body() == want }
+    d.key(letter('z'), CMD)
+    assert d.body() == ""
+    for want in ["one ", "one two", "one two\n", "one two\nthree"] { d.key(letter('z'), ui.Mods { cmd: true, shift: true }); assert d.body() == want }
+    for _ in 0..3 { d.key(.Backspace, ui.Mods {}) }
+    assert d.body() == "one two\nth"
+    d.key(letter('z'), CMD)
+    assert d.body() == "one two\nthree"
+}
+
+test "selecting, cutting, copying and pasting" {
+    let d = open_form(1280.0)
+    d.click("main", ["write", "Description"])
+    d.type_in("one\ntwo")
+    d.key(letter('a'), CMD)
+    assert d.a.draft.body.selected() == "one\ntwo"
+    d.key(letter('c'), CMD)
+    let chores = std.mem.take(mut d.a.chores)
+    assert chores.len() == 1 && chores[0] is .Copy { text } && text == "one\ntwo"
+    d.key(letter('x'), CMD)
+    assert d.body() == "" && std.mem.take(mut d.a.chores).len() == 1
+    // The main loop reads the clipboard and hands over what is on it.
+    d.key(letter('v'), CMD)
+    let chores = std.mem.take(mut d.a.chores)
+    assert chores.len() == 1 && chores[0] is .Paste
+    d.a.write(.Insert { text: "a\r\nb\rc\x07\td" })
+    d.show()
+    assert d.body() == "a\nb\nc\td"
+    d.key(.Up, SHIFT)
+    d.type_in("Z")
+    assert d.body().starts_with("a\n") && d.body().ends_with("Z")
+    d.key(letter('z'), CMD)
+    d.key(letter('z'), CMD)
+    assert d.body() == ""
+}
+
+test "the pointer puts the caret, and selects letters, words and lines" {
+    let d = open_form(1280.0)
+    d.click("main", ["write", "Description"])
+    d.type_in("alpha beta\ngamma")
+    let box = d.find("main", ["write", "Description"]) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let adv = d.a.sheet().adv
+    let y1 = box.y + patch_gui.PAD_Y + 10.0
+    let y2 = y1 + patch_gui.PAD_LEAD
+    d.t += 1_000_000_000
+    d.press(box.x + patch_gui.PAD_X + 2.1 * adv, y1, .Left)
+    assert d.a.draft.body.caret == 2 && d.a.draft.body.selected() == ""
+    d.press(box.x + patch_gui.PAD_X + 2.1 * adv, y1, .Left)
+    assert d.a.draft.body.selected() == "alpha"
+    d.press(box.x + patch_gui.PAD_X + 2.1 * adv, y1, .Left)
+    assert d.a.draft.body.selected() == "alpha beta\n"
+    d.t += 1_000_000_000
+    d.put(.Down { x: box.x + patch_gui.PAD_X + 6.0 * adv, y: y1 }, .Left)
+    d.put(.Move { x: box.x + patch_gui.PAD_X + 3.0 * adv, y: y2 }, .Left)
+    assert d.a.draft.body.selected() == "beta\ngam"
+    d.put(.Up { x: box.x + patch_gui.PAD_X + 3.0 * adv, y: y2 }, .Left)
+    d.put(.Move { x: box.x + patch_gui.PAD_X + 0.0 * adv, y: y1 }, .Left)
+    assert d.a.draft.body.selected() == "beta\ngam"
+    d.type_in("X")
+    assert d.body() == "alpha Xma"
+    // Under the text is its end.
+    d.t += 1_000_000_000
+    d.press(box.x + patch_gui.PAD_X + 1.0 * adv, box.y + box.h - 5.0, .Left)
+    assert d.a.draft.body.caret == 1
+}
+
+test "an input method composes in the description before it writes" {
+    let d = open_form(1280.0)
+    d.click("main", ["write", "Description"])
+    d.type_in("ab")
+    d.key(.Left, ui.Mods {})
+    d.put(.Preedit { text: "にほ", cursor_start: 6, cursor_end: 6 }, .Left)
+    assert d.body() == "ab" && d.a.draft.body.shown() == "aにほb"
+    d.put(.Commit { text: "日本", composed: true }, .Left)
+    assert d.body() == "a日本b" && d.a.draft.body.composing == ""
+    d.key(.Backspace, ui.Mods {})
+    assert d.body() == "a日b"
+}
+
+fn rows(s: str, cols: u64) -> Vec<str> { [s[r.lo..r.hi].clone() for r in patch_gui.pad_rows(s, cols)] }
+
+test "lines wrap between words" {
+    assert rows("", 8) == [""]
+    assert rows("a\n\n", 8) == ["a", "", ""]
+    assert rows("one two three", 8) == ["one two ", "three"]
+    assert rows("abcdefghijkl", 8) == ["abcdefgh", "ijkl"]
+    assert rows("ab abcdefghijkl", 8) == ["ab ", "abcdefgh", "ijkl"]
+    // Spaces stick out, and wide characters take two columns.
+    assert rows("abcdefgh    x", 8) == ["abcdefgh    ", "x"]
+    assert rows("日本語日本", 8) == ["日本語日", "本"]
+}
+
+test "a long description scrolls with its caret, and then the page does" {
+    let d = open_form(1280.0)
+    d.click("main", ["write", "Description"])
+    d.a.write(.Insert { text: "line\n".repeat(100) })
+    d.show()
+    let .Some(box) = d.find("main", ["write", "Description"]) else { assert false; return }
+    assert box.h == patch_gui.PAD_MAX_H
+    let end = d.a.draft.body.top
+    assert end == 101.0 * patch_gui.PAD_LEAD + patch_gui.PAD_Y * 2.0 - box.h
+    let (x, y) = middle(box)
+    d.put(.Wheel { x, y, dy: -100.0, dx: 0.0 }, .Left)
+    assert d.a.draft.body.top == end - 100.0
+    d.key(.Home, CMD)
+    assert d.a.draft.body.top == 0.0 && d.a.draft.body.caret == 0
+    d.put(.Wheel { x, y, dy: -100.0, dx: 0.0 }, .Left)
+    assert d.a.draft.body.top == 0.0
+    d.key(.PageDown, ui.Mods {})
+    assert d.a.draft.body.caret == 23 * 5
+    d.key(.End, CMD)
+    assert d.a.draft.body.top == end
+}
+
+test "the preview is GitHub's, and asked for once" {
+    let d = open_form(1280.0)
+    d.click("main", ["write", "tabs", "Preview"])
+    assert d.says("Nothing to preview") && d.a.errands.len() == 0
+    d.click("main", ["write", "tabs", "Write"])
+    // Back to writing gives the description the keyboard.
+    d.type_in("**hi**")
+    assert d.body() == "**hi**"
+    d.click("main", ["write", "tabs", "Preview"])
+    assert d.a.running == 1 && d.a.draft.drawn is .Loading && d.find("main", ["write", "drawn", "bones"]) is .Some(_)
+    d.answer(.Ok("<p><strong>hi</strong></p>"))
+    assert d.a.running == 0 && d.a.draft.drawn is .Ready { doc } && doc.blocks.len() == 1
+    // Nothing changed, so nothing is asked.
+    d.click("main", ["write", "tabs", "Write"])
+    d.click("main", ["write", "tabs", "Preview"])
+    assert d.a.errands.len() == 0
+    d.click("main", ["write", "tabs", "Write"])
+    d.type_in("!")
+    d.click("main", ["write", "tabs", "Preview"])
+    d.answer(.Err(.Offline))
+    assert d.says("Couldn't load the preview") && d.body() == "**hi**!"
+    // Asking again after it failed.
+    d.click("main", ["write", "tabs", "Preview"])
+    assert d.a.errands.len() == 1
+    d.answer(.Ok("<!-- nothing -->"))
+    assert d.says("Nothing to preview")
+}
+
+test "a preview that comes late is not shown" {
+    let d = open_form(1280.0)
+    d.a.write(.Insert { text: "one" })
+    d.a.act(.Preview { on: true })
+    let late = std.mem.take(mut d.a.errands)
+    d.a.act(.Preview { on: false })
+    d.a.write(.Insert { text: " two" })
+    d.a.act(.Preview { on: true })
+    for e in late { provide { Saying(.Ok("<p>one</p>")) } { d.a.report(e.run()) } }
+    assert d.a.draft.drawn is .Loading && d.a.running == 1
+    d.answer(.Ok("<p>one two</p>"))
+    assert d.a.draft.drawn is .Ready { .. } && d.a.running == 0
+}
+
+test "labels and assignees are ticked in their lists" {
+    for w in [640.0f32, 1280.0] {
+        let d = open_form(w)
+        assert d.says("None yet") && d.says("assign yourself")
+        d.click("side", ["Assignees", "none", "self"])
+        assert d.a.draft.assignees == ["mona"] && !d.says("assign yourself")
+        d.click("side", ["Assignees", "mona", "x"])
+        assert d.a.draft.assignees.len() == 0
+        d.click("side", ["Assignees", "open"])
+        assert d.a.menu == .Assignees && d.says("hubot")
+        d.click("side", ["Assignees", "list", "find", "q", "f"])
+        d.type_in("MO")
+        assert d.a.draft.find == "MO" && !d.says("hubot")
+        d.a.act(.Assign { login: "mona" })
+        d.a.act(.Assign { login: "hubot" })
+        assert d.a.draft.assignees == ["mona", "hubot"]
+        d.show()
+        d.click("side", ["Labels", "open"])
+        assert d.a.menu == .Labels && d.a.draft.find == "" && d.says("Something is broken")
+        let rows_ = d.find("side", ["Labels", "list", "rows"])
+        assert rows_ is .Some(_)
+        let first = rows_ ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        d.press(first.x + 60.0, first.y + 20.0, .Left)
+        assert d.a.draft.labels == ["bug"] && !d.says("None yet")
+        d.press(first.x + 60.0, first.y + 20.0, .Left)
+        assert d.a.draft.labels.len() == 0
+        d.key(.Escape, ui.Mods {})
+        assert d.a.menu == .None && d.a.page == form()
+    }
+}
+
+test "only those who may set labels are asked for them" {
+    let d = open_on(form(), 1280.0, .Theirs)
+    assert d.find("side", ["note"]) is .Some(_) && d.find("side", ["Labels"]) is .None && d.find("main", ["end", "Create"]) is .Some(_)
+}
+
+test "a repository that takes no issues says so" {
+    for x in [(Kind.Archived, "This repository is archived", list()), (Kind.Off, "Issues are turned off", patch.Page.Code { repo: repo(), rev: "", path: "" })] {
+        let d = open_on(form(), 1280.0, x.0)
+        assert d.says(x.1) && d.find("main", ["Title"]) is .None
+        d.a.draft.title = "x"
+        d.key(.Enter, CMD)
+        assert d.a.errands.len() == 0
+        let at = d.w.rect_of(d.inner().child("new_issue").child("out").child("leave"))
+        assert at is .Some(_)
+        if at is .Some(r) { let (cx, cy) = middle(r); d.press(cx, cy, .Left) }
+        assert d.a.page == x.2
+    }
+}
+
+test "from writing an issue to reading it" {
+    let d = open_form(1280.0)
+    d.click("main", ["Title"])
+    d.type_in("It breaks")
+    d.click("main", ["write", "Description"])
+    d.type_in("a\nb")
+    d.a.act(.Label { name: "bug" })
+    d.a.act(.Assign { login: "mona" })
+    d.key(.Enter, CMD)
+    assert d.a.draft.sending && d.a.running == 1 && d.says("Creating…")
+    // Once is enough, and what is on its way stays as it is.
+    d.key(.Enter, CMD)
+    d.click("main", ["end", "Create"])
+    d.type_in("zzz")
+    assert d.a.errands.len() == 1 && d.body() == "a\nb"
+    assert d.a.errands[0].work is .Create { issue } && issue == patch.IssueDraft { repo: repo(), title: "It breaks", body: "a\nb", labels: ["bug"], assignees: ["mona"] }
+
+    d.answer(.Err(.Offline))
+    assert d.a.page == form() && !d.a.draft.sending && d.says(patch.ApiError.Offline.message())
+    assert d.a.draft.title == "It breaks" && d.body() == "a\nb" && d.a.draft.labels == ["bug"] && d.a.draft.assignees == ["mona"]
+
+    d.click("main", ["end", "Create"])
+    assert d.a.draft.sending && !d.says(patch.ApiError.Offline.message())
+    let q = patch.Query.Tickets { repo: repo(), pulls: false, search: patch.OPEN, page: 1 }
+    assert d.a.store.look(q) is .Some(_)
+    d.answer(.Ok("{\"number\":12}"))
+    assert d.a.page == .Thread { repo: repo(), number: 12, tab: .Talk }
+    assert d.a.store.look(q) is .None && d.a.draft.title == "" && d.body() == "" && d.a.running == 0
+    d.a.act(.Back)
+    assert d.a.page == list()
+    // It is asked for again, with the new issue in it.
+    let asked = false
+    for x in d.a.store.take_jobs() { if x.key() == q.key() { asked = true } }
+    assert asked
+}
+
+test "Back leads to the issues also when the form was opened from elsewhere" {
+    let d = open_on(form(), 1280.0, .Mine)
+    d.a.draft.title = "x"
+    d.a.act(.Create)
+    d.answer(.Ok("{\"number\":3}"))
+    d.a.act(.Back)
+    assert d.a.page == list() && d.a.back.len() == 0
+}
+
+test "cancelling goes back and forgets what was written" {
+    let d = open_form(1280.0)
+    d.a.draft.title = "x"
+    d.click("main", ["end", "Cancel"])
+    assert d.a.page == list() && d.a.back.len() == 0 && d.a.forward.len() == 0 && d.a.draft.title == ""
+    let d = open_on(form(), 640.0, .Mine)
+    d.click("end", ["end", "Cancel"])
+    assert d.a.page == list() && d.a.back.len() == 0
+}
+
+test "what was written waits for its repository, and only for that one" {
+    let d = open_form(1280.0)
+    d.a.draft.title = "x"
+    d.a.act(.Back)
+    d.a.act(.Forward)
+    assert d.a.page == form() && d.a.draft.title == "x"
+    d.a.act(.Go { page: .NewIssue { repo: patch.RepoId { owner: "a", name: "c" } } })
+    assert d.a.draft.title == ""
+}
+
+test "an issue that is created after the person left doesn't bring them back" {
+    let d = open_form(1280.0)
+    d.a.draft.title = "x"
+    d.a.act(.Create)
+    d.a.act(.Back)
+    d.answer(.Ok("{\"number\":4}"))
+    assert d.a.page == list() && d.a.draft.title == "" && d.a.forward.len() == 0
+    // And one for a draft that was given up leaves the next one alone.
+    d.a.act(.Go { page: form() })
+    d.a.draft.title = "one"
+    d.a.act(.Create)
+    d.a.act(.Discard)
+    d.a.act(.Go { page: form() })
+    d.a.draft.title = "two"
+    d.answer(.Ok("{\"number\":5}"))
+    assert d.a.page == form() && d.a.draft.title == "two" && !d.a.draft.sending
+}

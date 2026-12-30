@@ -15,9 +15,10 @@ pub struct Store {
     pub flying: u64
 }
 
-/// `used` is when it was last wanted, for making room.
+/// `used` is when it was last wanted, for making room. `stale` means that something changed since it
+/// was asked, so the answer on its way is no good.
 @derive(Copy)
-priv struct Asked { loading: bool, used: u64 }
+priv struct Asked { loading: bool, used: u64, stale: bool = false }
 
 /// An answer on its way back from a worker.
 pub struct Landed { pub key: str, pub result: Result<Answer, ApiError> }
@@ -35,7 +36,7 @@ pub fn Store.want(mut s: Store, move qs: Vec<Query>) {
     for q in move qs {
         let key = q.key()
         let old = s.asked.lookup(key)
-        s.asked.insert(key, Asked { loading: if old is .Some(a) { a.loading } else { true }, used: s.turn })
+        s.asked.insert(key, if old is .Some(a) { Asked { used: s.turn, ..a } } else { Asked { loading: true, used: s.turn } })
         if old is .Some(_) { continue }
         s.flying += 1
         s.jobs.push(move q)
@@ -60,6 +61,11 @@ pub fn Store.take_jobs(mut s: Store) -> Vec<Query> { std.mem.take(mut s.jobs) }
 pub fn Store.land(mut s: Store, move l: Landed) {
     if s.flying > 0 { s.flying -= 1 }
     let Landed { key, result } = move l
+    if s.asked.lookup(key) is .Some(a) && a.stale {
+        // Forgotten, so the next `want` asks again.
+        let _ = s.asked.remove(key)
+        return
+    }
     let used = if s.asked.lookup(key) is .Some(a) { a.used } else { s.turn }
     s.asked.insert(key.clone(), Asked { loading: false, used })
     match move result {
@@ -68,6 +74,26 @@ pub fn Store.land(mut s: Store, move l: Landed) {
             s.answers.insert(key, move answer)
         }
         .Err(why) => s.errors.insert(key, move why)
+    }
+}
+
+/// After an issue was made in `repo`: its lists of issues are out of date, and so is its count of
+/// open ones. The next `want` asks for them again. The repository's old answer stays until then.
+pub fn Store.drop_issues(mut s: Store, repo: RepoId) {
+    let slug = repo.slug()
+    let about = Query.Repo { repo: repo.clone() }.key()
+    let old: Vec<(str, Asked)> = []
+    s.asked.for_each { key, a =>
+        let p = key.split(" ")
+        let is_list = p.len() > 2 && p[0].starts_with("tickets") && p[1] == slug && p[2] == "false"
+        if is_list || key == about { old.push((key.clone(), a)) }
+    }
+    for o in old {
+        if o.0 != about {
+            let _ = s.answers.remove(o.0)
+            let _ = s.errors.remove(o.0)
+        }
+        if o.1.loading { s.asked.insert(o.0.clone(), Asked { stale: true, ..o.1 }) } else { let _ = s.asked.remove(o.0) }
     }
 }
 
@@ -107,6 +133,11 @@ pub fn Store.repo(s: Store, id: RepoId) -> Option<view RepoInfo> {
 pub fn Store.dir(s: Store, repo: RepoId, rev: str, path: str) -> Option<view Vec<TreeEntry>> {
     let .Some(a) = s.look(.Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) else { return .None }
     if a is .Dir { entries } { .Some(entries) } else { .None }
+}
+
+pub fn Store.issue_meta(s: Store, repo: RepoId) -> Option<view IssueMeta> {
+    let .Some(a) = s.look(.IssueMeta { repo: repo.clone() }) else { return .None }
+    if a is .IssueMeta { meta } { .Some(meta) } else { .None }
 }
 
 pub fn Store.thread(s: Store, repo: RepoId, number: u64) -> Option<view Thread> {

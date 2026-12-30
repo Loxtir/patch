@@ -1,0 +1,189 @@
+namespace patch.issues_tests
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+fn draft(title: str, body: str, labels: Vec<str>, assignees: Vec<str>) -> patch.IssueDraft {
+    patch.IssueDraft { repo: repo(), title: title.clone(), body: body.clone(), labels: labels.clone(), assignees: assignees.clone() }
+}
+
+/// Answers every request with `answer`, and writes down what it was asked.
+layer Saying(sent: std.sync.Channel<str>, move answer: Result<str, patch.ApiError>): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let words = match r {
+            .Graph { query, .. } => query.clone()
+            .Rest { path, .. } => "GET $path"
+            .Post { path, body, accept } => "POST $path $body$accept"
+        }
+        let _ = sent.try_send(words)
+        match answer {
+            .Ok(body) => std.bytes.of_str(body)
+            .Err(e) => fail e.clone()
+        }
+    }
+}
+
+/// What was sent to make `d`, and what came of it.
+fn made(d: patch.IssueDraft, move answer: Result<str, patch.ApiError>) -> (Vec<str>, Result<u64, patch.ApiError>) {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<u64, patch.ApiError> = provide { Saying(sent, move answer) } { try patch.create_issue(d) }
+    (std.sync.Channel.into_vec(move sent), move got)
+}
+
+fn drawn(text: str, move answer: Result<str, patch.ApiError>) -> (Vec<str>, Result<patch.Doc, patch.ApiError>) {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.Doc, patch.ApiError> = provide { Saying(sent, move answer) } { try patch.render_markdown(repo(), text) }
+    (std.sync.Channel.into_vec(move sent), move got)
+}
+
+test "a new issue is posted once, with only what was chosen" {
+    let (sent, got) = made(draft(" It breaks ", "", [], []), .Ok("{\"number\":42}"))
+    assert sent == ["POST repos/a/b/issues {\"title\":\"It breaks\",\"body\":\"\"}"]
+    assert got is .Ok(42)
+
+    let (sent, got) = made(draft("It breaks", "", ["bug", "good \"first\" issue"], ["mona"]), .Ok("{\"number\":7}"))
+    assert sent == ["POST repos/a/b/issues {\"title\":\"It breaks\",\"body\":\"\",\"labels\":[\"bug\",\"good \\\"first\\\" issue\"],\"assignees\":[\"mona\"]}"]
+    assert got is .Ok(7)
+}
+
+test "what the person wrote arrives as they wrote it" {
+    let title = "\"Quotes\" \\ and $$(id)"
+    let body = "# Steps\n\n1. Tab\there\r\n2. é 🎉 </script>\n"
+    let (sent, _) = made(draft(title, body, [], []), .Ok("{\"number\":1}"))
+    let said = sent[0].clone()
+    assert !said.contains("\n")
+    let v = std.json.Value.parse(said["POST repos/a/b/issues ".len()..said.len()].clone()) catch { _ => std.json.Value.Null }
+    assert patch.text(v, "title") == title
+    assert patch.text(v, "body") == body
+}
+
+test "an issue that wasn't made says why" {
+    for e in [patch.ApiError.NoCli, .SignedOut, .NotFound, .RateLimited, .Offline, .Refused { why: "Validation Failed (HTTP 422)" }] {
+        let (sent, got) = made(draft("x", "", [], []), .Err(e.clone()))
+        assert sent.len() == 1 && got is .Err(why) && why == e
+    }
+    for odd in ["{}", "{\"number\":0}", "[]", "<html>"] {
+        let (_, got) = made(draft("x", "", [], []), .Ok(odd.clone()))
+        assert got is .Err(.Refused { .. })
+    }
+}
+
+test "Markdown is drawn by GitHub, as it will be in the repository" {
+    let (sent, got) = drawn("**Hi** #3\n", .Ok("<p><strong>Hi</strong> <a href=\"https://github.com/a/b/issues/3\">#3</a></p>"))
+    assert sent == ["POST markdown {\"text\":\"**Hi** #3\\n\",\"mode\":\"gfm\",\"context\":\"a/b\"}"]
+    assert got is .Ok(doc) && doc.blocks.len() == 1
+    let (sent, got) = drawn(" \n\t", .Err(.Offline))
+    assert sent.len() == 0 && got is .Ok(doc) && doc.is_empty()
+    let (_, got) = drawn("x", .Err(.RateLimited))
+    assert got is .Err(.RateLimited)
+}
+
+test "the GitHub CLI is told what to post on its standard input" {
+    let args = patch.gh_args(.Post { path: "repos/a/b/issues", body: "{\"title\":\"secret\"}", accept: "" })
+    assert args == ["api", "--method", "POST", "repos/a/b/issues", "--input", "-"]
+    let args = patch.gh_args(.Post { path: "markdown", body: "{}", accept: "text/html" })
+    assert args == ["api", "--method", "POST", "markdown", "-H", "Accept: text/html", "--input", "-"]
+}
+
+/// A program that does what `script` says, in a folder of its own.
+fn stand_in(script: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "d=$$(mktemp -d) && printf '#!/bin/sh\\n%s\\n' \"$$1\" > $$d/gh && chmod +x $$d/gh && printf %s $$d/gh", "sh", script.clone()] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.run_bytes(cmd, 0) catch { _ => return "" }
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+fn tidy(program: str) needs { std.sys.Process } {
+    if !program.ends_with("/gh") { return }
+    let cmd = std.sys.command("/bin/rm")
+    for a in ["-r", patch.dir_name(program)] { std.sys.arg(mut cmd, a) }
+    let _ = try std.sys.run_bytes(cmd, 0)
+}
+
+/// What the real layer makes of a `gh` that does `script`.
+fn posted(script: str, body: str) -> Result<str, patch.ApiError> needs { std.sys.Process } {
+    let gh = stand_in(script)
+    defer tidy(gh)
+    let r = patch.Request.Post { path: "repos/a/b/issues", body: body.clone(), accept: "" }
+    provide { patch.GitHub.Cli(gh.clone()) } {
+        match try patch.GitHub.send(r) { .Ok(bytes) => .Ok(std.text.from_utf8_lossy(bytes)), .Err(e) => .Err(e.clone()) }
+    }
+}
+
+test "a long body goes through a running program and back" {
+    if !std.os.windows() {
+        provide { std.sys.Host } {
+            let long = "é\n\"x\"".repeat(60_000)
+            assert posted("cat", long) is .Ok(back) && back == long
+            assert posted("echo \"$$@\"", "{}") is .Ok(args) && args == "api --method POST repos/a/b/issues --input -\n"
+            // One that gives up without reading still gets to say why.
+            assert posted("echo 'gh: Not Found (HTTP 404)' >&2; exit 1", long) is .Err(.NotFound)
+            assert posted("cat >/dev/null; echo 'gh: Validation Failed (HTTP 422)' >&2; exit 1", "{}") is .Err(.Refused { why }) && why == "Validation Failed (HTTP 422)"
+            provide { patch.GitHub.Cli("/nowhere/gh") } {
+                let got = try patch.GitHub.send(.Post { path: "x", body: "{}", accept: "" })
+                assert got is .Err(.NoCli)
+            }
+        }
+    }
+}
+
+const META: str = "{\"data\":{\"repository\":{\"hasIssuesEnabled\":true,\"viewerPermission\":\"TRIAGE\",\"labels\":{\"nodes\":[{\"name\":\"bug\",\"color\":\"d73a4a\",\"description\":\"It breaks\"},{\"name\":\"docs\",\"color\":\"0075ca\",\"description\":null}]},\"assignableUsers\":{\"nodes\":[{\"login\":\"mona\",\"avatarUrl\":\"https://a/1\"}]}}}}"
+
+fn meta(answer: str) -> Result<patch.Answer, patch.ApiError> {
+    let sent = std.sync.Channel.new<str>(4)
+    defer std.sync.Channel.release(move sent)
+    provide { Saying(sent, .Ok(answer.clone())) } { try patch.Query.IssueMeta { repo: repo() }.run() }
+}
+
+test "what a new issue can have" {
+    let got = meta(META)
+    assert got is .Ok(_)
+    if got is .Ok(.IssueMeta { meta: m }) {
+        assert m.has_issues && m.can_triage
+        assert m.labels.len() == 2 && m.labels[0].name == "bug" && m.labels[0].color == 0xd73a4a && m.labels[0].about == "It breaks" && m.labels[1].about == ""
+        assert m.assignees == [patch.Actor { login: "mona", avatar: "https://a/1" }]
+    }
+    for x in [("ADMIN", true), ("MAINTAIN", true), ("WRITE", true), ("TRIAGE", true), ("READ", false), ("", false)] {
+        let said = "{\"data\":{\"repository\":{\"hasIssuesEnabled\":false,\"viewerPermission\":\"${x.0}\"}}}"
+        let got = meta(said)
+        assert got is .Ok(.IssueMeta { meta: m }) && !m.has_issues && m.can_triage == x.1 && m.labels.len() == 0
+    }
+    assert meta("{\"data\":{\"repository\":null}}") is .Err(.NotFound)
+}
+
+fn list(pulls: bool, page: u64) -> patch.Query { .Tickets { repo: repo(), pulls, search: patch.OPEN, page } }
+
+/// The same list in a repository whose name starts the same.
+fn other() -> patch.Query { .Tickets { repo: patch.RepoId { owner: "a", name: "bb" }, pulls: false, search: patch.OPEN, page: 1 } }
+
+fn listed(total: u64) -> Result<patch.Answer, patch.ApiError> { .Ok(.Tickets { tickets: [], total, open: total, closed: 0 }) }
+
+fn total(s: patch.Store, q: patch.Query) -> u64 { if s.look(q) is .Some(.Tickets { total, .. }) { total } else { 0 } }
+
+test "a new issue makes the lists of issues out of date, and nothing else" {
+    let s = patch.Store.new()
+    s.want([list(false, 1), list(false, 2), list(true, 1), other(), .Me])
+    let _ = s.take_jobs()
+    for q in [list(false, 1), list(false, 2), list(true, 1), other()] { s.land(patch.Landed { key: q.key(), result: listed(3) }) }
+    s.drop_issues(repo())
+    assert s.look(list(false, 1)) is .None && s.look(list(false, 2)) is .None
+    assert total(s, list(true, 1)) == 3 && total(s, other()) == 3
+    s.want([list(false, 1), list(true, 1), other(), .Me])
+    let jobs = s.take_jobs()
+    assert jobs.len() == 1 && jobs[0].key() == list(false, 1).key()
+}
+
+test "a list asked for before the issue was made isn't shown after it" {
+    let s = patch.Store.new()
+    s.want([list(false, 1)])
+    let _ = s.take_jobs()
+    s.drop_issues(repo())
+    // It is still on its way, so asking again would race it.
+    s.want([list(false, 1)])
+    assert s.take_jobs().len() == 0 && s.is_loading(list(false, 1))
+    s.land(patch.Landed { key: list(false, 1).key(), result: listed(3) })
+    assert s.look(list(false, 1)) is .None && s.flying == 0
+    s.want([list(false, 1)])
+    assert s.take_jobs().len() == 1
+    s.land(patch.Landed { key: list(false, 1).key(), result: listed(4) })
+    assert total(s, list(false, 1)) == 4
+}

@@ -18,6 +18,8 @@ pub enum Request {
     Graph { query: str, vars: Vec<(str, str)> }
     /// `accept` picks the media type; empty means JSON. `head` asks for the response headers too.
     Rest { path: str, accept: str, head: bool }
+    /// Sends `body`, which is JSON. `accept` as in `Rest`.
+    Post { path: str, body: str, accept: str }
 }
 
 @derive(Eq, Show)
@@ -52,6 +54,7 @@ pub shareable service GitHub {
 /// Signed by the GitHub CLI: every request is one `gh api` run. `program` is its path.
 pub layer GitHub.Cli(move program: str): GitHub needs { std.sys.Process } {
     fn send(r: Request) -> Vec<u8> fails { ApiError } {
+        if r is .Post { body, .. } { return post_gh(program, r, body)? }
         let out = run_gh(program, r, true)?
         // Versions of `gh` from before the flag don't need it.
         if !(out.status is .Code(0)) && std.text.from_utf8_lossy(out.stderr).contains("unknown flag") { out = run_gh(program, r, false)? }
@@ -69,13 +72,38 @@ priv fn run_gh(program: str, r: Request, allow_escapes: bool) -> std.sys.BytesOu
     for a in gh_args(r) { std.sys.arg(mut cmd, a) }
     if allow_escapes && r is .Rest { .. } { std.sys.arg(mut cmd, "--allow-escape-sequences") }
     cmd.timeout_ns = 60_000_000_000
-    std.sys.run_bytes(cmd, 0) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { fail .NoCli }
-            if kind is .TimedOut { fail .Offline }
-            fail .Refused { why: "The GitHub CLI didn't start ($kind)." }
-        }
+    std.sys.run_bytes(cmd, 0) catch { e => fail not_run(e) }
+}
+
+/// Sends what the person wrote through `gh`'s standard input: other programs can read a command's
+/// arguments, and those have a length limit. It is sent once, whatever happens, so that nothing is
+/// posted twice.
+priv fn post_gh(program: str, r: Request, body: str) -> Vec<u8> needs { std.sys.Process } fails { ApiError } {
+    let cmd = std.sys.command(program)
+    for a in gh_args(r) { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 60_000_000_000
+    let gh = std.sys.spawn_stdin(cmd) catch { e => fail not_run(e) }
+    let wrote = try gh.write_all(std.bytes.of_str(body))
+    if wrote is .Err(e) && !(e.kind is .BrokenPipe) {
+        gh.abort()
+        fail not_run(e)
     }
+    // When `gh` stopped reading, its complaint says why.
+    gh.close_stdin()
+    let out = gh.close() catch { e => fail if e.kind is .TimedOut { unsure() } else { not_run(e) } }
+    if out.timed_out { fail unsure() }
+    if !(out.status is .Code(0)) { fail read_error(out.stderr) }
+    std.bytes.of_str(out.stdout)
+}
+
+/// Everything was sent, and no answer came: trying again could post it twice.
+priv fn unsure() -> ApiError { .Refused { why: "GitHub didn't answer in time. It may have gone through, so check before you try again." } }
+
+/// Why `gh` didn't get to answer.
+priv fn not_run(e: std.sys.IoError) -> ApiError {
+    if e.kind is .NotFound { return .NoCli }
+    if e.kind is .TimedOut { return .Offline }
+    .Refused { why: "The GitHub CLI didn't start (${e.kind})." }
 }
 
 /// `gh`'s arguments for a request.
@@ -98,6 +126,17 @@ pub fn gh_args(r: Request) -> Vec<str> {
                 args.push("Accept: $accept")
             }
             if head { args.push("-i") }
+        }
+        .Post { path, accept, .. } => {
+            args.push("--method")
+            args.push("POST")
+            args.push(path.clone())
+            if !accept.is_empty() {
+                args.push("-H")
+                args.push("Accept: $accept")
+            }
+            args.push("--input")
+            args.push("-")
         }
     }
     args

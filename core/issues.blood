@@ -1,0 +1,28 @@
+/// Writing to GitHub: a new issue, and how its Markdown will look.
+namespace patch
+
+/// Makes the issue and returns its number.
+pub fn create_issue(draft: IssueDraft) -> u64 needs { GitHub } fails { ApiError } {
+    let path = "repos/${encoded(draft.repo.owner)}/${encoded(draft.repo.name)}/issues"
+    let v = ask(.Post { path, body: draft.json(), accept: "" })?
+    let number = count(v, "number")
+    if number == 0 { fail .Refused { why: "GitHub didn't say whether the issue was created. Check the list of issues before you try again." } }
+    number
+}
+
+/// The body GitHub wants. Labels and assignees only when there are some: from someone who may not
+/// set them, even an empty list can be refused.
+priv fn IssueDraft.json(d: IssueDraft) -> str {
+    let out = "{\"title\":${quoted(d.title.trim())},\"body\":${quoted(d.body)}"
+    if d.labels.len() > 0 { out.push(",\"labels\":${std.json.encode(d.labels)}") }
+    if d.assignees.len() > 0 { out.push(",\"assignees\":${std.json.encode(d.assignees)}") }
+    out.push("}")
+    out
+}
+
+/// Markdown as GitHub will show it in `repo`, where `#12` and `@name` mean something.
+pub fn render_markdown(repo: RepoId, text: str) -> Doc needs { GitHub } fails { ApiError } {
+    if text.trim().is_empty() { return Doc.empty() }
+    let body = "{\"text\":${quoted(text)},\"mode\":\"gfm\",\"context\":${quoted(repo.slug())}}"
+    Doc.from_html(std.text.from_utf8_lossy(GitHub.send(.Post { path: "markdown", body, accept: "" })?))
+}

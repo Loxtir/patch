@@ -351,17 +351,7 @@ priv fn thread_side(l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View
     }
     side_part(mut v, l, "Labels", true) { mut v =>
         if t.labels.len() == 0 { say(mut v, "None yet", regular(12.0), l.muted) }
-        // As many to a row as fit.
-        let rows: Vec<Vec<u64>> = [[]]
-        let used: f32 = 0.0
-        for i in 0..t.labels.len() {
-            let w = v.measure_text(t.labels[i].name, medium(12.0)) + 20.0
-            if used + w > SIDE && rows[rows.len() - 1].len() > 0 { rows.push([]); used = 0.0 }
-            let last = rows.len() - 1
-            rows[last].push(i)
-            used += w
-        }
-        for r in 0..rows.len() { v.row_ix(r, ui.Box { gap: 4.0 }) { mut v => for i in rows[r] { chip(mut v, l, t.labels[i].name, t.labels[i]) } } }
+        chips(mut v, l, t.labels, SIDE)
     }
     side_part(mut v, l, "Milestone", true) { mut v =>
         if t.milestone.is_empty() { say(mut v, "No milestone", regular(12.0), l.muted) } else {
@@ -392,6 +382,20 @@ priv fn thread_side(l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View
 priv fn person(mut v: ui.View<Do>, l: Look, who: patch.Actor) needs { Pictures } {
     avatar(mut v, l, "p", who, 20.0)
     link(mut v, "n", who.login, bold(12.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${who.login}" })
+}
+
+/// Labels, as many to a row as fit in `room`.
+pub fn chips(mut v: ui.View<Do>, l: Look, labels: Vec<patch.Label>, room: f32) needs { Pictures } {
+    let rows: Vec<Vec<u64>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..labels.len() {
+        let w = v.measure_text(labels[i].name, medium(12.0)) + 20.0
+        if used + w > room && rows[rows.len() - 1].len() > 0 { rows.push([]); used = 0.0 }
+        let last = rows.len() - 1
+        rows[last].push(i)
+        used += w
+    }
+    for r in 0..rows.len() { v.row_ix(r, ui.Box { gap: 4.0 }) { mut v => for i in rows[r] { chip(mut v, l, labels[i].name, labels[i]) } } }
 }
 
 priv fn side_part(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
