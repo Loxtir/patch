@@ -198,6 +198,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     let named = false
     let painting: u64 = 0
     let quiet: u64 = 0
+    let theme_sync_until_ms: u64 = 0
     let caret: Option<ui.Rect> = .None
     let going = true
     while going {
@@ -210,7 +211,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 sh.on_change { info => .Window { w: info.w, h: info.h, focused: info.focused } }
                 // Answers come from other threads, retries wait on monotonic backoff, and a pointer that
                 // rests on a link sends nothing by itself.
-                if s.store.flying > 0 || s.store.prefetch_flying > 0 || s.prefetcher.is_counting() || s.store.next_retry_ms() is .Some(_) || s.running > 0 || painting > 0 || s.update.is_busy() || !flags.shot.is_empty() {
+                if s.store.flying > 0 || s.store.prefetch_flying > 0 || s.prefetcher.is_counting() || s.store.next_retry_ms() is .Some(_) || s.running > 0 || painting > 0 || s.update.is_busy() || s.now_ms < theme_sync_until_ms || !flags.shot.is_empty() {
                     sh.every("net", std.time.millis(40), .Tick)
                 }
                 // Evict inactive cached entries after gcTime without spinning when nothing awaits GC.
@@ -233,6 +234,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         named = true
         while move (news.try_recv()) is .Ok(u) { a.hear(move u); changed = true }
         while move (themes.try_recv()) is .Ok(dark) {
+            theme_sync_until_ms = 0
             let was = a.dark
             a.act(.SystemTheme { dark })
             if a.dark != was { changed = true }
@@ -280,6 +282,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 }
                 .Browse { url } => patch.browse(url)
                 .KeepTheme { mode } => {
+                    theme_sync_until_ms = if mode == .Auto { a.now_ms + 1_500 } else { 0 }
+                    while watch_themes.try_recv() is .Ok(_) {}
                     let _ = watch_themes.try_send(mode == .Auto)
                     keep(theme_file(), mode.name())
                 }

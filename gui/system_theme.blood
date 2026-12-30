@@ -11,6 +11,9 @@ pub const DARK_BY_DEFAULT: bool = true
 /// What each tool may take. One that hangs mustn't keep the window from opening.
 priv const ASK_NS: u64 = 1_000_000_000
 
+/// Maximum size of the macOS global defaults XML plist we scan.
+priv const MOST_PLIST_BYTES: u64 = 2_000_000
+
 /// The system's own theme.
 pub shareable service SystemTheme {
     /// Nothing when the system doesn't say.
@@ -21,10 +24,7 @@ pub shareable service SystemTheme {
 pub layer SystemTheme.Tools(move config: str): SystemTheme needs { std.sys.Process, std.sys.Fs } {
     fn is_dark() -> Option<bool> {
         match std.os.target() {
-            .MacOs => match ask(["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"]) {
-                .Said { status, out, err } => mac_is_dark(status, out, err)
-                _ => .None
-            }
+            .MacOs => mac_plist_is_dark(heard(["/usr/bin/defaults", "export", "-g", "-"]))
             .Windows => windows_is_dark(heard(["reg", "query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "AppsUseLightTheme"]))
             _ => linux_is_dark(config)
         }
@@ -104,13 +104,99 @@ priv fn linux_is_dark(config: str) -> Option<bool> needs { std.sys.Process, std.
     .None
 }
 
-/// `defaults read -g AppleInterfaceStyle`. The key is only there while macOS is dark.
-pub fn mac_is_dark(status: std.sys.Exit, out: str, err: str) -> Option<bool> {
-    match status {
-        .Code(0) => if std.text.ascii_lower_str(out.trim()) == "dark" { .Some(true) } else { .None }
-        .Code(_) => if std.text.ascii_lower_str(err).contains("does not exist") { .Some(false) } else { .None }
-        _ => .None
+/// `defaults export -g -`: an XML plist whose top-level `<dict>` only contains
+/// `AppleInterfaceStyle` while macOS is dark.
+pub fn mac_plist_is_dark(src: str) -> Option<bool> {
+    if src.is_empty() || src.len() > MOST_PLIST_BYTES { return .None }
+    let scan = xml.Scanner.new()
+    scan.push(std.bytes.of_str(src))
+    scan.finish()
+    let open: Vec<str> = []
+    let in_plist = false
+    let in_top_dict = false
+    let saw_dict = false
+    let reading_key = false
+    let want_value = false
+    let reading_val = false
+    let found: Option<bool> = .None
+    let parts: Vec<str> = []
+    loop {
+        let step = scan.next() catch { _ => return .None }
+        let .Token { token } = step else { break }
+        let buf = scan.buffer()
+        let depth = open.len()
+        match token.kind {
+            .StartTag => {
+                let name = std.text.from_utf8_lossy(token.local(buf))
+                if depth == 0 && name == "plist" {
+                    in_plist = true
+                } else if depth == 1 && in_plist && !saw_dict && name == "dict" {
+                    saw_dict = true
+                    in_top_dict = true
+                } else if depth == 2 && in_top_dict {
+                    if want_value {
+                        want_value = false
+                        if name == "string" {
+                            reading_val = true
+                            parts.clear()
+                        } else if found is .None {
+                            found = .Some(false)
+                        }
+                    } else if name == "key" {
+                        reading_key = true
+                        parts.clear()
+                    }
+                }
+                open.push(name)
+            }
+            .EmptyTag => {
+                let name = std.text.from_utf8_lossy(token.local(buf))
+                if depth == 1 && in_plist && !saw_dict && name == "dict" {
+                    saw_dict = true
+                } else if depth == 2 && in_top_dict && want_value {
+                    want_value = false
+                    if found is .None { found = .Some(false) }
+                }
+            }
+            .EndTag => {
+                let name = std.text.from_utf8_lossy(token.local(buf))
+                let .Ok(top) = try open.pop() else { return .None }
+                if top != name { return .None }
+                let after = open.len()
+                if after == 2 && in_top_dict {
+                    if reading_key {
+                        reading_key = false
+                        want_value = std.text.join(parts, "") == "AppleInterfaceStyle"
+                        parts.clear()
+                    } else if reading_val {
+                        reading_val = false
+                        let val = std.text.join(parts, "")
+                        if found is .None { found = .Some(std.text.ascii_lower_str(val.trim()) == "dark") }
+                    }
+                } else if after == 1 && in_top_dict {
+                    in_top_dict = false
+                    want_value = false
+                    reading_key = false
+                    reading_val = false
+                } else if after == 0 {
+                    in_plist = false
+                }
+            }
+            .Text => {
+                if depth == 3 && in_top_dict && (reading_key || reading_val) {
+                    parts.push(xml.decode(token.content(buf)))
+                }
+            }
+            .Cdata => {
+                if depth == 3 && in_top_dict && (reading_key || reading_val) {
+                    parts.push(std.text.from_utf8_lossy(token.content(buf)))
+                }
+            }
+            _ => {}
+        }
     }
+    if !saw_dict || open.len() != 0 { return .None }
+    .Some(found ?? false)
 }
 
 /// `reg query … /v AppsUseLightTheme`: a line with the value's name, its type and `0x0` or `0x1`.
