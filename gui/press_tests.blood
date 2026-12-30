@@ -15,6 +15,7 @@ fn board(s: Board, mut v: ui.View<patch_gui.Do>) {
         let plain = v.style(ui.Style {})
         v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             patch_gui.button(mut v, l, "theme", .None, "Theme", .None, .Plain, .Plain { act: .Pop { menu: .Theme } })
+            patch_gui.button(mut v, l, "refs", .None, "Refs", .None, .Plain, .Plain { act: .Pop { menu: .Refs }, prefetch: .Queries { queries: [.Refs { repo: repo(), find: "" }] } })
             patch_gui.button(mut v, l, "raw", .None, "Raw", .None, .Small, .Link { to: .Web { url: "https://github.com/a/b/raw/x" } })
             patch_gui.round_button(mut v, l, "round", .Code, true, .Link { to: .Page { page: .Code { repo: repo(), rev: "", path: "" } } })
             patch_gui.round_button(mut v, l, "off", .Code, false, .Link { to: .Page { page: .Code { repo: repo(), rev: "", path: "" } } })
@@ -28,6 +29,8 @@ fn board(s: Board, mut v: ui.View<patch_gui.Do>) {
             patch_gui.on_link(mut v, .Both { act: .Tick, url: "" })
             v.rect("late", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0) })
             patch_gui.on_link_fn(mut v, .Tick) { "" }
+            v.rect("pref_act", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0) })
+            patch_gui.on_act_prefetch(mut v, .Pop { menu: .Refs }, .Page { page: .Code { repo: repo(), rev: "", path: "" } })
             // A folder of the file tree: a link with a button in it.
             v.row("folder", ui.Box { w: .Fixed(200.0), h: .Fixed(32.0), gap: 6.0 }) { mut v =>
                 v.text_box("arrow", ">", .Fixed(20.0), .Fixed(20.0), plain)
@@ -103,7 +106,7 @@ fn web(url: str) -> Vec<patch_gui.Do> { [.Browse { url: url.clone() }] }
 test "links show the hand, and nothing else does" {
     let d = open_board()
     for name in ["raw", "round", "words", "emoji", "rect", "folder"] { assert cursor(mut d, [name.clone()]) == .Pointer }
-    for name in ["theme", "off", "nowhere", "half", "empty"] { assert cursor(mut d, [name.clone()]) == .Default }
+    for name in ["theme", "refs", "pref_act", "off", "nowhere", "half", "empty"] { assert cursor(mut d, [name.clone()]) == .Default }
     // Only Linux draws the emoji of a line apart from its words.
     if std.os.target() is .Linux { for part in ["t0", "e1"] { assert cursor(mut d, ["emoji", part.clone()]) == .Pointer } }
     d.put(.Move { x: 590.0, y: 690.0 }, .Left)
@@ -139,7 +142,9 @@ test "the left button does what a link does here, the middle one opens its addre
 test "the middle button does nothing without an address" {
     let d = open_board()
     assert click(mut d, ["theme"], .Left) == [patch_gui.Do.Pop { menu: .Theme }]
-    for name in ["theme", "off", "nowhere", "half", "late", "empty"] { assert click(mut d, [name.clone()], .Middle).len() == 0 }
+    assert click(mut d, ["refs"], .Left) == [patch_gui.Do.Pop { menu: .Refs }]
+    assert click(mut d, ["pref_act"], .Left) == [patch_gui.Do.Pop { menu: .Refs }]
+    for name in ["theme", "refs", "pref_act", "off", "nowhere", "half", "late", "empty"] { assert click(mut d, [name.clone()], .Middle).len() == 0 }
     assert click(mut d, ["nowhere"], .Left).len() == 0
     assert click(mut d, ["half"], .Left) == [patch_gui.Do.Tick]
 }

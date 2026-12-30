@@ -147,7 +147,8 @@ pub fn copy_row(a: App, l: Look, s: str, mut v: ui.View<Do>) needs { Pictures, T
 pub fn ref_button(a: App, l: Look, repo: patch.RepoId, name: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("ref", ui.Box { w: .Hug, h: .Fixed(32.0) }) { mut v =>
         let shown = if name.len() == 40 { patch.short_sha(name) } else { name.clone() }
-        button(mut v, l, "Switch branches or tags", .Some(.GitBranch), shown, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu: .Refs } })
+        button(mut v, l, "Switch branches or tags", .Some(.GitBranch), shown, .Some(.TriangleDown), .Plain,
+            .Plain { act: .Pop { menu: .Refs }, prefetch: .Queries { queries: [.Refs { repo: repo.clone(), find: "" }] } })
         if a.menu != .Refs { return }
         let st = menu_style(mut v, l)
         v.col("menu", ui.Box { w: .Fixed(320.0), style: st }) { mut v =>

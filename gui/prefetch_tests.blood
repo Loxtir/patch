@@ -78,17 +78,22 @@ fn Desk.put(mut d: Desk, ev: ui.Input) {
     std.sync.Channel.release(move notes)
 }
 
-fn Desk.rect(d: Desk, page: patch.Page) -> ui.Rect {
-    for t in d.frame.links { if t.page == page { return d.w.rect_of(t.id) ?? NOWHERE } }
+fn Desk.rect_of_target(d: Desk, target: patch_gui.PrefetchTarget) -> ui.Rect {
+    for t in d.frame.targets { if t.target == target { return d.w.rect_of(t.id) ?? NOWHERE } }
     NOWHERE
 }
 
+fn Desk.rect(d: Desk, page: patch.Page) -> ui.Rect { d.rect_of_target(.Page { page: page.clone() }) }
+
 fn Desk.point(mut d: Desk, r: ui.Rect) { d.put(.Move { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) }
 
-/// Gives the keyboard to a link, as Tab does.
-fn Desk.tab_to(mut d: Desk, page: patch.Page) {
-    for t in d.frame.links { if t.page == page { let _ = d.w.eph.focus_to(t.id); return } }
+/// Gives the keyboard to a prefetchable control, as Tab does.
+fn Desk.tab_to_target(mut d: Desk, target: patch_gui.PrefetchTarget) {
+    for t in d.frame.targets { if t.target == target { let _ = d.w.eph.focus_to(t.id); return } }
 }
+
+/// Gives the keyboard to a link, as Tab does.
+fn Desk.tab_to(mut d: Desk, page: patch.Page) { d.tab_to_target(.Page { page: page.clone() }) }
 
 fn pane(visit: u64) -> ui.Id { ui.key("root").child("page$visit") }
 
@@ -97,12 +102,21 @@ fn Desk.scroll(mut d: Desk, by: f32) {
     d.a.scrolled = d.w.scroll_of(pane(d.a.visit))
 }
 
-/// What the app would load now, `ms` later, if it had room for all of it.
-fn Desk.look(mut d: Desk, ms: u64) -> Vec<patch.Page> {
+/// All targets the app would load now, `ms` later, if it had room for all of them.
+fn Desk.look_targets(mut d: Desk, ms: u64) -> Vec<patch_gui.PrefetchTarget> {
     d.a.now_ms += ms
     d.a.prefetcher.look(d.a.prefetch_mode, d.a.visit, d.frame, d.w, d.a.menu != .None, d.a.scrolled, d.a.now_ms)
     let out = d.a.prefetcher.waiting.clone()
-    for page in out { d.a.prefetcher.finish(page, 0) }
+    for target in out { d.a.prefetcher.finish(target, 0) }
+    out
+}
+
+/// The page targets the app would load now, `ms` later, if it had room for all of them.
+fn Desk.look(mut d: Desk, ms: u64) -> Vec<patch.Page> {
+    let out: Vec<patch.Page> = []
+    for t in d.look_targets(ms) {
+        if t is .Page { page } { out.push(page.clone()) }
+    }
     out
 }
 
@@ -139,17 +153,17 @@ fn Desk.on_screen(d: Desk) -> Vec<patch.Page> {
 
 test "links report themselves under the control that is clicked, and links to this page don't" {
     let d = desk(.Hover, 1280.0)
-    assert d.frame.visit == 0 && d.frame.links.len() == 40
-    for i in 0..40 { assert d.frame.links[i].page == code(i) && d.w.rect_of(d.frame.links[i].id) is .Some(_) }
+    assert d.frame.visit == 0 && d.frame.targets.len() == 40
+    for i in 0..40 { assert d.frame.targets[i].target == .Page { page: code(i) } && d.w.rect_of(d.frame.targets[i].id) is .Some(_) }
 
     // The tabs are links with things in them, and one leads to where the app is.
     d.a.act(.Go { page: code(1) })
     d.show()
     let issues = patch.Page.Tickets { repo: repo(1), pulls: false, search: patch.OPEN, page: 1 }
-    let ids: Vec<ui.Id> = [t.id for t in d.frame.links if t.page == issues]
+    let ids: Vec<ui.Id> = [t.id for t in d.frame.targets if t.target == .Page { page: issues.clone() }]
     assert d.frame.visit == 1 && ids.contains(ui.key("root").child("tabs").child("Issues").child("b"))
-    for t in d.frame.links { assert t.page != code(1) }
-    assert d.frame.links[0].page == home()
+    for t in d.frame.targets { assert t.target != .Page { page: code(1) } }
+    assert d.frame.targets[0].target == .Page { page: home() }
 }
 
 test "a document's links count when they lead to another page of Patch" {
@@ -175,8 +189,12 @@ test "a document's links count when they lead to another page of Patch" {
     let f = patch_gui.Targets.Frame {}
     f.read(notes)
     std.sync.Channel.release(move notes)
-    let want: Vec<patch.Page> = [.Thread { repo: repo(1), number: 3, tab: .Talk }, .Thread { repo: repo(2), number: 5, tab: .Files }, .Home { search: "topic:x" }]
-    assert [t.page.clone() for t in f.links] == want
+    let want: Vec<patch_gui.PrefetchTarget> = [
+        .Page { page: .Thread { repo: repo(1), number: 3, tab: .Talk } },
+        .Page { page: .Thread { repo: repo(2), number: 5, tab: .Files } },
+        .Page { page: .Home { search: "topic:x" } },
+    ]
+    assert [t.target.clone() for t in f.targets] == want
 }
 
 test "the draws that find a click's handler leave the links alone" {
@@ -208,7 +226,7 @@ test "the draws that find a click's handler leave the links alone" {
             std.sync.Channel.release(move notes)
         }
     }
-    assert d.frame.links.len() == 40 && d.frame.count == before
+    assert d.frame.targets.len() == 40 && d.frame.count == before
 }
 
 test "without prefetching nothing is loaded, wherever the pointer, the keyboard or the page is" {
@@ -483,7 +501,7 @@ fn sheet_desk(mode: patch_gui.PrefetchMode, pages: Vec<patch.Page>) -> Desk {
 
 test "a link beside the window or without a size isn't on screen" {
     let d = sheet_desk(.Viewport, [code(1), code(2)])
-    assert d.frame.links.len() == 4
+    assert d.frame.targets.len() == 4
     assert d.look(0) == [code(1), code(2)]
     // They are drawn all the same.
     let d = sheet_desk(.Render, [code(1)])
@@ -520,7 +538,7 @@ test "pages that wait are each there once, are few, and go when they are scrolle
         let most = if mode == .Viewport { patch_gui.MAX_PREFETCH_WAIT } else { patch_gui.MAX_RENDER_PREFETCH_PAGES }
         for _ in 0..3 {
             d.a.look_ahead(d.frame, d.w)
-            assert d.a.prefetcher.waiting == [.Thread { repo: repo(1), number: n, tab: .Talk } for n in 1..(most + 1)]
+            assert d.a.prefetcher.waiting == [.Page { page: .Thread { repo: repo(1), number: n, tab: .Talk } } for n in 1..(most + 1)]
         }
     }
     // With the queue full, the first rows are still waiting when the page moves on.
@@ -528,10 +546,10 @@ test "pages that wait are each there once, are few, and go when they are scrolle
     d.a.store.prefetch([.Thread { repo: repo(50), number: n } for n in 0..patch.MAX_PREFETCH_QUEUE], d.a.now_ms)
     d.a.look_ahead(d.frame, d.w)
     let first = d.on_screen()
-    assert d.a.prefetcher.waiting == first
+    assert d.a.prefetcher.waiting == [.Page { page: p.clone() } for p in first]
     d.show()
     d.a.look_ahead(d.frame, d.w)
-    assert d.a.prefetcher.waiting == first
+    assert d.a.prefetcher.waiting == [.Page { page: p.clone() } for p in first]
     d.scroll(1200.0)
     d.show()
     d.a.look_ahead(d.frame, d.w)
@@ -539,7 +557,7 @@ test "pages that wait are each there once, are few, and go when they are scrolle
     d.a.now_ms += patch_gui.SCROLL_SETTLE_MS
     d.a.look_ahead(d.frame, d.w)
     let next = d.on_screen()
-    assert d.a.prefetcher.waiting == next && !next.contains(first[0])
+    assert d.a.prefetcher.waiting == [.Page { page: p.clone() } for p in next] && !next.contains(first[0])
     let sent = d.drain()
     assert sent.contains("dir ${repo_slug(next[0])} :") && !sent.contains("dir a/r0 :")
 }
@@ -556,7 +574,7 @@ test "pointed at faster than they load, the last links are kept" {
         let _ = d.send(0)
         let _ = d.send(patch_gui.HOVER_INTENT_MS)
     }
-    assert d.a.prefetcher.waiting == pages.slice(40 - patch_gui.MAX_PREFETCH_WAIT, 40)
+    assert d.a.prefetcher.waiting == [.Page { page: p.clone() } for p in pages.slice(40 - patch_gui.MAX_PREFETCH_WAIT, 40)]
 }
 
 test "links under an open menu aren't on screen" {
@@ -758,6 +776,7 @@ fn screen_desk(page: patch.Page, mode: patch_gui.PrefetchMode, file_words: str) 
                 .Latest { .. } => .Some(.Latest { newest: .Some(sample_commit("abcdef0123")), all: 9, each: [.Some(sample_commit("abcdef0123")), .Some(sample_commit("1234567890"))] })
                 .Paths { .. } => .Some(.Paths { paths: ["src/", "src/sub/", "src/sub/file.blood", "main.blood"], is_cut: false })
                 .Blob { .. } => .Some(.Blob { blob: patch.Blob { size: 10, lines: [], is_binary: false } })
+                .Readme { .. } => .Some(.Page { doc: patch.Doc.from_html("") })
                 .Commits { .. } => .Some(.Commits { commits: [sample_commit("abcdef0123")], more: false })
                 .Contributors { .. } => .Some(.People { people: [mona()], total: 1 })
                 _ => .None
@@ -771,8 +790,12 @@ fn screen_desk(page: patch.Page, mode: patch_gui.PrefetchMode, file_words: str) 
     d
 }
 
+fn rules_for_target(f: patch_gui.Targets.Frame, target: patch_gui.PrefetchTarget) -> Vec<patch_gui.PrefetchRule> {
+    [t.rule for t in f.targets if t.target == target]
+}
+
 fn rules_for(f: patch_gui.Targets.Frame, page: patch.Page) -> Vec<patch_gui.PrefetchRule> {
-    [t.rule for t in f.links if t.page == page]
+    rules_for_target(f, .Page { page: page.clone() })
 }
 
 test "repo file and folder links carry Force None across files_box, found_files, sidebar tree, crumbs, and commits while other links follow user mode" {
@@ -809,10 +832,10 @@ test "repo file and folder links carry Force None across files_box, found_files,
     // verify the entry_row "up" link specifically carries Force None!
     let up_id = ui.key("root").child("page0").child("in").child("beside").child("main").child("files").child("up").child("name")
     let found_up = false
-    for t in d_folder.frame.links {
+    for t in d_folder.frame.targets {
         if t.id == up_id {
             found_up = true
-            assert t.page == root_code && t.rule == .Force { mode: .None }
+            assert t.target == .Page { page: root_code.clone() } && t.rule == .Force { mode: .None }
         }
     }
     assert found_up
@@ -825,7 +848,7 @@ test "repo file and folder links carry Force None across files_box, found_files,
     let saw_root = false
     let saw_src = false
     let saw_sub = false
-    for t in d_file.frame.links {
+    for t in d_file.frame.targets {
         if t.id == crumb_root { saw_root = true; assert t.rule == .Follow }
         if t.id == crumb_src { saw_src = true; assert t.rule == .Force { mode: .None } }
         if t.id == crumb_sub { saw_sub = true; assert t.rule == .Force { mode: .None } }
@@ -917,8 +940,8 @@ test "mixed-mode Prefetcher separates render cap from hover/viewport and drops o
         let _ = d1.a.prefetcher.look(.Render, d1.a.visit, d1.frame, d1.w, false, d1.a.scrolled, d1.a.now_ms)
         d1.a.now_ms += patch_gui.HOVER_INTENT_MS
         d1.a.prefetcher.look(.Render, d1.a.visit, d1.frame, d1.w, false, d1.a.scrolled, d1.a.now_ms)
-        assert d1.a.prefetcher.is_hover_waiting(code(100 + i))
-        d1.a.prefetcher.finish(code(100 + i), 0)
+        assert d1.a.prefetcher.is_hover_waiting(.Page { page: code(100 + i) })
+        d1.a.prefetcher.finish(.Page { page: code(100 + i) }, 0)
     }
     // All 20 Render links are still queued (hover completions did not consume the Render cap)!
     d1.a.prefetcher.look(.Render, d1.a.visit, d1.frame, d1.w, false, d1.a.scrolled, d1.a.now_ms)
@@ -961,15 +984,499 @@ test "mixed-mode Prefetcher separates render cap from hover/viewport and drops o
     d4.a.prefetcher.look(.Viewport, d4.a.visit, d4.frame, d4.w, false, d4.a.scrolled, d4.a.now_ms)
     d4.a.now_ms += patch_gui.HOVER_INTENT_MS
     d4.a.prefetcher.look(.Viewport, d4.a.visit, d4.frame, d4.w, false, d4.a.scrolled, d4.a.now_ms)
-    assert d4.a.prefetcher.waiting.contains(code(1))
-    assert d4.a.prefetcher.waiting.contains(code(2))
-    assert d4.a.prefetcher.waiting.contains(code(3))
-    assert d4.a.prefetcher.waiting.contains(code(4))
+    assert d4.a.prefetcher.waiting.contains(.Page { page: code(1) })
+    assert d4.a.prefetcher.waiting.contains(.Page { page: code(2) })
+    assert d4.a.prefetcher.waiting.contains(.Page { page: code(3) })
+    assert d4.a.prefetcher.waiting.contains(.Page { page: code(4) })
     // Scroll without finishing any waiting items: ONLY code(1) (.Viewport) is dropped!
     d4.a.scrolled = 120.0
     d4.a.prefetcher.look(.Viewport, d4.a.visit, d4.frame, d4.w, false, d4.a.scrolled, d4.a.now_ms)
-    assert !d4.a.prefetcher.waiting.contains(code(1))
-    assert d4.a.prefetcher.waiting.contains(code(2))
-    assert d4.a.prefetcher.waiting.contains(code(3))
-    assert d4.a.prefetcher.waiting.contains(code(4))
+    assert !d4.a.prefetcher.waiting.contains(.Page { page: code(1) })
+    assert d4.a.prefetcher.waiting.contains(.Page { page: code(2) })
+    assert d4.a.prefetcher.waiting.contains(.Page { page: code(3) })
+    assert d4.a.prefetcher.waiting.contains(.Page { page: code(4) })
+}
+
+/// Checks whether a control node in the scene carries `link_mask()` (true for links, false for buttons).
+fn is_link_node(w: ui.Scene<patch_gui.Do>, id: ui.Id) -> bool {
+    let .Some(node) = w.slab.v.decl.find(id) else { return false }
+    let want = patch_gui.link_mask().bits()
+    for m in w.slab.v.decl.marks { if m.node == node && m.input_mask == want { return true } }
+    false
+}
+
+/// A custom sheet containing prefetchable buttons (both `button()` and `on_act_prefetch()`), plus optional links.
+fn button_sheet(buttons: Vec<(str, patch_gui.Prefetch)>, offscreen: Option<(str, patch_gui.Prefetch)>, links: Vec<(patch.Page, patch_gui.PrefetchRule)>, mut v: ui.View<patch_gui.Do>) needs { patch_gui.Pictures, patch_gui.Targets } {
+    patch_gui.Targets.begin()
+    let l = patch_gui.Look.of(true, NOW)
+    v.row("wide", ui.Box { w: .Fixed(2000.0), h: .Fixed(500.0) }) { mut v =>
+        v.scroll("page0", ui.Box { w: .Fixed(1280.0), h: .Fixed(500.0) }) { mut v =>
+            v.col("in", ui.Box { gap: 4.0 }) { mut v =>
+                for i in 0..buttons.len() {
+                    let b = buttons[i]
+                    patch_gui.button(mut v, l, b.0.clone(), .None, b.0.clone(), .None, .Plain, .Plain { act: .Pop { menu: .Refs }, prefetch: b.1.clone() })
+                }
+                for i in 0..links.len() {
+                    v.rect("l$i", ui.Box { w: .Fixed(100.0), h: .Fixed(20.0) })
+                    patch_gui.on_link(mut v, .Page { page: links[i].0.clone(), prefetch: links[i].1 })
+                }
+            }
+        }
+        v.rect("gap", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) })
+        if offscreen is .Some(off) {
+            v.rect(off.0.clone(), ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) })
+            patch_gui.on_act_prefetch(mut v, .Pop { menu: .Clone }, off.1.clone())
+        }
+    }
+}
+
+fn button_desk(mode: patch_gui.PrefetchMode, buttons: Vec<(str, patch_gui.Prefetch)>, offscreen: Option<(str, patch_gui.Prefetch)>, links: Vec<(patch.Page, patch_gui.PrefetchRule)>) -> Desk {
+    let d = desk(mode, 1280.0)
+    let notes = std.sync.Channel.new<patch_gui.Targets.Note>(0)
+    let from = home()
+    d.w = ui.Scene.open<patch_gui.Do>(512, 1280.0, 500.0)
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}) { _, mut v => provide { NoPictures, patch_gui.Targets.Noted(from, 0, notes) } { button_sheet(buttons, offscreen, links, mut v) } }
+    d.frame.read(notes)
+    std.sync.Channel.release(move notes)
+    d
+}
+
+test "prefetchable buttons keep button semantics and prefetch Queries in Viewport, Hover, and Render modes" {
+    let q_refs = patch.Query.Refs { repo: repo(1), find: "" }
+    let q_flows = patch.Query.Workflows { repo: repo(2) }
+    let t_refs = patch_gui.PrefetchTarget.Queries { queries: [q_refs.clone()] }
+    let t_flows = patch_gui.PrefetchTarget.Queries { queries: [q_flows.clone()] }
+    let btns: Vec<(str, patch_gui.Prefetch)> = [
+        ("refs", .Queries { queries: [q_refs.clone()] }),
+        ("empty", .Queries { queries: [] }),
+        ("plain", .None),
+    ]
+    let off = Option.Some(("off", patch_gui.Prefetch.Queries { queries: [q_flows.clone()] }))
+
+    // Empty query lists and .None buttons are ignored by Targets.Noted; non-empty buttons keep button semantics.
+    let d_vp = button_desk(.Viewport, btns.clone(), off.clone(), [])
+    assert d_vp.frame.targets.len() == 2
+    assert d_vp.frame.targets[0].target == t_refs && d_vp.frame.targets[1].target == t_flows
+    assert !is_link_node(d_vp.w, d_vp.frame.targets[0].id)
+    assert !is_link_node(d_vp.w, d_vp.frame.targets[1].id)
+    let r = d_vp.rect_of_target(t_refs.clone())
+    assert r.w > 0.0 && r.h > 0.0
+    // Pointing at the button leaves the cursor as .Default (not .Pointer).
+    let (mx, my) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    let _ = d_vp.w.input_with(mut d_vp.a, .Move { x: mx, y: my }, { _, mut v => provide { NoPictures, patch_gui.NoTargets } { button_sheet(btns.clone(), off.clone(), [], mut v) } }, update)
+    assert patch_gui.cursor_on(d_vp.w) == .Default
+
+    // .Viewport mode: on-screen button prefetches its query; off-screen button does not.
+    assert d_vp.send(0) == [q_refs.key()]
+
+    // .Render mode: both on-screen and off-screen buttons prefetch.
+    let d_ren = button_desk(.Render, btns.clone(), off.clone(), [])
+    assert d_ren.send(0) == [q_refs.key(), q_flows.key()]
+
+    // .Hover mode: requires HOVER_INTENT_MS dwell via focus/pointer, then prefetches once.
+    let d_hov = button_desk(.Hover, btns.clone(), off.clone(), [])
+    assert d_hov.send(0).len() == 0 && !d_hov.a.prefetcher.is_counting()
+    d_hov.tab_to_target(t_refs.clone())
+    assert d_hov.send(0).len() == 0 && d_hov.a.prefetcher.is_counting()
+    assert d_hov.send(patch_gui.HOVER_INTENT_MS - 1).len() == 0
+    assert d_hov.send(1) == [q_refs.key()] && !d_hov.a.prefetcher.is_counting()
+    assert d_hov.send(200).len() == 0
+
+    // .None mode: never prefetches even when focused/hovered.
+    let d_none = button_desk(.None, btns.clone(), off.clone(), [])
+    d_none.tab_to_target(t_refs.clone())
+    assert d_none.send(patch_gui.HOVER_INTENT_MS).len() == 0 && !d_none.a.prefetcher.is_counting()
+
+    // Already cached in memory: zero-cache-only rule skips prefetch.
+    let d_mem = button_desk(.Viewport, btns.clone(), .None, [])
+    d_mem.a.store.prefetch([q_refs.clone()], d_mem.a.now_ms)
+    let _ = d_mem.a.store.take_prefetch_jobs(d_mem.a.now_ms)
+    d_mem.a.land(patch.Landed { key: q_refs.key(), result: .Ok(.Refs { branches: ["main"], tags: [] }) })
+    assert d_mem.send(0).len() == 0
+
+    // Already cached on disk (unexpired within 24h): zero-cache-only rule skips prefetch.
+    let d_disk = button_desk(.Viewport, btns, .None, [])
+    let wall_now: u64 = 1_700_000_000_000
+    d_disk.a.store.seed_disk([(q_refs.key(), wall_now - 3_600_000)], d_disk.a.now_ms, wall_now)
+    assert d_disk.send(0).len() == 0
+}
+
+test "ref_button prefetches Query.Refs on Code, File, and Commits and promotes in-flight prefetch on click" {
+    let r = repo(1)
+    let q_refs = patch.Query.Refs { repo: r.clone(), find: "" }
+    let t_refs = patch_gui.PrefetchTarget.Queries { queries: [q_refs.clone()] }
+
+    for page in [
+        patch.Page.Code { repo: r.clone(), rev: "", path: "" },
+        patch.Page.File { repo: r.clone(), rev: "", path: "main.blood" },
+        patch.Page.Commits { repo: r.clone(), rev: "", path: "", page: 1 },
+    ] {
+        // Registered with .Follow rule and keeps button semantics (not a link, .Default cursor).
+        let d = screen_desk(page.clone(), .Viewport, "")
+        assert rules_for_target(d.frame, t_refs.clone()) == [.Follow]
+        let ref_id = ui.Id.none()
+        for t in d.frame.targets { if t.target == t_refs { ref_id = t.id } }
+        assert !ref_id.is_none() && !is_link_node(d.w, ref_id)
+        d.point(d.rect_of_target(t_refs.clone()))
+        assert patch_gui.cursor_on(d.w) == .Default
+
+        // .Viewport mode prefetches Query.Refs cleanly.
+        let sent = d.drain()
+        assert sent.contains(q_refs.key())
+    }
+
+    // .Hover mode on Code page: hovering Switch branches or tags prefetches Query.Refs after dwell,
+    // and clicking it while in-flight promotes the prefetch to foreground without asking twice.
+    let d_hov = screen_desk(.Code { repo: r.clone(), rev: "", path: "" }, .Hover, "")
+    d_hov.point(d_hov.rect_of_target(t_refs.clone()))
+    assert patch_gui.cursor_on(d_hov.w) == .Default
+    assert d_hov.send(0).len() == 0 && d_hov.a.prefetcher.is_counting()
+    let ahead = d_hov.send(patch_gui.HOVER_INTENT_MS)
+    assert ahead == [q_refs.key()] && d_hov.a.store.prefetch_flying == 1 && d_hov.a.store.flying == 0
+
+    d_hov.a.act(.Pop { menu: .Refs })
+    assert d_hov.a.store.take_jobs().len() == 0
+    assert d_hov.a.store.prefetch_flying == 0 && d_hov.a.store.flying == 1
+    d_hov.a.land(patch.Landed { key: q_refs.key(), result: .Ok(.Refs { branches: ["main", "dev"], tags: ["v1"] }) })
+    assert d_hov.a.store.look(q_refs.clone()) is .Some(.Refs { branches, .. }) && branches.len() == 2
+}
+
+test "Back and Forward buttons prefetch uncached history targets and respect file/folder Follow opt-out" {
+    let r = repo(1)
+    let root_code = patch.Page.Code { repo: r.clone(), rev: "", path: "" }
+    let sub_dir = patch.Page.Code { repo: r.clone(), rev: "", path: "src" }
+    let file_page = patch.Page.File { repo: r.clone(), rev: "", path: "main.blood" }
+    let closed_tickets = patch.Page.Tickets { repo: r.clone(), pulls: false, search: "is:closed", page: 1 }
+    let back_id = ui.key("root").child("top").child("Back")
+    let fwd_id = ui.key("root").child("top").child("Forward")
+
+    // 1. Empty history: Back and Forward are disabled and register nothing.
+    let d_empty = screen_desk(root_code.clone(), .Viewport, "")
+    for t in d_empty.frame.targets { assert t.id != back_id && t.id != fwd_id }
+
+    // 2. Non-file history on Back (home) and Forward (closed_tickets): both are buttons, register .Follow,
+    //    and prefetch uncached targets while skipping cached ones.
+    let d = screen_desk(root_code.clone(), .Hover, "")
+    d.a.back = [home()]
+    d.a.forward = [closed_tickets.clone()]
+    d.show()
+    assert !is_link_node(d.w, back_id) && !is_link_node(d.w, fwd_id)
+    let saw_back = false
+    let saw_fwd = false
+    for t in d.frame.targets {
+        if t.id == back_id { saw_back = true; assert t.target == .Page { page: home() } && t.rule == .Follow }
+        if t.id == fwd_id { saw_fwd = true; assert t.target == .Page { page: closed_tickets.clone() } && t.rule == .Follow }
+    }
+    assert saw_back && saw_fwd
+
+    // Hover Back (home() is uncached here) -> prefetches my-repos and keeps .Default cursor.
+    d.point(d.w.rect_of(back_id) ?? NOWHERE)
+    assert patch_gui.cursor_on(d.w) == .Default
+    assert d.send(0).len() == 0
+    assert d.send(patch_gui.HOVER_INTENT_MS) == ["my-repos"]
+
+    // Hover Forward (closed_tickets is uncached) -> prefetches tickets1 a/r1 false is:closed.
+    d.point(d.w.rect_of(fwd_id) ?? NOWHERE)
+    assert patch_gui.cursor_on(d.w) == .Default
+    assert d.send(0).len() == 0
+    let fwd_sent = d.send(patch_gui.HOVER_INTENT_MS)
+    assert fwd_sent == [patch.Query.Tickets { repo: r.clone(), pulls: false, search: "is:closed", page: 1 }.key()]
+
+    // In .Viewport mode, Back and Forward both prefetch immediately when uncached.
+    let d_vp = screen_desk(root_code.clone(), .Viewport, "")
+    d_vp.a.back = [home()]
+    d_vp.a.forward = [closed_tickets.clone()]
+    d_vp.show()
+    let vp_sent = d_vp.drain()
+    assert vp_sent.contains("my-repos") && vp_sent.contains(patch.Query.Tickets { repo: r.clone(), pulls: false, search: "is:closed", page: 1 }.key())
+
+    // 3. History pointing to a file or subfolder respects the file/folder .Follow opt-out (Force None).
+    let d_opt = screen_desk(root_code.clone(), .Viewport, "")
+    d_opt.a.back = [sub_dir.clone()]
+    d_opt.a.forward = [file_page.clone()]
+    d_opt.show()
+    let saw_back_opt = false
+    let saw_fwd_opt = false
+    for t in d_opt.frame.targets {
+        if t.id == back_id { saw_back_opt = true; assert t.target == .Page { page: sub_dir.clone() } && t.rule == .Force { mode: .None } }
+        if t.id == fwd_id { saw_fwd_opt = true; assert t.target == .Page { page: file_page.clone() } && t.rule == .Force { mode: .None } }
+    }
+    assert saw_back_opt && saw_fwd_opt
+    let opt_sent = d_opt.drain()
+    assert !opt_sent.contains(patch.Query.Dir { repo: r.clone(), rev: "", path: "src" }.key())
+    assert !opt_sent.contains(patch.Query.Blob { repo: r.clone(), rev: "", path: "main.blood" }.key())
+
+    // 4. Cancel button on NewIssue registers its discard destination page while remaining a button.
+    let d_new = screen_desk(.NewIssue { repo: r.clone() }, .Hover, "")
+    let back_tickets = patch.Page.Tickets { repo: r.clone(), pulls: false, search: "is:open label:bug", page: 2 }
+    d_new.a.back = [back_tickets.clone()]
+    d_new.a.land(patch.Landed { key: patch.Query.IssueMeta { repo: r.clone() }.key(), result: .Ok(.IssueMeta { meta: patch.IssueMeta { has_issues: true, can_triage: true, labels: [], assignees: [] } }) })
+    d_new.show()
+    let cancel_id = ui.key("root").child("page0").child("in").child("new_issue").child("cols").child("main").child("end").child("Cancel")
+    assert !is_link_node(d_new.w, cancel_id)
+    let saw_cancel = false
+    for t in d_new.frame.targets {
+        if t.id == cancel_id { saw_cancel = true; assert t.target == .Page { page: back_tickets.clone() } && t.rule == .Follow }
+    }
+    assert saw_cancel
+}
+
+test "Tickets Open and Closed state links register and prefetch cleanly in Viewport and Hover modes" {
+    let r = repo(1)
+    let open_page = patch.Page.Tickets { repo: r.clone(), pulls: false, search: "is:open", page: 1 }
+    let closed_page = patch.Page.Tickets { repo: r.clone(), pulls: false, search: "is:closed", page: 1 }
+    let open_q = patch.Query.Tickets { repo: r.clone(), pulls: false, search: "is:open", page: 1 }
+    let closed_q = patch.Query.Tickets { repo: r.clone(), pulls: false, search: "is:closed", page: 1 }
+
+    // 1. On is:open -> Closed registers with .Follow (Open equals current page and is ignored),
+    //    and prefetches in .Viewport and .Hover modes.
+    let d_open_vp = screen_desk(open_page.clone(), .Viewport, "")
+    d_open_vp.a.land(patch.Landed { key: open_q.key(), result: .Ok(.Tickets { tickets: [], total: 0, open: 3, closed: 7 }) })
+    d_open_vp.show()
+    assert rules_for(d_open_vp.frame, open_page.clone()).len() == 0
+    assert rules_for(d_open_vp.frame, closed_page.clone()) == [.Follow]
+    assert d_open_vp.drain().contains(closed_q.key())
+
+    let d_open_hov = screen_desk(open_page.clone(), .Hover, "")
+    d_open_hov.a.land(patch.Landed { key: open_q.key(), result: .Ok(.Tickets { tickets: [], total: 0, open: 3, closed: 7 }) })
+    d_open_hov.show()
+    assert d_open_hov.send(0).len() == 0
+    d_open_hov.point(d_open_hov.rect(closed_page.clone()))
+    assert patch_gui.cursor_on(d_open_hov.w) == .Pointer
+    assert d_open_hov.send(0).len() == 0 && d_open_hov.a.prefetcher.is_counting()
+    assert d_open_hov.send(patch_gui.HOVER_INTENT_MS) == [closed_q.key()]
+
+    // 2. On is:closed label:bug -> Open registers is:open label:bug (distinct from the Issues tab's
+    //    default is:open) and prefetches cleanly in .Viewport and .Hover modes.
+    let closed_bug = patch.Page.Tickets { repo: r.clone(), pulls: false, search: "is:closed label:bug", page: 1 }
+    let open_bug = patch.Page.Tickets { repo: r.clone(), pulls: false, search: "is:open label:bug", page: 1 }
+    let closed_bug_q = patch.Query.Tickets { repo: r.clone(), pulls: false, search: "is:closed label:bug", page: 1 }
+    let open_bug_q = patch.Query.Tickets { repo: r.clone(), pulls: false, search: "is:open label:bug", page: 1 }
+    let d_closed_vp = screen_desk(closed_bug.clone(), .Viewport, "")
+    d_closed_vp.a.land(patch.Landed { key: closed_bug_q.key(), result: .Ok(.Tickets { tickets: [], total: 0, open: 3, closed: 7 }) })
+    d_closed_vp.show()
+    assert rules_for(d_closed_vp.frame, closed_bug.clone()).len() == 0
+    assert rules_for(d_closed_vp.frame, open_bug.clone()) == [.Follow]
+    assert d_closed_vp.drain().contains(open_bug_q.key())
+
+    let d_closed_hov = screen_desk(closed_bug.clone(), .Hover, "")
+    d_closed_hov.a.land(patch.Landed { key: closed_bug_q.key(), result: .Ok(.Tickets { tickets: [], total: 0, open: 3, closed: 7 }) })
+    d_closed_hov.show()
+    let open_state_id = ui.key("root").child("page0").child("in").child("tickets").child("list").child("head").child("Open")
+    d_closed_hov.point(d_closed_hov.w.rect_of(open_state_id) ?? NOWHERE)
+    assert d_closed_hov.send(0).len() == 0
+    assert d_closed_hov.send(patch_gui.HOVER_INTENT_MS) == [open_bug_q.key()]
+
+    // 3. Pull requests with extra search qualifiers preserve qualifiers when prefetching Closed.
+    let pr_open = patch.Page.Tickets { repo: r.clone(), pulls: true, search: "is:open label:bug", page: 1 }
+    let pr_closed = patch.Page.Tickets { repo: r.clone(), pulls: true, search: "is:closed label:bug", page: 1 }
+    let pr_open_q = patch.Query.Tickets { repo: r.clone(), pulls: true, search: "is:open label:bug", page: 1 }
+    let pr_closed_q = patch.Query.Tickets { repo: r.clone(), pulls: true, search: "is:closed label:bug", page: 1 }
+    let d_pr = screen_desk(pr_open, .Viewport, "")
+    d_pr.a.land(patch.Landed { key: pr_open_q.key(), result: .Ok(.Tickets { tickets: [], total: 0, open: 1, closed: 2 }) })
+    d_pr.show()
+    assert rules_for(d_pr.frame, pr_closed) == [.Follow]
+    assert d_pr.drain().contains(pr_closed_q.key())
+}
+
+test "PrefetchRule.Force works on button prefetches including overriding file/folder opt-out" {
+    let q_none = patch.Query.Refs { repo: repo(1), find: "" }
+    let q_hover = patch.Query.Refs { repo: repo(2), find: "" }
+    let q_vp = patch.Query.Refs { repo: repo(3), find: "" }
+    let q_ren = patch.Query.Refs { repo: repo(4), find: "" }
+    let file_page = patch.Page.File { repo: repo(5), rev: "", path: "src/lib.blood" }
+
+    let btns: Vec<(str, patch_gui.Prefetch)> = [
+        ("none", .Queries { queries: [q_none.clone()], rule: .Force { mode: .None } }),
+        ("hover", .Queries { queries: [q_hover.clone()], rule: .Force { mode: .Hover } }),
+        ("vp", .Queries { queries: [q_vp.clone()], rule: .Force { mode: .Viewport } }),
+        ("file_force", .Page { page: file_page.clone(), rule: .Force { mode: .Hover } }),
+    ]
+    let off = Option.Some(("ren", patch_gui.Prefetch.Queries { queries: [q_ren.clone()], rule: .Force { mode: .Render } }))
+
+    // 1. Force None suppresses in Hover, Viewport, and Render.
+    for user in [patch_gui.PrefetchMode.Hover, .Viewport, .Render] {
+        let d = button_desk(user, [("none", .Queries { queries: [q_none.clone()], rule: .Force { mode: .None } })], .None, [])
+        d.tab_to_target(.Queries { queries: [q_none.clone()] })
+        assert d.send(0).len() == 0 && !d.a.prefetcher.is_counting()
+        assert d.send(patch_gui.HOVER_INTENT_MS).len() == 0
+    }
+
+    // 2. Under user mode .None: Force Viewport and offscreen Force Render still prefetch,
+    //    while Force Hover requires dwell (never bulk-prefetches), and Force Hover overrides file/folder opt-out!
+    let d_none = button_desk(.None, btns, off, [])
+    assert d_none.send(0) == [q_vp.key(), q_ren.key()]
+
+    d_none.tab_to_target(.Queries { queries: [q_hover.clone()] })
+    assert d_none.send(0).len() == 0 && d_none.a.prefetcher.is_counting()
+    assert d_none.send(patch_gui.HOVER_INTENT_MS) == [q_hover.key()]
+
+    d_none.tab_to_target(.Page { page: file_page.clone() })
+    assert d_none.send(0).len() == 0 && d_none.a.prefetcher.is_counting()
+    let file_sent = d_none.send(patch_gui.HOVER_INTENT_MS)
+    assert file_sent.contains(patch.Query.Blob { repo: repo(5), rev: "", path: "src/lib.blood" }.key())
+}
+
+test "pause and resume re-prefetch uncached Queries targets and skip loaded ones" {
+    let q1 = patch.Query.Refs { repo: repo(1), find: "" }
+    let q2 = patch.Query.Refs { repo: repo(2), find: "" }
+    let btns: Vec<(str, patch_gui.Prefetch)> = [
+        ("b1", .Queries { queries: [q1.clone()] }),
+        ("b2", .Queries { queries: [q2.clone()] }),
+    ]
+
+    // 1. Bulk modes (.Viewport, .Render): q1 succeeds, q2 hits RateLimited -> pause -> resume re-prefetches only q2.
+    for mode in [patch_gui.PrefetchMode.Viewport, .Render] {
+        let d = button_desk(mode, btns.clone(), .None, [])
+        assert d.send(0) == [q1.key(), q2.key()]
+        d.a.land(patch.Landed { key: q1.key(), result: .Ok(.Refs { branches: ["main"], tags: [] }) })
+        d.a.land(patch.Landed { key: q2.key(), result: .Err(.RateLimited) })
+        for _ in 0..3 { assert d.send(1_000).len() == 0 && !d.a.prefetcher.is_counting() }
+        assert d.send(patch.PREFETCH_BACKOFF_MS - 3_000) == [q2.key()]
+    }
+
+    // 2. .Hover mode: pointer/focus stays on button through a rate-limit pause, then re-prefetches after backoff.
+    let d_hov = button_desk(.Hover, btns, .None, [])
+    d_hov.tab_to_target(.Queries { queries: [q1.clone()] })
+    assert d_hov.send(0).len() == 0
+    assert d_hov.send(patch_gui.HOVER_INTENT_MS) == [q1.key()]
+    d_hov.a.land(patch.Landed { key: q1.key(), result: .Err(.RateLimited) })
+    assert d_hov.send(100).len() == 0
+    assert d_hov.send(patch.PREFETCH_BACKOFF_MS) == [q1.key()]
+}
+
+test "deduplication and cost budgeting work uniformly across Queries and Page targets" {
+    let r1 = repo(1)
+    let q_repo1 = patch.Query.Repo { repo: r1.clone() }
+    let q_refs1 = patch.Query.Refs { repo: r1.clone(), find: "" }
+
+    // 1. Duplicate Queries buttons and duplicate queries inside one Queries target are deduplicated;
+    //    overlapping queries with a Page link are fetched and charged once.
+    let btns: Vec<(str, patch_gui.Prefetch)> = [
+        ("dup1", .Queries { queries: [q_repo1.clone(), q_refs1.clone(), q_refs1.clone()] }),
+        ("dup2", .Queries { queries: [q_repo1.clone(), q_refs1.clone(), q_refs1.clone()] }),
+    ]
+    let d_dedup = button_desk(.Viewport, btns, .None, [(code(1), .Follow)])
+    let sent = d_dedup.drain()
+    // dup1 queues repo + refs (cost 2); code(1) shares repo (already cached/queued) so adds dir + readme + contributors (cost 4).
+    assert sent == ["repo a/r1", "refs a/r1 ", "dir a/r1 :", "readme a/r1 :", "contributors a/r1"]
+    assert d_dedup.a.prefetcher.spent() == 6
+
+    // 2. MAX_BULK_COST caps bulk Queries targets (each RunJobs costs 5 -> 6 fit in 30, 7th is skipped),
+    //    while a Force(.Hover) Queries button is exempt from MAX_BULK_COST!
+    let heavy: Vec<(str, patch_gui.Prefetch)> = [
+        ("j$n", .Queries { queries: [.RunJobs { repo: r1.clone(), id: n }] }) for n in 1..10
+    ]
+    heavy.push(("hov_refs", .Queries { queries: [q_refs1.clone()], rule: .Force { mode: .Hover } }))
+    let d_cost = button_desk(.Viewport, heavy, .None, [])
+    let bulk = d_cost.drain()
+    assert bulk.len() == 6 && bulk.contains("run-jobs a/r1 6") && !bulk.contains("run-jobs a/r1 7")
+    assert d_cost.a.prefetcher.spent() == patch_gui.MAX_BULK_COST
+    d_cost.tab_to_target(.Queries { queries: [q_refs1.clone()] })
+    assert d_cost.send(0).len() == 0
+    assert d_cost.send(patch_gui.HOVER_INTENT_MS) == [q_refs1.key()]
+
+    // 3. MAX_RENDER_PREFETCH_PAGES caps .Render Queries targets just like .Page targets.
+    let many: Vec<(str, patch_gui.Prefetch)> = [
+        ("r$n", .Queries { queries: [.Refs { repo: repo(n), find: "" }] }) for n in 0..25
+    ]
+    let d_ren = button_desk(.Render, many, .None, [])
+    let first = d_ren.look_targets(0)
+    assert first.len() == patch_gui.MAX_RENDER_PREFETCH_PAGES
+    assert d_ren.look_targets(0).len() == 0
+}
+
+test "equivalent query sets share one render slot regardless of order, repeats, or annotation label" {
+    let r = repo(1)
+    let qa = patch.Query.Refs { repo: r.clone(), find: "" }
+    let qb = patch.Query.Workflows { repo: r.clone() }
+    let ann1 = patch.Query.Annotations { repo: r.clone(), job: 7, name: "build" }
+    let ann2 = patch.Query.Annotations { repo: r.clone(), job: 7, name: "lint" }
+    let btns: Vec<(str, patch_gui.Prefetch)> = [
+        ("p1", .Queries { queries: [qa.clone(), qb.clone(), ann1.clone()] }),
+        ("p2", .Queries { queries: [qb.clone(), qa.clone(), ann2] }),
+        ("p3", .Queries { queries: [qa.clone(), qa.clone(), qb.clone(), ann1] }),
+    ]
+    // Plus 19 distinct targets: total 20 unique targets must all fit within MAX_RENDER_PREFETCH_PAGES = 20.
+    for n in 2..21 {
+        btns.push(("u$n", .Queries { queries: [.Refs { repo: repo(n), find: "" }] }))
+    }
+    let d = button_desk(.Render, btns.clone(), .None, [])
+    let picked = d.look_targets(0)
+    assert picked.len() == patch_gui.MAX_RENDER_PREFETCH_PAGES
+    let d2 = button_desk(.Render, btns, .None, [])
+    let sent = d2.drain()
+    assert sent.contains(patch.Query.Refs { repo: repo(20), find: "" }.key())
+}
+
+test "oversized query targets do not deadlock subsequent prefetches, and cached queries count toward room" {
+    let big: Vec<patch.Query> = [patch.Query.Refs { repo: repo(n), find: "" } for n in 1..=25]
+    let after = patch.Query.Refs { repo: repo(99), find: "" }
+
+    // 1. 25 uncached queries exceed MAX_PREFETCH_QUEUE (24): skipped without blocking `after`.
+    let d1 = button_desk(.Viewport, [("big", .Queries { queries: big.clone() }), ("after", .Queries { queries: [after.clone()] })], .None, [])
+    let sent1 = d1.drain()
+    assert sent1 == [after.key()]
+
+    // 2. When 20 of the 25 queries are already cached, only 5 are eligible — fits cleanly and dispatches all 5 + `after`.
+    let d2 = button_desk(.Viewport, [("big", .Queries { queries: big.clone() }), ("after", .Queries { queries: [after.clone()] })], .None, [])
+    for n in 1..=20 {
+        let q = patch.Query.Refs { repo: repo(n), find: "" }
+        d2.a.store.prefetch([q.clone()], d2.a.now_ms)
+        let _ = d2.a.store.take_prefetch_jobs(d2.a.now_ms)
+        d2.a.land(patch.Landed { key: q.key(), result: .Ok(.Refs { branches: ["main"], tags: [] }) })
+    }
+    let sent2 = d2.drain()
+    assert sent2.len() == 6 && sent2.contains(patch.Query.Refs { repo: repo(25), find: "" }.key()) && sent2.contains(after.key())
+}
+
+test "bulk expenditure survives partial-completion resume and mixed-mode hover" {
+    let r = repo(1)
+    let jobs_q = patch.Query.RunJobs { repo: r.clone(), id: 42 }
+    let refs_q = patch.Query.Refs { repo: r.clone(), find: "" }
+    let btns: Vec<(str, patch_gui.Prefetch)> = [
+        ("bulk", .Queries { queries: [jobs_q.clone(), refs_q.clone()] }),
+        ("hov", .Queries { queries: [jobs_q.clone(), refs_q.clone()], rule: .Force { mode: .Hover } }),
+    ]
+    let d = button_desk(.Viewport, btns, .None, [])
+    assert d.send(0) == [jobs_q.key(), refs_q.key()]
+    assert d.a.prefetcher.spent() == 6
+
+    // RunJobs succeeds (5), Refs hits RateLimited (1) -> pause -> resume retries only Refs without losing the 5 spent.
+    d.a.land(patch.Landed { key: jobs_q.key(), result: .Ok(.RunJobs { jobs: [] }) })
+    d.a.land(patch.Landed { key: refs_q.key(), result: .Err(.RateLimited) })
+    assert d.send(1_000).len() == 0
+    assert d.send(patch.PREFETCH_BACKOFF_MS) == [refs_q.key()]
+    assert d.a.prefetcher.spent() >= 6
+
+    // Hovering a separate forced-hover button for the same target never erases prior bulk expenditure.
+    let before = d.a.prefetcher.spent()
+    d.a.land(patch.Landed { key: refs_q.key(), result: .Ok(.Refs { branches: ["main"], tags: [] }) })
+    d.tab_to_target(.Queries { queries: [jobs_q.clone(), refs_q.clone()] })
+    let _ = d.send(patch_gui.HOVER_INTENT_MS)
+    assert d.a.prefetcher.spent() == before
+}
+
+test "NewIssue Cancel prefetch target matches App.act(.Discard) across history shapes" {
+    let r1 = repo(1)
+    let r2 = repo(2)
+    let histories: Vec<Vec<patch.Page>> = [
+        [],
+        [.Home { search: "" }],
+        [.Code { repo: r2.clone(), rev: "", path: "" }],
+        [.Tickets { repo: r1.clone(), pulls: true, search: "is:open", page: 1 }],
+        [.Tickets { repo: r1.clone(), pulls: false, search: "is:open label:bug", page: 2 }],
+        [.Tickets { repo: r1.clone(), pulls: false, search: "is:closed", page: 1 }, .Home { search: "" }, .NewIssue { repo: r1.clone() }],
+    ]
+    let cancel_id = ui.key("root").child("page0").child("in").child("new_issue").child("cols").child("main").child("end").child("Cancel")
+    for back in histories {
+        let d = screen_desk(.NewIssue { repo: r1.clone() }, .Hover, "")
+        d.a.back = back.clone()
+        d.a.land(patch.Landed { key: patch.Query.IssueMeta { repo: r1.clone() }.key(), result: .Ok(.IssueMeta { meta: patch.IssueMeta { has_issues: true, can_triage: true, labels: [], assignees: [] } }) })
+        d.show()
+        let registered: Option<patch_gui.PrefetchTarget> = .None
+        for t in d.frame.targets { if t.id == cancel_id { registered = .Some(t.target.clone()) } }
+        d.a.act(.Discard)
+        assert registered == .Some(.Page { page: d.a.page.clone() })
+    }
 }

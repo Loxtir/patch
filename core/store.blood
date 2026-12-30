@@ -432,13 +432,24 @@ pub fn Store.prefetch(mut s: Store, move qs: Vec<Query>, now_ms: u64) {
     }
 }
 
+/// The unique queries in `qs` that `prefetch` would actually queue right now.
+pub fn Store.prefetch_eligible(s: Store, qs: Vec<Query>, now_ms: u64) -> Vec<Query> {
+    let out: Vec<Query> = []
+    if s.is_prefetch_paused(now_ms) { return out }
+    let seen: Set<str> = Set.new()
+    for q in qs {
+        let key = q.key()
+        if seen.insert(key.clone()) && s.may_prefetch(key, now_ms) && !s.prefetch_queue.any({ x => x.key() == key }) {
+            out.push(q.clone())
+        }
+    }
+    out
+}
+
 /// How many requests prefetching these would come to, without what `prefetch` leaves out.
 pub fn Store.prefetch_cost(s: Store, qs: Vec<Query>, now_ms: u64) -> u64 {
     let cost: u64 = 0
-    for q in qs {
-        let key = q.key()
-        if s.may_prefetch(key, now_ms) && !s.prefetch_queue.any({ x => x.key() == key }) { cost += q.prefetch_cost() }
-    }
+    for q in s.prefetch_eligible(qs, now_ms) { cost += q.prefetch_cost() }
     cost
 }
 

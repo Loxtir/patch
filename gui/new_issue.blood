@@ -281,12 +281,25 @@ priv fn banner(mut v: ui.View<Do>, l: Look, title: str, why: str) needs { Pictur
     }
 }
 
+/// Where discarding this draft goes: the previous issues list of this repository, or its open issues.
+priv fn App.discard_target(a: App, repo: patch.RepoId) -> patch.Page {
+    let form = patch.Page.NewIssue { repo: repo.clone() }
+    let i = a.back.len()
+    while i > 0 {
+        i -= 1
+        if a.back[i] == form { continue }
+        if a.back[i] is .Tickets { repo: r, pulls: false, .. } && r == repo { return a.back[i].clone() }
+        break
+    }
+    .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 }
+}
+
 /// What went wrong the last time, and the buttons.
 priv fn ending(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let d = a.draft
     if !d.error.is_empty() { banner(mut v, l, "Couldn't create the issue", d.error) }
     v.row("end", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
-        if d.sending { button_face(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, false) } else { button(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, .Plain { act: .Discard }) }
+        if d.sending { button_face(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, false) } else { button(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, .Plain { act: .Discard, prefetch: .Page { page: a.discard_target(repo) } }) }
         let name = if d.sending { "Creating…" } else { "Create" }
         let ready = d.is_ready() && a.form_state(repo) == .Open
         if ready { button(mut v, l, "Create", .None, name, .None, .Primary, .Plain { act: .Create }) } else { button_face(mut v, l, "Create", .None, name, .None, .Primary, false) }

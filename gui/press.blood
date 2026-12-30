@@ -13,32 +13,39 @@ pub enum Link {
     Both { act: Do, url: str, prefetch: PrefetchRule = .Follow }
 }
 
+/// What a button loads ahead of time before it is clicked.
+pub enum Prefetch {
+    None
+    Page { page: patch.Page, rule: PrefetchRule = .Follow }
+    Queries { queries: Vec<patch.Query>, rule: PrefetchRule = .Follow }
+}
+
 pub enum Press {
     /// A button: it does something here.
-    Plain { act: Do }
+    Plain { act: Do, prefetch: Prefetch = .None }
     Link { to: Link }
 }
 
-/// The links to pages that a frame has, for prefetching them. A screen reports each as it draws it.
+/// The controls that can load data ahead of time in a frame. A screen reports each as it draws it.
 pub service Targets {
     /// The window is drawn anew, so whatever was reported before is gone.
     fn begin()
     /// The page a link in a document leads to, if it is another page of Patch.
     fn follow(href: str) -> Option<patch.Page>
-    fn found(id: ui.Id, page: patch.Page, rule: PrefetchRule)
+    fn found(id: ui.Id, target: PrefetchTarget, rule: PrefetchRule)
 }
 
 /// For drawing where nobody prefetches.
 pub layer NoTargets: Targets {
     fn begin() {}
     fn follow(_href: str) -> Option<patch.Page> { .None }
-    fn found(_id: ui.Id, _page: patch.Page, _rule: PrefetchRule) {}
+    fn found(_id: ui.Id, _target: PrefetchTarget, _rule: PrefetchRule) {}
 }
 
 /// Makes the last thing drawn a button or a link.
 pub fn on_press(mut v: ui.View<Do>, move press: Press) needs { Targets } {
     match move press {
-        .Plain { act } => on_act(mut v, move act)
+        .Plain { act, prefetch } => on_act_prefetch(mut v, move act, move prefetch)
         .Link { to } => on_link(mut v, move to)
     }
 }
@@ -49,6 +56,27 @@ pub fn on_act(mut v: ui.View<Do>, move act: Do) {
     // The middle button goes to the nearest control that listens for it, and no further. Listening
     // keeps it from a link that this button is in.
     v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Pass }
+}
+
+/// Makes the last thing drawn a button, and tells `Targets` what it loads ahead of time if any.
+/// A `.Page` prefetch opts out of file and subfolder views when `rule == .Follow`; `.Force` overrides it.
+pub fn on_act_prefetch(mut v: ui.View<Do>, move act: Do, move prefetch: Prefetch) needs { Targets } {
+    let before = v.msgs.len()
+    on_act(mut v, move act)
+    if v.is_probe { return }
+    let .Some(id) = node_of(v, before) else { return }
+    match move prefetch {
+        .None => {}
+        .Page { page, rule } => {
+            let effective_rule = if rule == .Follow && is_file_or_folder_page(page) {
+                PrefetchRule.Force { mode: .None }
+            } else {
+                rule
+            }
+            Targets.found(id, .Page { page }, effective_rule)
+        }
+        .Queries { queries, rule } => Targets.found(id, .Queries { queries }, rule)
+    }
 }
 
 /// Whether `page` is a repository file or non-root subfolder view (which opts out of prefetching).
@@ -89,7 +117,7 @@ pub fn on_link(mut v: ui.View<Do>, move to: Link) needs { Targets } {
         } else {
             rule
         }
-        Targets.found(id, p, effective_rule)
+        Targets.found(id, .Page { page: p }, effective_rule)
     }
 }
 
