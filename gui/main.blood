@@ -256,10 +256,11 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     disk.flush()
     let init_gen = a.store.account_gen
     for q in move a.store.take_jobs() { let _ = jobs.try_send((move q, init_gen)) }
-    let ruler = Ruler.new()
+    let ruler = Ruler.new(find_scripts())
     let r = ui.app.Runner.open<ui.app.Main, Do>()
     defer r.close()
     r.font(ICONS, icons)
+    ruler.scripts.install(mut r)
     let frame = Targets.Frame {}
     let asked: Set<str> = Set.new()
     let visit = a.visit
@@ -300,8 +301,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 if s.is_live() { sh.every("live", std.time.seconds(5), .Poll) }
             },
             { _, s, mut v =>
-                if !ahead_of_time { provide { Pictures.Loaded(s.pictures, wishes), NoTargets } { draw(s, mut v) } }
-                else { provide { Pictures.Loaded(s.pictures, wishes), Targets.Noted(s.page, s.visit, links) } { draw(s, mut v) } }
+                if !ahead_of_time { provide { Pictures.Loaded(s.pictures, wishes, ruler.scripts), NoTargets } { draw(s, mut v) } }
+                else { provide { Pictures.Loaded(s.pictures, wishes, ruler.scripts), Targets.Noted(s.page, s.visit, links) } { draw(s, mut v) } }
             },
             { mut s, move act, mut c => s.now = now(); s.now_ms = now_ms(); s.step(move act, mut c) })
         point(mut r)
@@ -385,7 +386,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 let Art { url, w: aw, h: ah, pw, ph, rgba, texts, vb_x, vb_y, vb_w, vb_h } = move x
                 let id = if aw == 0 { ui.ImageId.none() } else { w.upload_image(rgba, pw.to_u64(), ph.to_u64()) }
                 let words = texts.clone()
-                measure_texts(mut texts, w)
+                measure_texts(mut texts, w, ruler.scripts)
                 a.show(url, move Picture { id, w: aw.to_f32(), h: ah.to_f32(), texts, words, vb_x, vb_y, vb_w, vb_h })
                 changed = true
             }

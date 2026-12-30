@@ -517,7 +517,7 @@ pub fn pad(p: Pad, g: Sheet, l: Look, key: str, label: str, hint: str, mut v: ui
 }
 
 /// Paints one row. A wide character may come from another font, so each has a place of its own.
-priv fn pad_row(mut v: ui.View<Do>, l: Look, s: str, bytes: [u8], row: PadRow, y: f32, g: Sheet, font: ui.Font, mut emoji: Vec<(f32, f32, str)>) {
+priv fn pad_row(mut v: ui.View<Do>, l: Look, s: str, bytes: [u8], row: PadRow, y: f32, g: Sheet, font: ui.Font, mut emoji: Vec<(f32, f32, str)>) needs { Pictures } {
     let from = row.lo
     let from_col: u64 = 0
     let col: u64 = 0
@@ -539,7 +539,8 @@ priv fn pad_row(mut v: ui.View<Do>, l: Look, s: str, bytes: [u8], row: PadRow, y
     paint_run(mut v, l, s[from..row.hi], from_col, y, g, font)
 }
 
-priv fn paint_run(mut v: ui.View<Do>, l: Look, s: str, col: u64, y: f32, g: Sheet, font: ui.Font) {
+priv fn paint_run(mut v: ui.View<Do>, l: Look, s: str, col: u64, y: f32, g: Sheet, font: ui.Font) needs { Pictures } {
     if s.is_empty() { return }
+    if has_script(s) { paint_grid(mut v, s, PAD_X + col.to_f32() * g.adv, y + 1.0, PAD_LEAD, g.adv, l.fg, font, Lean.of(s)); return }
     let _ = v.paint_text(s, ui.PaintText { at: ui.Rect { x: PAD_X + col.to_f32() * g.adv, y: y + 1.0, w: (patch.cells(s) + 1).to_f32() * g.adv, h: PAD_LEAD }, color: l.fg, font })
 }

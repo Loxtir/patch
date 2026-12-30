@@ -21,6 +21,8 @@ pub struct SvgText {
     pub alpha: f32
     /// The width it is stretched or squeezed to, or 0 for its own.
     pub length: f32
+    /// The face of a script that `font` doesn't have, or 0.
+    pub face: u8 = 0
     /// Known once it has been measured: its width, the room between its letters, how far its box
     /// reaches above the baseline, and the height of that box.
     pub w: f32 = 0.0
@@ -224,10 +226,33 @@ priv fn put_text(mut out: Vec<SvgText>, mut total_bytes: u64, mut at: Pencil, b:
     at.length = 0.0
 }
 
-pub fn SvgText.font(t: SvgText, size: f32) -> ui.Font { if t.mono { mono(size) } else if t.heavy { bold(size) } else { regular(size) } }
+pub fn SvgText.font(t: SvgText, size: f32) -> ui.Font {
+    let f = if t.mono { mono(size) } else if t.heavy { bold(size) } else { regular(size) }
+    if t.face == 0 { f } else { ui.Font { face: t.face, ..f } }
+}
+
+/// Cuts the pieces where their script changes. What was cut off joins the piece before it.
+pub fn cut_scripts(mut texts: Vec<SvgText>, scripts: Scripts) {
+    let any = false
+    for t in texts { if has_script(t.text) { any = true } }
+    if !any { return }
+    let out: Vec<SvgText> = []
+    for t in move std.mem.take(mut texts) {
+        let parts = face_spans(t.text, t.font(1.0).face, Lean.of(t.text), { script, c, face => scripts.face(script, c, face) })
+        for i in 0..parts.len() {
+            let one = t.clone()
+            one.text = parts[i].0.clone()
+            if parts[i].1 >= SCRIPT_SLOTS { one.face = parts[i].1 }
+            if i > 0 { one.joins = true; one.x = 0.0; one.length = 0.0 }
+            out.push(move one)
+        }
+    }
+    texts = move out
+}
 
 /// Measures the pieces with the window's fonts, and puts them in line.
-pub fn measure_texts(mut texts: Vec<SvgText>, w: ui.Window) needs { ui.WindowHost } {
+pub fn measure_texts(mut texts: Vec<SvgText>, w: ui.Window, scripts: Scripts) needs { ui.WindowHost } {
+    cut_scripts(mut texts, scripts)
     let wide: Vec<f32> = []
     for i in 0..texts.len() {
         // At a size where rounding doesn't show.
@@ -242,12 +267,25 @@ pub fn measure_texts(mut texts: Vec<SvgText>, w: ui.Window) needs { ui.WindowHos
 }
 
 /// Gives every piece its own start, from the pieces' widths. A line of joined pieces is anchored whole.
-pub fn line_up(mut texts: Vec<SvgText>, wide: Vec<f32>) {
+pub fn line_up(mut texts: Vec<SvgText>, natural: Vec<f32>) {
+    let wide = natural.clone()
     let i: u64 = 0
     while i < texts.len() {
         let end = i + 1
         while end < texts.len() && texts[end].joins { end += 1 }
         let all: f32 = 0.0
+        // Pieces of several faces can't be spaced out to a length, but they mustn't be longer.
+        if texts[i].length > 0.0 && end > i + 1 && texts[i + 1].face != texts[i].face {
+            let sum: f32 = 0.0
+            for k in i..end { sum += wide[k] + (if k > i { texts[k].x } else { 0.0 }) }
+            let by = if sum > texts[i].length { texts[i].length / sum } else { 1.0 }
+            for k in i..end {
+                wide[k] = wide[k] * by
+                texts[k].size = texts[k].size * by
+                texts[k].rise = texts[k].rise * by
+                texts[k].tall = texts[k].tall * by
+            }
+        }
         for k in i..end {
             texts[k].w = wide[k]
             let gaps = letters(texts[k].text)

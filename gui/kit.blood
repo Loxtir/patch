@@ -2,9 +2,12 @@
 namespace patch_gui
 
 /// The pictures a frame would like to show. A screen asks for one as it draws; what isn't loaded
-/// yet is fetched afterwards, so only pictures that were on screen are ever fetched.
+/// yet is fetched afterwards, so only pictures that were on screen are ever fetched. The fonts for
+/// other scripts come from here too: like pictures, a window has only those that were found.
 pub service Pictures {
     fn find(url: str) -> Option<Picture>
+    /// The face for a character of a script, in the look of `face`: see `Scripts.face`.
+    fn face(script: Script, c: u32, face: u8) -> u8
 }
 
 /// `w` and `h` are its own size on a page. The rest is the text of an SVG, and the part of the
@@ -41,22 +44,174 @@ pub fn icon_in(mut v: ui.View<Do>, i: Icon, size: f32, color: ui.Color, hover: u
 }
 
 pub fn say(mut v: ui.View<Do>, s: str, font: ui.Font, color: ui.Color) needs { Pictures, Targets } {
-    let st = v.style(ui.Style { font, color: .Some(color) })
-    let parts = emoji_parts(s)
-    if parts.len() > 1 || parts[0].1 { mixed(mut v, "say $s", parts, font, st, .Hug); return }
-    v.label_styled(s, st)
+    let look = ui.Style { font, color: .Some(color) }
+    let parts = parts_of(s, font, Lean.of(s))
+    if !is_one(parts, font) { mixed(mut v, "say $s", parts, look, .Hug); return }
+    v.label_styled(s, v.style(look))
+}
+
+/// A part of a line: an emoji, or text in one face.
+pub struct Part { pub text: str, pub emoji: bool, pub face: u8 }
+
+/// What a line is made of. Most are one part, which is the whole of it.
+pub fn parts_of(s: str, font: ui.Font, lean: Lean) -> Vec<Part> needs { Pictures } {
+    let out: Vec<Part> = []
+    for p in emoji_parts(s) {
+        if p.1 { out.push(Part { text: p.0.clone(), emoji: true, face: font.face }); continue }
+        for x in face_spans(p.0, font.face, lean, { script, c, face => Pictures.face(script, c, face) }) { out.push(Part { text: x.0.clone(), emoji: false, face: x.1 }) }
+    }
+    out
+}
+
+/// Whether a line is only text, and in its own font.
+pub fn is_one(parts: Vec<Part>, font: ui.Font) -> bool { parts.len() == 1 && !parts[0].emoji && parts[0].face == font.face }
+
+/// The width of a line of text that may be in several scripts.
+pub fn wide(mut v: ui.View<Do>, s: str, font: ui.Font) -> f32 needs { Pictures } {
+    if !has_script(s) { return v.measure_text(s, font) }
+    let n: f32 = 0.0
+    for p in face_spans(s, font.face, Lean.of(s), { script, c, face => Pictures.face(script, c, face) }) { n += v.measure_text(p.0, ui.Font { face: p.1, ..font }) }
+    n
+}
+
+/// One font for text that can't be cut, as in a field: the first other script's, which mostly has
+/// Latin letters too.
+pub fn whole_font(s: str, font: ui.Font) -> ui.Font needs { Pictures } {
+    if !has_script(s) { return font }
+    for p in face_spans(s, font.face, Lean.of(s), { script, c, face => Pictures.face(script, c, face) }) { if p.1 != font.face { return ui.Font { face: p.1, ..font } } }
+    font
 }
 
 /// One line of text and emoji.
-priv fn mixed(mut v: ui.View<Do>, key: str, parts: Vec<(str, bool)>, font: ui.Font, ink: ui.StyleId, w: ui.Sizing) needs { Pictures, Targets } {
+priv fn mixed(mut v: ui.View<Do>, key: str, parts: Vec<Part>, look: ui.Style, w: ui.Sizing) needs { Pictures, Targets } {
     let st = v.style(ui.Style { clip_children: true })
+    let font = look.font
     let side = std.f32.round(font.size_pt * 1.2)
-    v.row(key, ui.Box { w, h: .Fixed(line_box(font)), align: .Center, style: st }) { mut v =>
+    let has_emoji = false
+    let faces: u64 = 0
+    for p in parts { if p.emoji { has_emoji = true } else if p.face != font.face { faces += 1 } }
+    // The last text takes what room is left, so that it ends in an ellipsis where that isn't enough.
+    let fills = faces > 0 && !(w is .Hug) && !parts[parts.len() - 1].emoji
+    // Letters of several fonts stand on one baseline. Pictures have none.
+    v.row(key, ui.Box { w, h: .Fixed(line_box(font)), align: if faces > 0 && !has_emoji { .Baseline } else { .Center }, style: st }) { mut v =>
         for i in 0..parts.len() {
-            if !parts[i].1 { v.text_box("t$i", parts[i].0, .Hug, .Fixed(line_box(font)), ink); continue }
-            v.row("e$i", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
-                if Pictures.find("$EMOJI${parts[i].0}") is .Some(p) { v.image("p", ui.Size { w: side, h: side }, p.id); v.describe_image(parts[i].0) }
+            if !parts[i].emoji {
+                let ink = v.style(ui.Style { font: ui.Font { face: parts[i].face, ..font }, ..look })
+                v.text_box("t$i", parts[i].text, if fills && i + 1 == parts.len() { .Fill } else { .Hug }, .Fixed(line_box(font)), ink)
+                continue
             }
+            v.row("e$i", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+                if Pictures.find("$EMOJI${parts[i].text}") is .Some(p) { v.image("p", ui.Size { w: side, h: side }, p.id); v.describe_image(parts[i].text) }
+            }
+        }
+    }
+}
+
+/// Puts a part at the end of a line, in the one before it when they look the same.
+priv fn add_part(mut line: Vec<Part>, move p: Part) {
+    let n = line.len()
+    if n > 0 && !p.emoji && !line[n - 1].emoji && line[n - 1].face == p.face { line[n - 1].text.push(p.text) } else { line.push(move p) }
+}
+
+/// Cuts a word into what stays on one line: an emoji, or what `line_units` keeps together, whatever
+/// fonts it is in. Punctuation stays with an emoji too.
+priv fn units_of(parts: Vec<Part>) -> Vec<Vec<Part>> {
+    let out: Vec<Vec<Part>> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let n = out.len()
+        if parts[i].emoji {
+            if n > 0 && !out[n - 1][out[n - 1].len() - 1].emoji && ends_open(out[n - 1][out[n - 1].len() - 1].text) { out[n - 1].push(parts[i].clone()) } else { out.push([parts[i].clone()]) }
+            i += 1
+            continue
+        }
+        let run: Vec<(str, u8)> = []
+        while i < parts.len() && !parts[i].emoji { run.push((parts[i].text.clone(), parts[i].face)); i += 1 }
+        let units = line_units(run)
+        for k in 0..units.len() {
+            let unit = [Part { text: x.0.clone(), emoji: false, face: x.1 } for x in units[k]]
+            if unit.len() == 0 { continue }
+            if k == 0 && n > 0 && !leading_closers(unit[0].text).is_empty() { for p in unit { out[n - 1].push(p.clone()) } } else { out.push(move unit) }
+        }
+    }
+    out
+}
+
+/// How much of a text that is too long for its line goes on it: whole letters, and none that leaves
+/// punctuation to start the next line. Punctuation goes on a line that has begun even where it doesn't
+/// fit, and so does the first letter of a new line.
+priv fn cut_at(p: Part, begun: bool, measure: Part -> f32 from { measure }, room: f32) -> u64 {
+    let s = p.text
+    let fits: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        at = std.text.next_grapheme(s, at)
+        if measure(Part { text: s[0..at].clone(), ..p.clone() }) > room { break }
+        if leading_closers(s[at..s.len()].clone()).is_empty() { fits = at }
+    }
+    if begun { return std.num.max(fits, leading_closers(s).len()) }
+    if fits > 0 { return fits }
+    let one = std.text.next_grapheme(s, 0)
+    one + leading_closers(s[one..s.len()].clone()).len()
+}
+
+/// Fills lines `w` wide with text in several scripts: `measure` says how wide a part is. Spaces stay
+/// as many as they are, but for those where a line ends.
+pub fn fill_lines(s: str, parts: str -> Vec<Part> from { parts }, measure: Part -> f32 from { measure }, face: u8, w: f32) -> Vec<Vec<Part>> {
+    let out: Vec<Vec<Part>> = []
+    for para in s.replace("\r", "").split("\n") {
+        let line: Vec<Part> = []
+        let used: f32 = 0.0
+        let spaces = ""
+        let words = para.split(" ")
+        for i in 0..words.len() {
+            if i > 0 { spaces.push(" ") }
+            if words[i].is_empty() { continue }
+            let units = units_of(parts(words[i]))
+            for k in 0..units.len() {
+                let n: f32 = 0.0
+                for p in units[k] { n += measure(p) }
+                let is_over = used + n > w
+                if k == 0 && !spaces.is_empty() {
+                    // Spaces are in the font of the words on both sides, or else in the text's own.
+                    let ends = if line.len() > 0 { line[line.len() - 1].face } else { face }
+                    let gap = Part { text: std.mem.take(mut spaces), emoji: false, face: if ends == units[k][0].face { ends } else { face } }
+                    let gap_w = measure(gap)
+                    is_over = used + gap_w + n > w
+                    if !is_over { add_part(mut line, move gap); used += gap_w }
+                }
+                if is_over && line.len() > 0 { out.push(move std.mem.take(mut line)); used = 0.0 }
+                for p in units[k] {
+                    let rest = p.clone()
+                    // Thai, for one, has no spaces: cut it where it fits.
+                    while used + measure(rest) > w && !rest.emoji {
+                        let fits = cut_at(rest, line.len() > 0, measure, w - used)
+                        if fits >= rest.text.len() { break }
+                        if fits > 0 { add_part(mut line, Part { text: rest.text[0..fits].clone(), ..rest.clone() }) }
+                        out.push(move std.mem.take(mut line))
+                        used = 0.0
+                        rest.text = rest.text[fits..rest.text.len()].clone()
+                    }
+                    used += measure(rest)
+                    add_part(mut line, move rest)
+                }
+            }
+        }
+        out.push(move line)
+    }
+    out
+}
+
+/// Text in several scripts that wraps, `w` wide, on lines `lead` tall. The toolkit wraps text in one
+/// font only, and only at spaces.
+pub fn wrapped(mut v: ui.View<Do>, key: str, s: str, look: ui.Style, w: f32, lead: f32) needs { Pictures, Targets } {
+    let font = look.font
+    let lean = Lean.of(s)
+    let side = std.f32.round(font.size_pt * 1.2)
+    let lines = fill_lines(s, { word => parts_of(word, font, lean) }, { p => if p.emoji { side } else { v.measure_text(p.text, ui.Font { face: p.face, ..font }) } }, font.face, w)
+    v.col(key, ui.Box { w: .Fixed(w) }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { h: .Fixed(lead), align: .Center }) { mut v => if lines[i].len() > 0 { mixed(mut v, "t", lines[i], look, .Hug) } }
         }
     }
 }
@@ -64,17 +219,21 @@ priv fn mixed(mut v: ui.View<Do>, key: str, parts: Vec<(str, bool)>, font: ui.Fo
 /// Text that wraps, `w` wide.
 pub fn prose_in(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.Color, w: f32) needs { Pictures, Targets } {
     let parts = emoji_parts(s)
-    if parts.len() == 1 && !parts[0].1 { prose(mut v, key, s, font, color); return }
+    if has_script(s) || parts.len() == 1 && !parts[0].1 { prose(mut v, key, s, font, color, w); return }
     // Text and pictures can't share a box that wraps, so the lines are filled here.
     let side = font.size_pt * 1.2
     v.col(key, ui.Box { w: .Fixed(w) }) { mut v =>
         let line = ""
         let used: f32 = 0.0
+        // Spaces that the text starts with stay, and those where a line ends don't.
+        let starts = true
+        let is_first = true
         for word in s.split(" ") {
+            if starts && !is_first && word.is_empty() { continue }
             let n: f32 = 0.0
             for p in emoji_parts(" $word") { n += if p.1 { side } else { v.measure_text(p.0, font) } }
-            if used + n > w && !line.is_empty() { prose_line(mut v, line, font, color); line = ""; used = 0.0 }
-            line = if line.is_empty() { word.clone() } else { "$line $word" }
+            if used + n > w && !line.is_empty() { prose_line(mut v, line, font, color); line = ""; used = 0.0; starts = true; is_first = false; if word.is_empty() { continue } }
+            if starts { line = word.clone(); starts = false } else { line = "$line $word" }
             used += n
         }
         prose_line(mut v, line, font, color)
@@ -85,30 +244,64 @@ priv fn prose_line(mut v: ui.View<Do>, s: str, font: ui.Font, color: ui.Color) n
     v.row("line $s", ui.Box { h: .Fixed(std.f32.round(font.size_pt * 1.5)), align: .Center }) { mut v => say(mut v, s, font, color) }
 }
 
-/// Text that wraps to the width it is given, on GitHub's 1.5 line.
-pub fn prose(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.Color) needs { Pictures, Targets } {
-    let f = ui.Font { line_height: font.size_pt * 1.5, trim_line_height: false, ..font }
+/// Text that wraps to the width it is given, on GitHub's 1.5 line. Other scripts than Latin need that
+/// width, `w`, to be drawn in more than one font.
+pub fn prose(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.Color, w: f32 = 0.0) needs { Pictures, Targets } {
+    if w > 0.0 && has_script(s) { wrapped(mut v, key, s, ui.Style { font, color: .Some(color) }, w, std.f32.round(font.size_pt * 1.5)); return }
+    let f = ui.Font { line_height: font.size_pt * 1.5, trim_line_height: false, ..whole_font(s, font) }
     let st = v.style(ui.Style { font: f, color: .Some(color) })
     v.text_box(key, s, .Fill, .Hug, st)
 }
 
 /// One line that ends in an ellipsis when it doesn't fit.
 pub fn line(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.Color, w: ui.Sizing) needs { Pictures, Targets } {
-    let st = v.style(ui.Style { font, color: .Some(color) })
-    let parts = emoji_parts(s)
-    if parts.len() > 1 || parts[0].1 { mixed(mut v, key, parts, font, st, w); return }
-    v.text_box(key, s, w, .Fixed(line_box(font)), st)
+    line_in(mut v, key, s, ui.Style { font, color: .Some(color) }, w)
+}
+
+/// The same in any look.
+pub fn line_in(mut v: ui.View<Do>, key: str, s: str, look: ui.Style, w: ui.Sizing) needs { Pictures, Targets } {
+    let parts = parts_of(s, look.font, Lean.of(s))
+    if is_one(parts, look.font) { v.text_box(key, s, w, .Fixed(line_box(look.font)), v.style(look)) } else { mixed(mut v, key, parts, look, w) }
+}
+
+/// Text that takes the size it needs, in any look.
+pub fn words_in(mut v: ui.View<Do>, key: str, s: str, look: ui.Style) needs { Pictures, Targets } {
+    let parts = parts_of(s, look.font, Lean.of(s))
+    if !has_script(s) || is_one(parts, look.font) { v.text(key, s, v.style(look)) } else { mixed(mut v, key, parts, look, .Hug) }
+}
+
+/// Paints one line of text in a box, in as many fonts as it needs.
+pub fn paint_words(mut v: ui.View<Do>, s: str, at: ui.Rect, color: ui.Color, font: ui.Font) needs { Pictures } {
+    if !has_script(s) { let _ = v.paint_text(s, ui.PaintText { at, color, font }); return }
+    let x = at.x
+    for p in face_spans(s, font.face, Lean.of(s), { script, c, face => Pictures.face(script, c, face) }) {
+        let f = ui.Font { face: p.1, ..font }
+        let n = v.measure_text(p.0, f)
+        let room = at.x + at.w - x
+        if room <= 0.0 { return }
+        let _ = v.paint_text(p.0, ui.PaintText { at: ui.Rect { x, y: at.y, w: std.num.min(n + 4.0, room), h: at.h }, color, font: f })
+        x += n
+    }
+}
+
+/// Paints a part of a line of code from a column on, every column `adv` wide.
+pub fn paint_grid(mut v: ui.View<Do>, s: str, x: f32, y: f32, h: f32, adv: f32, color: ui.Color, font: ui.Font, lean: Lean) needs { Pictures } {
+    for g in grid_parts(face_spans(s, font.face, lean, { script, c, face => Pictures.face(script, c, face) }), font.face) {
+        let f = ui.Font { face: g.face, ..font }
+        let (dx, size) = in_cells(g, v.measure_text(g.text, f), adv, f)
+        // The box may be too low for what some scripts have above and below, and is as wide as it needs.
+        let tall = std.num.max(h, word_box(ui.Font { size_pt: size, ..f }))
+        let _ = v.paint_text(g.text, ui.PaintText { at: ui.Rect { x: x + g.col.to_f32() * adv + dx, y: y + (h - tall) / 2.0, w: (g.cells + 2).to_f32() * adv, h: tall }, color, font: ui.Font { size_pt: size, ..f } })
+    }
 }
 
 pub fn line_box(f: ui.Font) -> f32 { std.f32.round(f.size_pt * 1.43) }
 
 /// A line that is a link.
 pub fn link(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.Color, hover: ui.Color, w: ui.Sizing, move to: Link) needs { Pictures, Targets } {
-    let parts = emoji_parts(s)
-    let has_emoji = parts.len() > 1 || parts[0].1
     // Pieces light up together, when the pointer is on any of them.
-    let st = v.style(ui.Style { font, color: .Some(color), hover_color: .Some(hover), inherit_hover: has_emoji })
-    if has_emoji { mixed(mut v, key, parts, font, st, w) } else { v.text_box(key, s, w, .Fixed(line_box(font)), st) }
+    let is_cut = !is_one(parts_of(s, font, Lean.of(s)), font)
+    line_in(mut v, key, s, ui.Style { font, color: .Some(color), hover_color: .Some(hover), inherit_hover: is_cut }, w)
     on_link(mut v, move to)
 }
 
@@ -118,17 +311,17 @@ pub fn code_title(mut v: ui.View<Do>, l: Look, key: str, title: str, font: ui.Fo
     let parts = title.split("`")
     if parts.len() < 3 || parts.len() % 2 == 0 { return false }
     let small = mono(std.f32.round(font.size_pt * 0.85))
-    let wide: f32 = 0.0
-    for i in 0..parts.len() { wide += if i % 2 == 1 { v.measure_text(parts[i], small) + 14.0 } else { v.measure_text(parts[i], font) + 2.0 } }
-    if wide > room { return false }
+    let sum: f32 = 0.0
+    for i in 0..parts.len() { sum += if i % 2 == 1 { wide(mut v, parts[i], small) + 14.0 } else { wide(mut v, parts[i], font) + 2.0 } }
+    if sum > room { return false }
     v.row(key, ui.Box { w: .Hug, h: .Fixed(std.f32.round(font.size_pt * 1.4)), align: .Center }) { mut v =>
-        let ink = v.style(ui.Style { font, color: .Some(l.fg), hover_color: .Some(hover), inherit_hover: true })
-        let code = v.style(ui.Style { font: small, color: .Some(l.fg), hover_color: .Some(hover), inherit_hover: true })
+        let ink = ui.Style { font, color: .Some(l.fg), hover_color: .Some(hover), inherit_hover: true }
+        let code = ui.Style { font: small, ..ink }
         let box = v.style(ui.Style { bg: .Some(l.code), radius: 6.0 })
         for i in 0..parts.len() {
             if parts[i].is_empty() { continue }
-            if i % 2 == 0 { v.text("t$i", parts[i], ink); continue }
-            v.row("c$i", ui.Box { w: .Hug, h: .Fixed(std.f32.round(small.size_pt * 1.55)), align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: box }) { mut v => v.text("t", parts[i], code) }
+            if i % 2 == 0 { words_in(mut v, "t$i", parts[i], ink); continue }
+            v.row("c$i", ui.Box { w: .Hug, h: .Fixed(std.f32.round(small.size_pt * 1.55)), align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: box }) { mut v => words_in(mut v, "t", parts[i], code) }
         }
     }
     if move to is .Some(x) { on_link(mut v, move x) }

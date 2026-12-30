@@ -1,0 +1,760 @@
+/// Fonts for the world's scripts on Linux. macOS and Windows find a font for every character by
+/// themselves; on Linux the window has one spare font, without Chinese, Japanese, Korean, Devanagari,
+/// Thai and many more. So Fontconfig is asked once which fonts are installed, the best for each script
+/// gets a face of its own, and text is cut where its script changes.
+namespace patch_gui
+
+@derive(Copy, Eq, Show)
+pub enum Script {
+    /// Everything the window's own fonts have.
+    Latin
+    HanSc, HanTc, Japanese, Korean
+    Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam, Sinhala, Thai, Lao, Tibetan, Myanmar, Khmer
+    Georgian, Armenian, Ethiopic, Arabic, Hebrew
+}
+
+/// Every script that can have a font, with its name in fonts' names and letters that such a font has
+/// to have.
+priv struct Wish { script: Script, name: str, letters: [u32; 3] }
+
+priv const WISHES: [Wish; 24] = [
+    Wish { script: .HanSc, name: "cjk sc", letters: [0x4E2D, 0x8FD9, 0x3002] },
+    Wish { script: .HanTc, name: "cjk tc", letters: [0x4E2D, 0x9019, 0x3002] },
+    Wish { script: .Japanese, name: "cjk jp", letters: [0x3042, 0x30A2, 0x65E5] },
+    Wish { script: .Korean, name: "cjk kr", letters: [0xAC00, 0xD55C, 0xB2E4] },
+    Wish { script: .Devanagari, name: "devanagari", letters: [0x0915, 0x0939, 0x094D] },
+    Wish { script: .Bengali, name: "bengali", letters: [0x0995, 0x09B9, 0x09CD] },
+    Wish { script: .Gurmukhi, name: "gurmukhi", letters: [0x0A15, 0x0A39, 0x0A4D] },
+    Wish { script: .Gujarati, name: "gujarati", letters: [0x0A95, 0x0AB9, 0x0ACD] },
+    Wish { script: .Oriya, name: "oriya", letters: [0x0B15, 0x0B39, 0x0B4D] },
+    Wish { script: .Tamil, name: "tamil", letters: [0x0B95, 0x0BB9, 0x0BCD] },
+    Wish { script: .Telugu, name: "telugu", letters: [0x0C15, 0x0C39, 0x0C4D] },
+    Wish { script: .Kannada, name: "kannada", letters: [0x0C95, 0x0CB9, 0x0CCD] },
+    Wish { script: .Malayalam, name: "malayalam", letters: [0x0D15, 0x0D39, 0x0D4D] },
+    Wish { script: .Sinhala, name: "sinhala", letters: [0x0D9A, 0x0DC4, 0x0DCA] },
+    Wish { script: .Thai, name: "thai", letters: [0x0E01, 0x0E32, 0x0E48] },
+    Wish { script: .Lao, name: "lao", letters: [0x0E81, 0x0EB2, 0x0EC8] },
+    Wish { script: .Tibetan, name: "tibetan", letters: [0x0F40, 0x0F56, 0x0F0B] },
+    Wish { script: .Myanmar, name: "myanmar", letters: [0x1000, 0x101E, 0x1039] },
+    Wish { script: .Khmer, name: "khmer", letters: [0x1780, 0x17A0, 0x17D2] },
+    Wish { script: .Georgian, name: "georgian", letters: [0x10D0, 0x10D8, 0x10F0] },
+    Wish { script: .Armenian, name: "armenian", letters: [0x0531, 0x0561, 0x0586] },
+    Wish { script: .Ethiopic, name: "ethiopic", letters: [0x1200, 0x1208, 0x1260] },
+    Wish { script: .Arabic, name: "arabic", letters: [0x0627, 0x0628, 0x064A] },
+    Wish { script: .Hebrew, name: "hebrew", letters: [0x05D0, 0x05DC, 0x05EA] },
+]
+
+/// What one character says about the script it is in.
+@derive(Copy, Eq)
+priv enum Kind {
+    Plain
+    /// Belongs to the character before it.
+    Mark
+    /// The two full stops that India's scripts share.
+    Danda
+    Han, Kana, Hangul
+    /// Punctuation and signs that Chinese, Japanese and Korean share.
+    Shared
+    Of { script: Script }
+}
+
+priv fn kind_of(c: u32) -> Kind {
+    if c < 0x0300 { return .Plain }
+    if c < 0x0370 { return .Mark }
+    if c < 0x0530 { return .Plain }
+    if c < 0x1200 {
+        if c < 0x0590 { return .Of { script: .Armenian } }
+        if c < 0x0600 { return .Of { script: .Hebrew } }
+        if c < 0x0700 || c >= 0x0750 && c < 0x0780 || c >= 0x0870 && c < 0x0900 { return .Of { script: .Arabic } }
+        if c < 0x0900 { return .Plain }
+        if c == 0x0964 || c == 0x0965 { return .Danda }
+        if c >= 0x1000 {
+            if c < 0x10A0 { return .Of { script: .Myanmar } }
+            return if c < 0x1100 { .Of { script: .Georgian } } else { .Hangul }
+        }
+        if c >= 0x0F00 { return .Of { script: .Tibetan } }
+        return .Of { script: if c < 0x0980 { .Devanagari } else if c < 0x0A00 { .Bengali } else if c < 0x0A80 { .Gurmukhi } else if c < 0x0B00 { .Gujarati }
+            else if c < 0x0B80 { .Oriya } else if c < 0x0C00 { .Tamil } else if c < 0x0C80 { .Telugu } else if c < 0x0D00 { .Kannada } else if c < 0x0D80 { .Malayalam } else if c < 0x0E00 { .Sinhala }
+            else if c < 0x0E80 { .Thai } else { .Lao } }
+    }
+    if c < 0x2E80 {
+        if c < 0x13A0 { return .Of { script: .Ethiopic } }
+        if c >= 0x1780 && c < 0x1800 || c >= 0x19E0 && c < 0x1A00 { return .Of { script: .Khmer } }
+        if c >= 0x1C90 && c < 0x1CC0 || c >= 0x2D00 && c < 0x2D30 { return .Of { script: .Georgian } }
+        if c >= 0x2D80 && c < 0x2DE0 { return .Of { script: .Ethiopic } }
+        // Joiners and direction marks are never seen by themselves.
+        if c >= 0x200B && c <= 0x200F || c >= 0x1CD0 && c < 0x1D00 || c >= 0x20D0 && c < 0x2100 { return .Mark }
+        return .Plain
+    }
+    if c < 0x3400 {
+        if c < 0x3000 { return .Han }
+        // Repeated and closed Han, and the numbers on a line.
+        if c >= 0x3005 && c <= 0x3007 || c >= 0x3021 && c <= 0x3029 || c == 0x303B { return .Han }
+        if c < 0x3040 { return .Shared }
+        // Chinese writes the middle dot in names too.
+        if c == 0x30FB { return .Shared }
+        if c < 0x3100 || c >= 0x31F0 && c < 0x3200 { return .Kana }
+        if c >= 0x3130 && c < 0x3190 { return .Hangul }
+        return if c < 0x3200 { .Han } else { .Shared }
+    }
+    if c < 0xA000 { return if c >= 0x4DC0 && c < 0x4E00 { .Plain } else { .Han } }
+    if c >= 0xA8E0 && c < 0xA900 { return .Of { script: .Devanagari } }
+    if c >= 0xA960 && c < 0xA980 || c >= 0xAC00 && c < 0xD800 { return .Hangul }
+    if c >= 0xA9E0 && c < 0xAA00 || c >= 0xAA60 && c < 0xAA80 { return .Of { script: .Myanmar } }
+    if c >= 0xAB00 && c < 0xAB30 { return .Of { script: .Ethiopic } }
+    if c < 0xF900 { return .Plain }
+    if c < 0xFB00 { return .Han }
+    if c < 0x10000 {
+        if c >= 0xFB13 && c < 0xFB18 { return .Of { script: .Armenian } }
+        if c >= 0xFB1D && c < 0xFB50 { return .Of { script: .Hebrew } }
+        if c >= 0xFB50 && c < 0xFE00 || c >= 0xFE70 && c < 0xFEFF { return .Of { script: .Arabic } }
+        if c >= 0xFE00 && c < 0xFE10 || c >= 0xFE20 && c < 0xFE30 { return .Mark }
+        if c >= 0xFE10 && c < 0xFE20 || c >= 0xFE30 && c < 0xFE70 { return .Shared }
+        if c >= 0xFF66 && c <= 0xFF9F && c != 0xFF70 { return .Kana }
+        if c >= 0xFFA0 && c <= 0xFFDC { return .Hangul }
+        return if c > 0xFF00 && c < 0xFFF0 { .Shared } else { .Plain }
+    }
+    if c >= 0x1B000 && c < 0x1B170 { return .Kana }
+    if c >= 0x20000 && c < 0x33480 { return .Han }
+    if c >= 0xE0100 && c < 0xE01F0 { .Mark } else { .Plain }
+}
+
+priv fn is_east(k: Kind) -> bool { k is .Han | .Kana | .Hangul | .Shared }
+
+/// Whether some of a text may need another font. Never elsewhere than on Linux.
+pub fn has_script(s: str) -> bool {
+    if !(std.os.target() is .Linux) { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        // Below U+0500 the window's own fonts do.
+        if s.byte(i) < 0xD4 { i += 1; continue }
+        let (c, n) = char_at(s, i)
+        if !(kind_of(c) is .Plain | .Mark) { return true }
+        i += n
+    }
+    false
+}
+
+/// What a whole text says about which Han characters it writes. China, Taiwan and Japan draw many of
+/// the same characters differently.
+@derive(Copy, Eq, Show)
+pub struct Lean { pub kana: u32 = 0, pub simple: u32 = 0, pub full: u32 = 0 }
+
+pub fn Lean.of(s: str) -> Lean {
+    let l = Lean {}
+    if has_script(s) { l.read(s, 0, s.len()) }
+    l
+}
+
+/// The same for a text that says nothing itself.
+pub fn Lean.or(l: Lean, wider: Lean) -> Lean { if l == (Lean {}) { wider } else { l } }
+
+pub fn Lean.and(a: Lean, b: Lean) -> Lean { Lean { kana: a.kana + b.kana, simple: a.simple + b.simple, full: a.full + b.full } }
+
+priv fn Lean.read(mut l: Lean, s: str, from: u64, to: u64) {
+    let i = from
+    while i < to {
+        if s.byte(i) < 0xE2 { i += 1; continue }
+        let (c, n) = char_at(s, i)
+        match kind_of(c) {
+            .Kana => l.kana += 1
+            .Han => { if is_simplified(c) { l.simple += 1 } else if is_traditional(c) { l.full += 1 } }
+            _ => {}
+        }
+        i += n
+    }
+}
+
+/// Cuts text where its script changes. What lies between two words of one script, and marks, stay
+/// with it. `lean` is about the text that this is a part of.
+pub fn script_spans(s: str, lean: Lean) -> Vec<(str, Script)> {
+    let out: Vec<(str, Script)> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    // What the span that is being read is written in, and whether it has Korean letters.
+    let now = Kind.Plain
+    let hangul = false
+    while i < s.len() {
+        let (c, n) = char_at(s, i)
+        let k = kind_of(c)
+        let stays = k == .Mark || k == .Danda && now is .Of { .. } || (if is_east(now) { is_east(k) } else { k == now })
+        if !stays && c == ' ' && (now is .Of { .. } || now == .Hangul) {
+            // A space stays when the next word goes on in the script. Right-to-left words would trade
+            // places without it.
+            let end = i
+            while end < s.len() && s.byte(end) == ' ' { end += 1 }
+            if end < s.len() && kind_of(char_at(s, end).0) == now { i = end; continue }
+        }
+        if !stays {
+            if i > from { out.push((s[from..i].clone(), script_in(s, from, i, now, hangul, lean))) }
+            from = i
+            hangul = false
+        }
+        if k != .Mark && !(k == .Danda && stays) { now = k }
+        if k == .Hangul { hangul = true }
+        i += n
+    }
+    if i > from { out.push((s[from..i].clone(), script_in(s, from, i, now, hangul, lean))) }
+    out
+}
+
+priv fn script_in(s: str, from: u64, to: u64, k: Kind, hangul: bool, lean: Lean) -> Script {
+    if k is .Of { script } { return script }
+    // By itself, after a link or a bracket, it says nothing about which of them it is in.
+    if k == .Danda { return .Devanagari }
+    if !is_east(k) { return .Latin }
+    let own = Lean {}
+    own.read(s, from, to)
+    if own.kana > 0 { return .Japanese }
+    if hangul { return .Korean }
+    if own.simple > own.full { return .HanSc }
+    if lean.kana > lean.simple { return .Japanese }
+    if own.full > 0 || lean.full > lean.simple { .HanTc } else { .HanSc }
+}
+
+/// The same with the face that draws each part. `pick` finds it for a character.
+pub fn face_spans(s: str, face: u8, lean: Lean, pick: (Script, u32, u8) -> u8 from { pick }) -> Vec<(str, u8)> {
+    if !has_script(s) { return [(s.clone(), face)] }
+    let out: Vec<(str, u8)> = []
+    for span in script_spans(s, lean) {
+        let t = span.0
+        let from: u64 = 0
+        let i: u64 = 0
+        let now = face
+        while i < t.len() {
+            let (c, n) = char_at(t, i)
+            let next = if span.1 == .Latin { face } else if kind_of(c) == .Danda {
+                let own = pick(span.1, c, face)
+                if own == face { pick(.Devanagari, c, face) } else { own }
+            } else if i > 0 && (c == ' ' || is_mark(c)) { now } else { pick(span.1, c, face) }
+            if next != now && i > from { add_span(mut out, t[from..i].clone(), now); from = i }
+            now = next
+            i += n
+        }
+        add_span(mut out, t[from..i].clone(), now)
+    }
+    if out.len() == 0 { out.push((s.clone(), face)) }
+    out
+}
+
+priv fn add_span(mut out: Vec<(str, u8)>, s: str, face: u8) {
+    if s.is_empty() { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].1 == face { out[n - 1] = ("${out[n - 1].0}$s", face) } else { out.push((s.clone(), face)) }
+}
+
+// Where lines break.
+
+/// Marks that are drawn on the character before them. Kana has some of its own: ゙ ゚ ﾞ ﾟ
+priv fn is_mark(c: u32) -> bool { kind_of(c) == .Mark && c != 0x200B || c >= 0x302A && c <= 0x302F || c == 0x3099 || c == 0x309A || c == 0xFF9E || c == 0xFF9F }
+
+/// Characters that a line doesn't start with.
+priv fn is_closer(c: u32) -> bool {
+    match c {
+        '!' | ')' | ',' | '.' | ':' | ';' | '?' | ']' | '}' | '%' => true
+        // । ॥
+        0x0964 | 0x0965 => true
+        // ’ ” … › » · 、。々〉》」』】〕〗〙〛〜〞〟
+        0x2019 | 0x201D | 0x2026 | 0x203A | 0xBB | 0xB7 | 0x3001 | 0x3002 | 0x3005 | 0x3009 | 0x300B | 0x300D | 0x300F | 0x3011 | 0x3015 | 0x3017 | 0x3019 | 0x301B | 0x301C | 0x301E | 0x301F => true
+        // Small kana, and the marks that lengthen or repeat the one before: ぁぃぅぇぉっゃゅょゎ
+        0x3041 | 0x3043 | 0x3045 | 0x3047 | 0x3049 | 0x3063 | 0x3083 | 0x3085 | 0x3087 | 0x308E | 0x309D | 0x309E => true
+        // ァィゥェォッャュョヮヵヶ・ーヽヾ
+        0x30A1 | 0x30A3 | 0x30A5 | 0x30A7 | 0x30A9 | 0x30C3 | 0x30E3 | 0x30E5 | 0x30E7 | 0x30EE | 0x30F5 | 0x30F6 | 0x30FB | 0x30FC | 0x30FD | 0x30FE => true
+        // ！）％，．：；？］｝～｠｡｣､･ｰ
+        0xFF01 | 0xFF09 | 0xFF05 | 0xFF0C | 0xFF0E | 0xFF1A | 0xFF1B | 0xFF1F | 0xFF3D | 0xFF5D | 0xFF5E | 0xFF60 | 0xFF61 | 0xFF63 | 0xFF64 | 0xFF65 | 0xFF70 => true
+        _ => false
+    }
+}
+
+/// Characters that a line doesn't end with.
+priv fn is_opener(c: u32) -> bool {
+    match c {
+        '(' | '[' | '{' => true
+        // ‘ “ ‹ « 〈《「『【〔〖〘〚〝（［｛｟｢
+        0x2018 | 0x201C | 0x2039 | 0xAB | 0x3008 | 0x300A | 0x300C | 0x300E | 0x3010 | 0x3014 | 0x3016 | 0x3018 | 0x301A | 0x301D | 0xFF08 | 0xFF3B | 0xFF5B | 0xFF5F | 0xFF62 => true
+        _ => false
+    }
+}
+
+/// Whether a line can break between two characters without a space. Between Chinese or Japanese
+/// characters it can; Korean has spaces.
+priv fn can_break(a: u32, b: u32) -> bool {
+    // The space that has no width.
+    if a == 0x200B { return true }
+    if is_mark(b) || is_closer(b) || is_opener(a) { return false }
+    // Two that say so, and spaces that hold on to both sides.
+    for c in [a, b] { if c == 0x2060 || c == 0xFEFF || c == 0xA0 || c == 0x202F { return false } }
+    // Tibetan's mark between syllables.
+    if a == 0x0F0B { return true }
+    let k = kind_of(b)
+    let j = kind_of(a)
+    j is .Han | .Kana | .Shared || k is .Han | .Kana | .Shared
+}
+
+/// Cuts a word into what has to stay on one line. Every such unit is the parts it is drawn in.
+pub fn line_units(parts: Vec<(str, u8)>) -> Vec<Vec<(str, u8)>> {
+    let out: Vec<Vec<(str, u8)>> = [[]]
+    let last: u32 = 0
+    for p in parts {
+        let from: u64 = 0
+        let i: u64 = 0
+        // Where the next whole letter starts. Inside one no line ends.
+        let edge: u64 = 0
+        while i < p.0.len() {
+            let (c, n) = char_at(p.0, i)
+            let whole = i == edge
+            if whole { edge = std.text.next_grapheme(p.0, i) }
+            if whole && last != 0 && can_break(last, c) {
+                let at = out.len() - 1
+                if i > from { out[at].push((p.0[from..i].clone(), p.1)) }
+                from = i
+                out.push([])
+            }
+            // A mark leaves the character it is on in charge.
+            if !is_mark(c) { last = c }
+            i += n
+        }
+        let at = out.len() - 1
+        if i > from { out[at].push((p.0[from..i].clone(), p.1)) }
+    }
+    out
+}
+
+/// The punctuation and marks that a text starts with and that belong on the line of whatever is before it.
+pub fn leading_closers(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, n) = char_at(s, i)
+        if !is_closer(c) && !is_mark(c) { break }
+        i += n
+    }
+    s[0..i].clone()
+}
+
+/// Whether a text ends with a bracket that opens.
+pub fn ends_open(s: str) -> bool {
+    let i: u64 = 0
+    let last: u32 = 0
+    while i < s.len() { let (c, n) = char_at(s, i); last = c; i += n }
+    is_opener(last)
+}
+
+/// A part of a line of code in its columns. Chinese, Japanese and Korean characters each keep the
+/// middle of their two columns, as the font for them is narrower than that.
+pub struct GridPart { pub text: str, pub face: u8, pub col: u64, pub cells: u64, pub single: bool }
+
+pub fn grid_parts(spans: Vec<(str, u8)>, face: u8) -> Vec<GridPart> {
+    let out: Vec<GridPart> = []
+    let col: u64 = 0
+    for p in spans {
+        let i: u64 = 0
+        let from: u64 = 0
+        let start = col
+        while i < p.0.len() {
+            let next = std.text.next_grapheme(p.0, i)
+            let n = patch.cells(p.0[i..next].clone())
+            if p.1 != face && n == 2 && is_east(kind_of(char_at(p.0, i).0)) {
+                if i > from { out.push(GridPart { text: p.0[from..i].clone(), face: p.1, col: start, cells: col - start, single: false }) }
+                out.push(GridPart { text: p.0[i..next].clone(), face: p.1, col, cells: n, single: true })
+                from = next
+                start = col + n
+            }
+            col += n
+            i = next
+        }
+        if i > from { out.push(GridPart { text: p.0[from..i].clone(), face: p.1, col: start, cells: col - start, single: false }) }
+    }
+    out
+}
+
+// Finding fonts.
+
+/// One font of the system, as Fontconfig knows it.
+pub struct FoundFont {
+    pub family: str
+    /// In Fontconfig's numbers: 80 is regular and 200 bold. A variable font has two.
+    pub weight: (u32, u32)
+    pub is_mono: bool
+    pub is_upright: bool
+    pub file: str
+    pub index: u64
+    /// The characters it has, as pairs of the first and last of each run, in order.
+    pub has: Vec<(u32, u32)>
+}
+
+/// Has to be what `read_fonts` reads. Of a family's names the first is the one in English.
+priv const FC_FORMAT: str = "%{family[0]}\\t%{weight}\\t%{spacing}\\t%{slant}\\t%{index}\\t%{file}\\t%{color}\\t%{scalable}\\t%{charset}\\n"
+
+/// The most of it that is read: ten times what 600 fonts need.
+priv const FC_BYTES: u64 = 8 * 1024 * 1024
+
+/// The longest family or path that the window takes, and one more.
+priv const SPEC_CAP: u64 = 1024
+
+/// What Fontconfig may take. It is some 30 ms, but the first time ever it reads every font.
+priv const FC_NS: u64 = 2_000_000_000
+
+/// Reads what `fc-list` prints. A line that isn't as it should be is left out, and so is one without
+/// its end, where the output was cut. Fonts that the window can't draw are left out too: it draws
+/// outlines in one colour, and takes a name with a slash for a file.
+pub fn read_fonts(src: str) -> Vec<FoundFont> {
+    let out: Vec<FoundFont> = []
+    let rows = src.split("\n")
+    for i in 1..rows.len() {
+        let f = rows[i - 1].split("\t")
+        if f.len() != 9 || f[0].is_empty() || f[0].len() >= SPEC_CAP || f[0].contains("/") || f[0].contains("\0") { continue }
+        if f[6] == "True" || f[7] == "False" { continue }
+        let .Some(weight) = weight_of(f[1]) else { continue }
+        let has = charset_of(f[8])
+        if has.len() == 0 { continue }
+        let low = std.text.ascii_lower_str(f[0])
+        out.push(FoundFont {
+            family: f[0].clone(), weight, is_mono: (std.num.parse_u64(f[2]) ?? 0) >= 90 || low.contains("mono"), is_upright: (std.num.parse_u64(f[3]) ?? 0) == 0,
+            file: f[5].clone(), index: std.num.parse_u64(f[4]) ?? 0, has,
+        })
+    }
+    out
+}
+
+/// `80`, or `[0 205]` for a variable font.
+priv fn weight_of(s: str) -> Option<(u32, u32)> {
+    if !s.starts_with("[") {
+        let .Some(n) = one_weight(s) else { return .None }
+        return .Some((n, n))
+    }
+    let ends = s.replace("[", "").replace("]", "").split(" ")
+    if ends.len() != 2 { return .None }
+    let .Some(lo) = one_weight(ends[0]) else { return .None }
+    let .Some(hi) = one_weight(ends[1]) else { return .None }
+    if lo <= hi { .Some((lo, hi)) } else { .None }
+}
+
+/// Fontconfig's weights end at 215. Whatever is far from that, or no number, isn't one.
+priv fn one_weight(s: str) -> Option<u32> {
+    let n = std.num.parse_f64(s) catch { _ => return .None }
+    if n >= 0.0 && n <= 1000.0 { .Some(n.to_u32()) } else { .None }
+}
+
+/// `20-7e a0 4e00-9fff`, in hexadecimal. Nothing where any of it is wrong.
+priv fn charset_of(s: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let b = std.bytes.of_str(s)
+    let lo: u32 = 0
+    let n: u32 = 0
+    let digits: u64 = 0
+    let is_run = false
+    for i in 0..=b.len() {
+        let c: u8 = if i < b.len() { b[i] } else { ' ' }
+        if c == '-' && digits > 0 && !is_run { lo = n; n = 0; digits = 0; is_run = true; continue }
+        if c == ' ' {
+            if digits == 0 && is_run || is_run && lo > n || n > 0x10FFFF { return [] }
+            if digits > 0 { out.push((if is_run { lo } else { n }, n)) }
+            n = 0
+            digits = 0
+            is_run = false
+            continue
+        }
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return [] }
+        digits += 1
+        if digits > 6 { return [] }
+        n = n * 16 + d.to_u32()
+    }
+    out
+}
+
+priv fn has_char(runs: Vec<(u32, u32)>, c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < runs[mid].0 { hi = mid } else if c > runs[mid].1 { lo = mid + 1 } else { return true }
+    }
+    false
+}
+
+/// How well a font suits a script that it has the letters of. The interface is in sans-serif letters.
+priv fn score(f: FoundFont, w: Wish, mono: bool) -> i64 {
+    let low = " ${std.text.ascii_lower_str(f.family)} "
+    let n: i64 = 0
+    for x in ["serif", " ming", " song", "mincho", "myeongjo", "batang", "fangsong", "gungsuh", " kai", "fallback", "dejavu"] { if low.contains(x) { n -= 40; break } }
+    for x in ["looped", "nastaliq", "rashi", "kufi", "display", "siyaq", "symbols", "nushu", "unifont", "last resort", "handwrit", " ui "] { if low.contains(x) { n -= 50; break } }
+    if low.contains(" sans ") { n += 10 }
+    if low.contains("noto sans") { n += 5 }
+    if low.contains(w.name) { n += 30 }
+    let tags: Vec<(Script, str)> = [
+        (.HanSc, " sc "), (.HanSc, " cn "), (.HanSc, " gb"), (.HanSc, "hans "), (.HanSc, "wenquanyi"), (.HanSc, "yahei"), (.HanTc, " tc "), (.HanTc, " tw "), (.HanTc, " hk "), (.HanTc, "hant "), (.HanTc, "jhenghei"),
+        (.Japanese, " jp "), (.Japanese, "ipa"), (.Japanese, "takao"), (.Japanese, "vl "), (.Korean, " kr "), (.Korean, "nanum"), (.Korean, "malgun"), (.Korean, "undotum"),
+    ]
+    if w.script is .HanSc | .HanTc | .Japanese | .Korean { for t in tags { if low.contains(t.1) { n += if t.0 == w.script { 25 } else { -15 }; break } } }
+    if f.is_mono != mono { n -= 60 }
+    n
+}
+
+/// A font that has been given a face.
+pub struct ScriptFace {
+    pub slot: u8
+    /// The family, or its file where Fontconfig would refuse the name.
+    pub spec: str
+    /// The window's number for the weight: 0 regular, 1 medium, 2 semibold, 3 bold.
+    pub weight: u8
+    /// The font's own weight.
+    pub real: u32
+    pub family: str
+    pub has: Vec<(u32, u32)>
+}
+
+/// How letters can look: the window's four weights, and code.
+priv const LOOKS: u64 = 5
+priv const MONO_LOOK: u64 = 4
+/// Fontconfig's numbers for them.
+priv const LOOK_WEIGHTS: [u32; 5] = [80, 100, 180, 200, 80]
+
+/// The faces for scripts, from right after the icons'. Without any, everything is drawn as before.
+pub struct Scripts {
+    pub faces: Vec<ScriptFace> = []
+    /// For each script the faces of its looks: their place in `faces` and one more, or 0.
+    priv picks: Vec<u8> = []
+}
+
+pub fn Scripts.none() -> Scripts { Scripts {} }
+
+/// The first slot, and how many there are.
+pub const SCRIPT_SLOTS: u8 = ICONS + 1
+priv const MOST_FACES: u64 = 239
+
+/// Chooses a font for every script that has one.
+pub fn Scripts.from(fonts: Vec<FoundFont>) -> Scripts {
+    let s = Scripts {}
+    for w in WISHES {
+        let plain = best_family(fonts, w, false)
+        let code = best_family(fonts, w, true)
+        for look in 0..LOOKS {
+            let family = if look == MONO_LOOK { code.clone() } else { plain.clone() }
+            s.picks.push(if family.is_empty() { 0 } else { s.add(fonts, w, family, LOOK_WEIGHTS[look]) })
+        }
+    }
+    s
+}
+
+priv fn suits(f: FoundFont, w: Wish) -> bool {
+    if !f.is_upright { return false }
+    for c in w.letters { if !has_char(f.has, c) { return false } }
+    true
+}
+
+/// The family that suits a script best, or nothing. The list has no order of its own, so of equals it
+/// is the first by name.
+priv fn best_family(fonts: Vec<FoundFont>, w: Wish, mono: bool) -> str {
+    let best = ""
+    let most: i64 = 0
+    for f in fonts {
+        if !suits(f, w) || !f.can_open() { continue }
+        let n = score(f, w, mono)
+        if best.is_empty() || n > most || n == most && f.family < best { best = f.family.clone(); most = n }
+    }
+    best
+}
+
+/// A font that is all weights in one opens by its file, and only the first in it.
+priv fn FoundFont.can_open(f: FoundFont) -> bool { f.weight.0 == f.weight.1 || f.index == 0 && f.file.starts_with("/") && f.file.len() < SPEC_CAP }
+
+/// Gives the family's weight nearest to `want` a face, or finds the one it has. Answers its place and one more.
+priv fn Scripts.add(mut s: Scripts, fonts: Vec<FoundFont>, w: Wish, family: str, want: u32) -> u8 {
+    let at = fonts.len()
+    let off: u32 = 0
+    for i in 0..fonts.len() {
+        let f = fonts[i]
+        if f.family != family || !suits(f, w) || !f.can_open() { continue }
+        let d = if want < f.weight.0 { f.weight.0 - want } else if want > f.weight.1 { want - f.weight.1 } else { 0 }
+        // One weight by itself goes before all in one, which has to be opened as it is.
+        if f.weight.0 != f.weight.1 { d += 1000 }
+        if at == fonts.len() || d < off { at = i; off = d }
+    }
+    if at == fonts.len() { return 0 }
+    let f = fonts[at]
+    let real = f.weight.0
+    for i in 0..s.faces.len() { if s.faces[i].family == family && s.faces[i].real == real { return (i + 1).to_u8() } }
+    if s.faces.len() >= MOST_FACES { return 0 }
+    let is_static = f.weight.0 == f.weight.1
+    s.faces.push(ScriptFace {
+        slot: SCRIPT_SLOTS + s.faces.len().to_u8(), spec: if is_static { family.clone() } else { f.file.clone() },
+        weight: if real <= 90 { 0 } else if real <= 140 { 1 } else if real <= 190 { 2 } else { 3 }, real, family: family.clone(), has: f.has.clone(),
+    })
+    s.faces.len().to_u8()
+}
+
+priv fn look_of(face: u8) -> Option<u64> {
+    match face {
+        ui.FACE_REGULAR | ui.FACE_LIGHT => .Some(0)
+        ui.FACE_MEDIUM => .Some(1)
+        ui.FACE_SEMIBOLD => .Some(2)
+        ui.FACE_BOLD => .Some(3)
+        ui.FACE_MONO | ui.FACE_TABULAR_MONO => .Some(MONO_LOOK)
+        _ => .None
+    }
+}
+
+/// The face for a character of a script, in the look of `face`. `face` itself where no font has it.
+pub fn Scripts.face(s: Scripts, script: Script, c: u32, face: u8) -> u8 {
+    if s.faces.len() == 0 { return face }
+    let .Some(look) = look_of(face) else { return face }
+    if s.pick(script, look, c) is .Some(slot) { return slot }
+    // A font made for one of these has only the Han characters of its own country.
+    if script is .HanSc | .HanTc | .Japanese | .Korean {
+        for other in [Script.HanSc, .HanTc, .Japanese, .Korean] { if s.pick(other, look, c) is .Some(slot) { return slot } }
+    }
+    // Code in a font that isn't made for it is better than a box.
+    if look != MONO_LOOK { return face }
+    let found = s.face(script, c, ui.FACE_REGULAR)
+    if found == ui.FACE_REGULAR { face } else { found }
+}
+
+priv fn Scripts.pick(s: Scripts, script: Script, look: u64, c: u32) -> Option<u8> {
+    for i in 0..WISHES.len() {
+        if WISHES[i].script != script { continue }
+        let at = s.picks[i * LOOKS + look].to_u64()
+        return if at > 0 && has_char(s.faces[at - 1].has, c) { .Some(s.faces[at - 1].slot) } else { .None }
+    }
+    .None
+}
+
+/// Whether a script has a font.
+pub fn Scripts.knows(s: Scripts, script: Script) -> bool {
+    for i in 0..WISHES.len() { if WISHES[i].script == script && s.picks.len() > 0 { return s.picks[i * LOOKS] > 0 } }
+    false
+}
+
+/// Asks Fontconfig what is installed: one short program. Without it, or elsewhere than on Linux, there
+/// are no faces.
+pub fn find_scripts() -> Scripts needs { std.sys.Process } {
+    if !(std.os.target() is .Linux) { return Scripts.none() }
+    let cmd = std.sys.command("fc-list")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, FC_FORMAT)
+    cmd.timeout_ns = FC_NS
+    let out = std.sys.run_bytes(cmd, FC_BYTES) catch { _ => return Scripts.none() }
+    // With more fonts than that, the ones that were read still do.
+    if !out.truncated && !(out.status is .Code(0)) { return Scripts.none() }
+    Scripts.from(read_fonts(std.text.from_utf8_lossy(out.stdout)))
+}
+
+/// Tells the windows of the faces.
+pub fn Scripts.install(s: Scripts, mut r: ui.app.Runner<ui.app.Main, Do>) needs { ui.WindowHost } {
+    for f in s.faces { r.font(f.slot, f.spec, f.weight) }
+}
+
+/// Common characters that only simplified Chinese writes. Japanese has none of them.
+priv fn is_simplified(c: u32) -> bool {
+    match c {
+        // 业东临为习产亲们众传伤伦侧侨债倾
+        0x4E1A | 0x4E1C | 0x4E34 | 0x4E3A | 0x4E60 | 0x4EA7 | 0x4EB2 | 0x4EEC | 0x4F17 | 0x4F20 | 0x4F24 | 0x4F26 | 0x4FA7 | 0x4FA8 | 0x503A | 0x503E => true
+        // 储兰关兴养兽冈军农冻净减凤击则刚
+        0x50A8 | 0x5170 | 0x5173 | 0x5174 | 0x517B | 0x517D | 0x5188 | 0x519B | 0x519C | 0x51BB | 0x51C0 | 0x51CF | 0x51E4 | 0x51FB | 0x5219 | 0x521A => true
+        // 创删别剂剑剧劝办务动劳势华协单卖
+        0x521B | 0x5220 | 0x522B | 0x5242 | 0x5251 | 0x5267 | 0x529D | 0x529E | 0x52A1 | 0x52A8 | 0x52B3 | 0x52BF | 0x534E | 0x534F | 0x5355 | 0x5356 => true
+        // 卢卫厅历厉压厌县发变吓吗启员响哑
+        0x5362 | 0x536B | 0x5385 | 0x5386 | 0x5389 | 0x538B | 0x538C | 0x53BF | 0x53D1 | 0x53D8 | 0x5413 | 0x5417 | 0x542F | 0x5458 | 0x54CD | 0x54D1 => true
+        // 团园围图圆场块坚坛坝坟坠垄处备够
+        0x56E2 | 0x56ED | 0x56F4 | 0x56FE | 0x5706 | 0x573A | 0x5757 | 0x575A | 0x575B | 0x575D | 0x575F | 0x5760 | 0x5784 | 0x5904 | 0x5907 | 0x591F => true
+        // 头夹夺奋奖妇妈孙实审宪宫宽宾对寻
+        0x5934 | 0x5939 | 0x593A | 0x594B | 0x5956 | 0x5987 | 0x5988 | 0x5B59 | 0x5B9E | 0x5BA1 | 0x5BAA | 0x5BAB | 0x5BBD | 0x5BBE | 0x5BF9 | 0x5BFB => true
+        // 导层岁岛帅师帐带帮库应开归录彻忆
+        0x5BFC | 0x5C42 | 0x5C81 | 0x5C9B | 0x5E05 | 0x5E08 | 0x5E10 | 0x5E26 | 0x5E2E | 0x5E93 | 0x5E94 | 0x5F00 | 0x5F52 | 0x5F55 | 0x5F7B | 0x5FC6 => true
+        // 忧态总恶恼悬惯愤戏战户执扩扫扬抚
+        0x5FE7 | 0x6001 | 0x603B | 0x6076 | 0x607C | 0x60AC | 0x60EF | 0x6124 | 0x620F | 0x6218 | 0x6237 | 0x6267 | 0x6269 | 0x626B | 0x626C | 0x629A => true
+        // 抢护报拟拥拦拨择挤挥损换掳摄摆摇
+        0x62A2 | 0x62A4 | 0x62A5 | 0x62DF | 0x62E5 | 0x62E6 | 0x62E8 | 0x62E9 | 0x6324 | 0x6325 | 0x635F | 0x6362 | 0x63B3 | 0x6444 | 0x6446 | 0x6447 => true
+        // 撑敌斋时旷显晓暂术杀杂权杨枪标栏
+        0x6491 | 0x654C | 0x658B | 0x65F6 | 0x65F7 | 0x663E | 0x6653 | 0x6682 | 0x672F | 0x6740 | 0x6742 | 0x6743 | 0x6768 | 0x67AA | 0x6807 | 0x680F => true
+        // 树样桥检欢毁毕汇汉沟泽浆测济浏浓
+        0x6811 | 0x6837 | 0x6865 | 0x68C0 | 0x6B22 | 0x6BC1 | 0x6BD5 | 0x6C47 | 0x6C49 | 0x6C9F | 0x6CFD | 0x6D46 | 0x6D4B | 0x6D4E | 0x6D4F | 0x6D53 => true
+        // 润涨渐渔滚满灭灵灾炼烁烂热爱牵狱
+        0x6DA6 | 0x6DA8 | 0x6E10 | 0x6E14 | 0x6EDA | 0x6EE1 | 0x706D | 0x7075 | 0x707E | 0x70BC | 0x70C1 | 0x70C2 | 0x70ED | 0x7231 | 0x7275 | 0x72F1 => true
+        // 猎玛环现电疗疯皱盏盐监盘矿码砖祸
+        0x730E | 0x739B | 0x73AF | 0x73B0 | 0x7535 | 0x7597 | 0x75AF | 0x76B1 | 0x76CF | 0x76D0 | 0x76D1 | 0x76D8 | 0x77FF | 0x7801 | 0x7816 | 0x7978 => true
+        // 积稳穷竞笔签简类紧纠红约级纪纯纲
+        0x79EF | 0x7A33 | 0x7A77 | 0x7ADE | 0x7B14 | 0x7B7E | 0x7B80 | 0x7C7B | 0x7D27 | 0x7EA0 | 0x7EA2 | 0x7EA6 | 0x7EA7 | 0x7EAA | 0x7EAF | 0x7EB2 => true
+        // 纳纵纷纸线练组细织终绍经结绘给络
+        0x7EB3 | 0x7EB5 | 0x7EB7 | 0x7EB8 | 0x7EBF | 0x7EC3 | 0x7EC4 | 0x7EC6 | 0x7EC7 | 0x7EC8 | 0x7ECD | 0x7ECF | 0x7ED3 | 0x7ED8 | 0x7ED9 | 0x7EDC => true
+        // 绝统继绩绪续维绿缓编缘缩罗罚翘耸
+        0x7EDD | 0x7EDF | 0x7EE7 | 0x7EE9 | 0x7EEA | 0x7EED | 0x7EF4 | 0x7EFF | 0x7F13 | 0x7F16 | 0x7F18 | 0x7F29 | 0x7F57 | 0x7F5A | 0x7FD8 | 0x8038 => true
+        // 职联聪肃肠肤胶脑脸舰艰艺节苏荣药
+        0x804C | 0x8054 | 0x806A | 0x8083 | 0x80A0 | 0x80A4 | 0x80F6 | 0x8111 | 0x8138 | 0x8230 | 0x8270 | 0x827A | 0x8282 | 0x82CF | 0x8363 | 0x836F => true
+        // 莲获营萨蓝虑虽虾蚀补见观览觉计订
+        0x83B2 | 0x83B7 | 0x8425 | 0x8428 | 0x84DD | 0x8651 | 0x867D | 0x867E | 0x8680 | 0x8865 | 0x89C1 | 0x89C2 | 0x89C8 | 0x89C9 | 0x8BA1 | 0x8BA2 => true
+        // 认讨让讯记讲许论设访证评识诉词译
+        0x8BA4 | 0x8BA8 | 0x8BA9 | 0x8BAF | 0x8BB0 | 0x8BB2 | 0x8BB8 | 0x8BBA | 0x8BBE | 0x8BBF | 0x8BC1 | 0x8BC4 | 0x8BC6 | 0x8BC9 | 0x8BCD | 0x8BD1 => true
+        // 试诗诚话该语误诱说请读课谁调谈谊
+        0x8BD5 | 0x8BD7 | 0x8BDA | 0x8BDD | 0x8BE5 | 0x8BED | 0x8BEF | 0x8BF1 | 0x8BF4 | 0x8BF7 | 0x8BFB | 0x8BFE | 0x8C01 | 0x8C03 | 0x8C08 | 0x8C0A => true
+        // 谋谓谢谨谱贝负财责败货质贩贪购贯
+        0x8C0B | 0x8C13 | 0x8C22 | 0x8C28 | 0x8C31 | 0x8D1D | 0x8D1F | 0x8D22 | 0x8D23 | 0x8D25 | 0x8D27 | 0x8D28 | 0x8D29 | 0x8D2A | 0x8D2D | 0x8D2F => true
+        // 贴贵贷贸费贺资赏赔赖赞赢赵趋跃车
+        0x8D34 | 0x8D35 | 0x8D37 | 0x8D38 | 0x8D39 | 0x8D3A | 0x8D44 | 0x8D4F | 0x8D54 | 0x8D56 | 0x8D5E | 0x8D62 | 0x8D75 | 0x8D8B | 0x8DC3 | 0x8F66 => true
+        // 轨转轮软轰轻载较辅辆辈辑输边达迁
+        0x8F68 | 0x8F6C | 0x8F6E | 0x8F6F | 0x8F70 | 0x8F7B | 0x8F7D | 0x8F83 | 0x8F85 | 0x8F86 | 0x8F88 | 0x8F91 | 0x8F93 | 0x8FB9 | 0x8FBE | 0x8FC1 => true
+        // 过迈运还这进远违连迟选逊递逻遗邓
+        0x8FC7 | 0x8FC8 | 0x8FD0 | 0x8FD8 | 0x8FD9 | 0x8FDB | 0x8FDC | 0x8FDD | 0x8FDE | 0x8FDF | 0x9009 | 0x900A | 0x9012 | 0x903B | 0x9057 | 0x9093 => true
+        // 邮邻郑酱释针钉钟钢钥钱铁铃铜银链
+        0x90AE | 0x90BB | 0x90D1 | 0x9171 | 0x91CA | 0x9488 | 0x9489 | 0x949F | 0x94A2 | 0x94A5 | 0x94B1 | 0x94C1 | 0x94C3 | 0x94DC | 0x94F6 | 0x94FE => true
+        // 销锁错锦键镇镜长门闪闭问闲间闹闻
+        0x9500 | 0x9501 | 0x9519 | 0x9526 | 0x952E | 0x9547 | 0x955C | 0x957F | 0x95E8 | 0x95EA | 0x95ED | 0x95EE | 0x95F2 | 0x95F4 | 0x95F9 | 0x95FB => true
+        // 阅阔队阳阴阵阶际陆陈险隐难雾韩页
+        0x9605 | 0x9614 | 0x961F | 0x9633 | 0x9634 | 0x9635 | 0x9636 | 0x9645 | 0x9646 | 0x9648 | 0x9669 | 0x9690 | 0x96BE | 0x96FE | 0x97E9 | 0x9875 => true
+        // 顶项顺须顾顿预领颇频颗题颜额风飞
+        0x9876 | 0x9879 | 0x987A | 0x987B | 0x987E | 0x987F | 0x9884 | 0x9886 | 0x9887 | 0x9891 | 0x9897 | 0x9898 | 0x989C | 0x989D | 0x98CE | 0x98DE => true
+        // 饥饭饮饰饱饿馆马驱驶驻驾骂骄验骗
+        0x9965 | 0x996D | 0x996E | 0x9970 | 0x9971 | 0x997F | 0x9986 | 0x9A6C | 0x9A71 | 0x9A76 | 0x9A7B | 0x9A7E | 0x9A82 | 0x9A84 | 0x9A8C | 0x9A97 => true
+        // 骤鱼鲁鲜鸟鸡鸣鸭鹅齐齿龄龙
+        0x9AA4 | 0x9C7C | 0x9C81 | 0x9C9C | 0x9E1F | 0x9E21 | 0x9E23 | 0x9E2D | 0x9E45 | 0x9F50 | 0x9F7F | 0x9F84 | 0x9F99 => true
+        _ => false
+    }
+}
+
+/// Common characters that simplified Chinese writes in another way.
+priv fn is_traditional(c: u32) -> bool {
+    match c {
+        // 來個們價創務匯問國圍圖執報壓學實
+        0x4F86 | 0x500B | 0x5011 | 0x50F9 | 0x5275 | 0x52D9 | 0x532F | 0x554F | 0x570B | 0x570D | 0x5716 | 0x57F7 | 0x5831 | 0x58D3 | 0x5B78 | 0x5BE6 => true
+        // 寫將專尋對導層屬島師帶幫庫從徹愛
+        0x5BEB | 0x5C07 | 0x5C08 | 0x5C0B | 0x5C0D | 0x5C0E | 0x5C64 | 0x5C6C | 0x5CF6 | 0x5E2B | 0x5E36 | 0x5E6B | 0x5EAB | 0x5F9E | 0x5FB9 | 0x611B => true
+        // 態應戰戶擇擔據擬擴敗數斷時暫書會
+        0x614B | 0x61C9 | 0x6230 | 0x6236 | 0x64C7 | 0x64D4 | 0x64DA | 0x64EC | 0x64F4 | 0x6557 | 0x6578 | 0x65B7 | 0x6642 | 0x66AB | 0x66F8 | 0x6703 => true
+        // 東條業極榮構樓標樣樹橋機檔檢欄權
+        0x6771 | 0x689D | 0x696D | 0x6975 | 0x69AE | 0x69CB | 0x6A13 | 0x6A19 | 0x6A23 | 0x6A39 | 0x6A4B | 0x6A5F | 0x6A94 | 0x6AA2 | 0x6B04 | 0x6B0A => true
+        // 歐歡歲歸殘殺氣決減測滅滿漢濃濟灣
+        0x6B50 | 0x6B61 | 0x6B72 | 0x6B78 | 0x6B98 | 0x6BBA | 0x6C23 | 0x6C7A | 0x6E1B | 0x6E2C | 0x6EC5 | 0x6EFF | 0x6F22 | 0x6FC3 | 0x6FDF | 0x7063 => true
+        // 為無煉熱燈營爐狀獨獲獻現環畢當療
+        0x70BA | 0x7121 | 0x7149 | 0x71B1 | 0x71C8 | 0x71DF | 0x7210 | 0x72C0 | 0x7368 | 0x7372 | 0x737B | 0x73FE | 0x74B0 | 0x7562 | 0x7576 | 0x7642 => true
+        // 發監盤確碼礦種稱積穩競筆節範築簡
+        0x767C | 0x76E3 | 0x76E4 | 0x78BA | 0x78BC | 0x7926 | 0x7A2E | 0x7A31 | 0x7A4D | 0x7A69 | 0x7AF6 | 0x7B46 | 0x7BC0 | 0x7BC4 | 0x7BC9 | 0x7C21 => true
+        // 簽糧紀約紅納純紙級細紹終組結絕絡
+        0x7C3D | 0x7CE7 | 0x7D00 | 0x7D04 | 0x7D05 | 0x7D0D | 0x7D14 | 0x7D19 | 0x7D1A | 0x7D30 | 0x7D39 | 0x7D42 | 0x7D44 | 0x7D50 | 0x7D55 | 0x7D61 => true
+        // 給統經綠維綱網緊線緣編緩練縮總織
+        0x7D66 | 0x7D71 | 0x7D93 | 0x7DA0 | 0x7DAD | 0x7DB1 | 0x7DB2 | 0x7DCA | 0x7DDA | 0x7DE3 | 0x7DE8 | 0x7DE9 | 0x7DF4 | 0x7E2E | 0x7E3D | 0x7E54 => true
+        // 繪繼續羅習聯聲職腦與舊艦萬蓋薦藍
+        0x7E6A | 0x7E7C | 0x7E8C | 0x7F85 | 0x7FD2 | 0x806F | 0x8072 | 0x8077 | 0x8166 | 0x8207 | 0x820A | 0x8266 | 0x842C | 0x84CB | 0x85A6 | 0x85CD => true
+        // 藝藥蘇處號術補裝見覺覽觀觸訂計訊
+        0x85DD | 0x85E5 | 0x8607 | 0x8655 | 0x865F | 0x8853 | 0x88DC | 0x88DD | 0x898B | 0x89BA | 0x89BD | 0x89C0 | 0x89F8 | 0x8A02 | 0x8A08 | 0x8A0A => true
+        // 討記訪設許訴評詞試詩話該認語誤說
+        0x8A0E | 0x8A18 | 0x8A2A | 0x8A2D | 0x8A31 | 0x8A34 | 0x8A55 | 0x8A5E | 0x8A66 | 0x8A69 | 0x8A71 | 0x8A72 | 0x8A8D | 0x8A9E | 0x8AA4 | 0x8AAA => true
+        // 誰課調談請論講謝證識譯護讀變讓負
+        0x8AB0 | 0x8AB2 | 0x8ABF | 0x8AC7 | 0x8ACB | 0x8AD6 | 0x8B1B | 0x8B1D | 0x8B49 | 0x8B58 | 0x8B6F | 0x8B77 | 0x8B80 | 0x8B8A | 0x8B93 | 0x8CA0 => true
+        // 財貨責貴貸費貿資質購賽車軟較載輔
+        0x8CA1 | 0x8CA8 | 0x8CAC | 0x8CB4 | 0x8CB8 | 0x8CBB | 0x8CBF | 0x8CC7 | 0x8CEA | 0x8CFC | 0x8CFD | 0x8ECA | 0x8EDF | 0x8F03 | 0x8F09 | 0x8F14 => true
+        // 輕輛輪輯輸轉這連進運過達違遞遠適
+        0x8F15 | 0x8F1B | 0x8F2A | 0x8F2F | 0x8F38 | 0x8F49 | 0x9019 | 0x9023 | 0x9032 | 0x904B | 0x904E | 0x9054 | 0x9055 | 0x905E | 0x9060 | 0x9069 => true
+        // 遲遷選遺邁還邊邏郵鄰釋針銀銷鋼錄
+        0x9072 | 0x9077 | 0x9078 | 0x907A | 0x9081 | 0x9084 | 0x908A | 0x908F | 0x90F5 | 0x9130 | 0x91CB | 0x91DD | 0x9280 | 0x92B7 | 0x92FC | 0x9304 => true
+        // 錢錯鍵鎖鎮鏈鏡鐘鐵鑰長門閃閉開間
+        0x9322 | 0x932F | 0x9375 | 0x9396 | 0x93AE | 0x93C8 | 0x93E1 | 0x9418 | 0x9435 | 0x9470 | 0x9577 | 0x9580 | 0x9583 | 0x9589 | 0x958B | 0x9593 => true
+        // 閱關陣陰陳陸陽隊階際隨險隱雜雞離
+        0x95B1 | 0x95DC | 0x9663 | 0x9670 | 0x9673 | 0x9678 | 0x967D | 0x968A | 0x968E | 0x969B | 0x96A8 | 0x96AA | 0x96B1 | 0x96DC | 0x96DE | 0x96E2 => true
+        // 難電靈靜頁頂項順須預領頻題額顏類
+        0x96E3 | 0x96FB | 0x9748 | 0x975C | 0x9801 | 0x9802 | 0x9805 | 0x9806 | 0x9808 | 0x9810 | 0x9818 | 0x983B | 0x984C | 0x984D | 0x984F | 0x985E => true
+        // 顧顯風飛飯飲館馬駛驅驗體魚鳥鳴麥
+        0x9867 | 0x986F | 0x98A8 | 0x98DB | 0x98EF | 0x98F2 | 0x9928 | 0x99AC | 0x99DB | 0x9A45 | 0x9A57 | 0x9AD4 | 0x9B5A | 0x9CE5 | 0x9CF4 | 0x9EA5 => true
+        // 黃點齊齒龍
+        0x9EC3 | 0x9EDE | 0x9F4A | 0x9F52 | 0x9F8D => true
+        _ => false
+    }
+}

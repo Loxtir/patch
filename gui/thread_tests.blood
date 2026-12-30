@@ -5,6 +5,7 @@ const NOW: i64 = 1_800_000_000
 /// No picture has loaded.
 layer NoPictures: patch_gui.Pictures {
     fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
 }
 
 fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }

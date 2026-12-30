@@ -73,8 +73,7 @@ priv fn run_row(l: Look, repo: patch.RepoId, i: u64, r: patch.Run, wide: bool, m
             v.col("b", ui.Box { w: .Fixed(180.0) }) { mut v =>
                 let st = v.style(ui.Style { bg: .Some(l.accent_tint), radius: 6.0, clip_children: true })
                 v.row("branch", ui.Box { w: .Hug, max_w: 180.0, h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
-                    let ink = v.style(ui.Style { font: mono(12.0), color: .Some(l.accent) })
-                    v.text_box("n", r.branch, .Hug, .Fixed(17.0), ink)
+                    line_in(mut v, "n", r.branch, ui.Style { font: mono(12.0), color: .Some(l.accent) }, .Hug)
                 }
             }
         }
@@ -95,15 +94,15 @@ pub fn run_page(a: App, l: Look, repo: patch.RepoId, id: u64, job: u64, mut v: u
         v.col("title", ui.Box { gap: 4.0 }) { mut v =>
             v.row("back", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
                 icon_in(mut v, .ArrowLeft, 14.0, l.muted, l.accent)
-                let st = v.style(ui.Style { font: regular(12.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true })
-                v.text("w", r.workflow, st)
+                words_in(mut v, "w", r.workflow, ui.Style { font: regular(12.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true })
             }
             on_link(mut v, runs_link(repo, r.workflow_id, r.file, 1))
             v.row("t", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 let (sign, ink) = check_sign(l, r.check)
                 icon(mut v, sign, 20.0, ink)
                 let st = v.style(ui.Style { font: ui.Font { line_height: 28.0, trim_line_height: false, ..bold(20.0) }, color: .Some(l.fg) })
-                v.text_box("n", "${r.title} #${r.number}", .Fill, .Hug, st)
+                let title = "${r.title} #${r.number}"
+                if has_script(title) { wrapped(mut v, "n", title, ui.Style { font: bold(20.0), color: .Some(l.fg) }, a.full() - 220.0, 28.0); v.space() } else { v.text_box("n", title, .Fill, .Hug, st) }
                 button(mut v, l, "again", .Some(.Sync), "Re-run on GitHub", .None, .Plain, .Link { to: .Web { url: "https://github.com/${repo.slug()}/actions/runs/$id" } })
             }
         }
@@ -233,9 +232,9 @@ priv fn annotations(a: App, l: Look, repo: patch.RepoId, jobs: Vec<patch.Job>, m
                 v.row_ix(i, ui.Box { gap: 12.0, align: .Start, pad: ui.Insets.all(16.0) }) { mut v =>
                     icon(mut v, if n.is_error { .XCircleFill } else if n.is_warning { .Alert } else { .Info }, 16.0, if n.is_error { l.danger } else if n.is_warning { l.warn } else { l.muted })
                     v.col("w", ui.Box { gap: 4.0 }) { mut v =>
-                        prose(mut v, "t", if n.title.is_empty() { n.job } else { n.title }, bold(14.0), l.fg)
+                        prose(mut v, "t", if n.title.is_empty() { n.job } else { n.title }, bold(14.0), l.fg, a.log_w() - 62.0)
                         if !n.path.is_empty() && n.path != ".github" { line(mut v, "at", if n.line > 0 { "${n.path}#L${n.line}" } else { n.path }, mono(12.0), l.muted, .Hug) }
-                        prose(mut v, "x", n.text, regular(12.0), l.muted)
+                        prose(mut v, "x", n.text, regular(12.0), l.muted, a.log_w() - 62.0)
                     }
                 }
             }

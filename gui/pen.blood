@@ -28,12 +28,21 @@ pub struct Laid {
 
 /// Text widths, kept: the same words come back in every paragraph.
 pub struct Ruler {
+    /// The faces it measures other scripts in.
+    pub scripts: Scripts
     priv widths: Map<str, f32>
     priv lines: Map<u64, (f32, f32)>
     priv mono: f32
 }
 
-pub fn Ruler.new() -> Ruler { Ruler { widths: Map.new(), lines: Map.new(), mono: 0.0 } }
+pub fn Ruler.new(move scripts: Scripts = Scripts.none()) -> Ruler { Ruler { scripts, widths: Map.new(), lines: Map.new(), mono: 0.0 } }
+
+/// Lets go of what was measured, as at another zoom. The faces stay.
+pub fn Ruler.forget(mut r: Ruler) {
+    r.widths.clear()
+    r.lines.clear()
+    r.mono = 0.0
+}
 
 priv const ROOM: u64 = 60_000
 
@@ -45,6 +54,17 @@ pub fn Ruler.width(mut r: Ruler, w: ui.Window, s: str, f: ui.Font) -> f32 needs 
     let x = w.measure_text(s, f.size_pt, f.face, "")
     r.widths.insert(key, x)
     x
+}
+
+/// The parts that a text is drawn in, one for each face.
+pub fn Ruler.parts(r: Ruler, s: str, f: ui.Font, lean: Lean) -> Vec<(str, u8)> { face_spans(s, f.face, lean, { script, c, face => r.scripts.face(script, c, face) }) }
+
+/// The width of text that may be in several scripts.
+pub fn Ruler.wide(mut r: Ruler, w: ui.Window, s: str, f: ui.Font, lean: Lean) -> f32 needs { ui.WindowHost } {
+    if !has_script(s) { return r.width(w, s, f) }
+    let n: f32 = 0.0
+    for p in r.parts(s, f, lean) { n += r.width(w, p.0, ui.Font { face: p.1, ..f }) }
+    n
 }
 
 /// How far a font reaches above and below its baseline.
@@ -78,11 +98,11 @@ priv struct Pen {
 
 /// How text looks where it is.
 @derive(Copy)
-priv struct Way { size: f32, heavy: bool, ink: Ink, side: patch.Side, pitch: f32 }
+priv struct Way { size: f32, heavy: bool, ink: Ink, side: patch.Side, pitch: f32, lean: Lean }
 
 pub fn lay(d: patch.Doc, width: f32, size: f32, mut r: Ruler, w: ui.Window, facts: Facts) -> Laid needs { ui.WindowHost } {
     let p = Pen {}
-    let way = Way { size, heavy: false, ink: .Fg, side: .Left, pitch: 1.5 }
+    let way = Way { size, heavy: false, ink: .Fg, side: .Left, pitch: 1.5, lean: blocks_lean(d.blocks) }
     let h = blocks(mut p, d.blocks, 0.0, 0.0, width, way, mut r, w, facts)
     Laid { w: width, h, marks: move p.marks, has_images: p.images }
 }
@@ -90,9 +110,32 @@ pub fn lay(d: patch.Doc, width: f32, size: f32, mut r: Ruler, w: ui.Window, fact
 /// One line of inline text, for sentences outside documents.
 pub fn lay_sentence(text: Vec<patch.Inline>, width: f32, size: f32, muted: bool, mut r: Ruler, w: ui.Window, facts: Facts) -> Laid needs { ui.WindowHost } {
     let p = Pen {}
-    let way = Way { size, heavy: false, ink: if muted { .Muted } else { .Fg }, side: .Left, pitch: 1.5 }
+    let way = Way { size, heavy: false, ink: if muted { .Muted } else { .Fg }, side: .Left, pitch: 1.5, lean: Lean {} }
     let h = flow(mut p, text, 0.0, 0.0, width, way, mut r, w, facts)
     Laid { w: width, h, marks: move p.marks, has_images: p.images }
+}
+
+/// What a whole document says about its Han characters, for the parts that are too short to say.
+priv fn blocks_lean(list: Vec<patch.Block>) -> Lean {
+    let l = Lean {}
+    if !(std.os.target() is .Linux) { return l }
+    for b in list {
+        match b {
+            .Heading { text, .. } | .Para { text, .. } => l = l.and(inline_lean(text))
+            .List { items, .. } => { for x in items { l = l.and(blocks_lean(x.blocks)) } }
+            .Quote { blocks: inner } | .Alert { blocks: inner, .. } => l = l.and(blocks_lean(inner))
+            .Table { rows } => { for row in rows { for c in row { l = l.and(inline_lean(c.text)) } } }
+            .Details { summary, blocks: inner } => l = l.and(inline_lean(summary)).and(blocks_lean(inner))
+            .Code { .. } | .Rule => {}
+        }
+    }
+    l
+}
+
+priv fn inline_lean(text: Vec<patch.Inline>) -> Lean {
+    let l = Lean {}
+    for t in text { if t is .Text { text: s, .. } { l = l.and(Lean.of(s)) } }
+    l
 }
 
 /// Lays blocks under each other from `y`; answers their height.
@@ -108,7 +151,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
             .Heading { level, side, text } => {
                 let k: f32 = match level { 1 => 2.0, 2 => 1.5, 3 => 1.25, 4 => 1.0, 5 => 0.875, _ => 0.85 }
                 p.marks.push(.Section { y, slug: slug_of(patch.plain(text)) })
-                let look = Way { size: std.f32.round(way.size * k), heavy: true, ink: if level == 6 { .Muted } else { way.ink }, side, pitch: 1.25 }
+                let look = Way { size: std.f32.round(way.size * k), heavy: true, ink: if level == 6 { .Muted } else { way.ink }, side, pitch: 1.25, lean: way.lean }
                 y += flow(mut p, text, x, y, w, look, mut r, sh, facts)
                 if level <= 2 {
                     y += std.f32.round(way.size * k * 0.3)
@@ -117,7 +160,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 }
             }
             .Para { side, text } => y += flow(mut p, text, x, y, w, Way { side, ..way }, mut r, sh, facts)
-            .Code { lines } => y += code_block(mut p, lines, x, y, w, way.size, mut r, sh)
+            .Code { lines } => y += code_block(mut p, lines, x, y, w, way.size, way.lean, mut r, sh)
             .List { ordered, start, items } => {
                 y += list_block(mut p, ordered, start, items, x, y, w, way, mut r, sh, facts)
             }
@@ -212,7 +255,7 @@ priv fn list_block(mut p: Pen, ordered: bool, start: u64, items: Vec<patch.Item>
 }
 
 /// Code in a tinted box. A line too long for the box goes on below, as there is no scrolling sideways.
-priv fn code_block(mut p: Pen, lines: Vec<patch.CodeLine>, x: f32, y0: f32, w: f32, size: f32, mut r: Ruler, sh: ui.Window) -> f32 needs { ui.WindowHost } {
+priv fn code_block(mut p: Pen, lines: Vec<patch.CodeLine>, x: f32, y0: f32, w: f32, size: f32, lean: Lean, mut r: Ruler, sh: ui.Window) -> f32 needs { ui.WindowHost } {
     let font = mono(std.f32.round(size * 0.85))
     let adv = r.width(sh, "0000000000", font) / 10.0
     let row = std.f32.round(font.size_pt * 1.45)
@@ -221,7 +264,7 @@ priv fn code_block(mut p: Pen, lines: Vec<patch.CodeLine>, x: f32, y0: f32, w: f
     let y = y0 + 16.0
     for l in lines {
         let n = patch.rows_for(l.text, cols)
-        code_line(mut p, l, x + 16.0, y, adv, row, cols, font)
+        code_line(mut p, l, x + 16.0, y, adv, row, cols, font, lean, mut r, sh)
         y += row * n.to_f32()
     }
     let h = y + 16.0 - y0
@@ -234,20 +277,45 @@ pub fn columns(w: f32, adv: f32) -> u64 {
     (w / adv).to_u64()
 }
 
-priv fn code_line(mut p: Pen, l: patch.CodeLine, x: f32, y: f32, adv: f32, row: f32, cols: u64, font: ui.Font) {
+priv fn code_line(mut p: Pen, l: patch.CodeLine, x: f32, y: f32, adv: f32, row: f32, cols: u64, font: ui.Font, lean: Lean, mut r: Ruler, sh: ui.Window) needs { ui.WindowHost } {
+    let own = Lean.of(l.text).or(lean)
     patch.each_run(l.text, l.tones, cols, { (col: u64, line: u64, s: str, tone: syntax.Tone) -> () =>
+        if has_script(s) {
+            for g in grid_parts(r.parts(s, font, own), font.face) {
+                let f = ui.Font { face: g.face, ..font }
+                let (dx, size) = in_cells(g, r.width(sh, g.text, f), adv, f)
+                p.marks.push(.Words {
+                    x: x + (col + g.col).to_f32() * adv + dx, y: y + line.to_f32() * row + (font.size_pt * 1.5 - word_box(ui.Font { size_pt: size, ..f })) / 2.0, w: (g.cells + 1).to_f32() * adv,
+                    text: g.text.clone(), font: ui.Font { size_pt: size, ..f }, ink: .Tone { tone },
+                })
+            }
+            return
+        }
         p.marks.push(.Words {
             x: x + col.to_f32() * adv, y: y + line.to_f32() * row, w: (patch.cells(s) + 1).to_f32() * adv, text: s.clone(), font, ink: .Tone { tone },
         })
     })
 }
 
+/// Where in its columns a part of a line of code starts, and its size: a font that isn't made for code
+/// is drawn smaller where it would run into what comes next.
+pub fn in_cells(g: GridPart, wide: f32, adv: f32, f: ui.Font) -> (f32, f32) {
+    let room = g.cells.to_f32() * adv
+    if wide > room && wide > 0.0 { return (0.0, f.size_pt * room / wide) }
+    (if g.single { (room - wide) / 2.0 } else { 0.0 }, f.size_pt)
+}
+
+/// How tall the box of a line of words is. Some scripts reach further up and down than Latin letters.
+/// From 2.2 times its size on, the window would wrap it.
+pub fn word_box(f: ui.Font) -> f32 { f.size_pt * (if f.face >= SCRIPT_SLOTS { 2.1 } else { 1.5 }) }
+
 /// A line of text being filled.
 priv struct Line { words: Vec<Bit> = [], w: f32 = 0.0, tall: f32 = 0.0 }
 
 /// Something on a line, `x` from the line's start.
 priv enum Bit {
-    Text { x: f32, w: f32, text: str, font: ui.Font, marks: u8, link: str }
+    /// `joins` when it goes on from the one before, which only has another face.
+    Text { x: f32, w: f32, text: str, font: ui.Font, marks: u8, link: str, joins: bool }
     Picture { x: f32, w: f32, h: f32, url: str, alt: str, link: str }
     Tag { x: f32, w: f32, name: str, color: u32 }
 }
@@ -266,8 +334,10 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
     let row = std.f32.round(way.size * way.pitch)
     let base = font_for(way, 0)
     let (up, down) = r.reach(sh, base)
-    for t in emoji_inlines(text, way.size) {
-        match t {
+    let all = emoji_inlines(text, way.size)
+    let lean = inline_lean(all).or(way.lean)
+    for i in 0..all.len() {
+        match all[i] {
             .Break => {
                 y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh)
             }
@@ -277,16 +347,62 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
                 let pad: f32 = if marks & (patch.CODE | patch.KBD) != 0 { 5.0 } else { 0.0 }
                 let at: u64 = 0
                 let opened = false
+                // Punctuation right after this text stays on its line.
+                let tail: f32 = if i + 1 < all.len() { closers_w(s, all[i + 1], way, lean, mut r, sh) } else { 0.0 }
                 line.w += pad
                 while at < s.len() {
                     let spaces = at
                     while spaces < s.len() && s.byte(spaces) == ' ' { spaces += 1 }
                     let end = spaces
                     while end < s.len() && s.byte(end) != ' ' { end += 1 }
+                    // Punctuation right after other scripts never starts a line, even one without room for it.
+                    let clings = false
+                    if at == 0 && spaces == 0 && i > 0 && line.words.len() > 0 && all[i - 1] is .Text { text: before, .. } {
+                        let first = leading_closers(s)
+                        if !first.is_empty() && (has_script(before) || has_script(first)) { clings = true; end = first.len() }
+                    }
                     let word = s[spaces..end].clone()
                     let gap: f32 = if spaces > at && (line.words.len() > 0 || opened) { r.width(sh, "0 0", font) - r.width(sh, "00", font) } else { 0.0 }
+                    let after: f32 = if end == s.len() { tail } else { 0.0 }
+                    if has_script(word) {
+                        let units = line_units(r.parts(word, font, lean))
+                        for k in 0..units.len() {
+                            let faces = [ui.Font { face: x.1, ..font } for x in units[k]]
+                            let wide: Vec<f32> = []
+                            let all_w: f32 = 0.0
+                            for j in 0..faces.len() { wide.push(r.width(sh, units[k][j].0, faces[j])); all_w += wide[j] }
+                            if k > 0 { gap = 0.0 } else if gap > 0.0 && faces.len() > 0 && line.ends_in(faces[0].face) { gap = r.width(sh, "0 0", faces[0]) - r.width(sh, "00", faces[0]) }
+                            if line.w + gap + all_w + pad + (if k + 1 == units.len() { after } else { 0.0 }) > w && line.words.len() > 0 && !clings {
+                                y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh)
+                                line.w = pad
+                                gap = 0.0
+                            }
+                            for j in 0..faces.len() {
+                                let rest = units[k][j].0.clone()
+                                let rest_w = wide[j]
+                                // Thai, for one, has no spaces: cut where it fits, between whole letters.
+                                while line.w + gap + rest_w + pad > w {
+                                    // What a line can't start with stays on this one, though it is too much.
+                                    let n = std.num.max(fit(rest, w - pad - line.w - gap, faces[j], mut r, sh), leading_closers(rest).len())
+                                    if n >= rest.len() { break }
+                                    let head = rest[0..n].clone()
+                                    add_word(mut line, head, gap, r.width(sh, head, faces[j]), faces[j], marks, link)
+                                    y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh)
+                                    line.w = pad
+                                    gap = 0.0
+                                    rest = rest[n..rest.len()].clone()
+                                    rest_w = r.width(sh, rest, faces[j])
+                                }
+                                add_word(mut line, rest, gap, rest_w, faces[j], marks, link)
+                                gap = 0.0
+                            }
+                        }
+                        opened = true
+                        at = end
+                        continue
+                    }
                     let ww = r.width(sh, word, font)
-                    if line.w + gap + ww + pad > w && line.words.len() > 0 {
+                    if line.w + gap + ww + pad + after > w && line.words.len() > 0 && !clings {
                         y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh)
                         line.w = pad
                         gap = 0.0
@@ -298,7 +414,7 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
                             let n = fit(rest, w - pad * 2.0 - line.w, font, mut r, sh)
                             let head = rest[0..n].clone()
                             let hw = r.width(sh, head, font)
-                            line.words.push(.Text { x: line.w, w: hw, text: head, font, marks, link: link.clone() })
+                            line.words.push(.Text { x: line.w, w: hw, text: head, font, marks, link: link.clone(), joins: false })
                             line.w += hw
                             rest = rest[n..rest.len()].clone()
                             if !rest.is_empty() {
@@ -331,7 +447,7 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
                 if ih > line.tall { line.tall = ih }
             }
             .Chip { name, color } => {
-                let cw = r.width(sh, name, medium(12.0)) + 16.0
+                let cw = r.wide(sh, name, medium(12.0), lean) + 16.0
                 if line.w + cw > w && line.words.len() > 0 { y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh) }
                 line.words.push(.Tag { x: line.w, w: cw, name: name.clone(), color })
                 line.w += cw
@@ -342,18 +458,39 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
     y - y0
 }
 
+/// The width of the punctuation that the text after `before` starts with, where either is in another
+/// script. Between Latin letters lines break as they always did.
+priv fn closers_w(before: str, t: patch.Inline, way: Way, lean: Lean, mut r: Ruler, sh: ui.Window) -> f32 needs { ui.WindowHost } {
+    let .Text { text, marks, .. } = t else { return 0.0 }
+    let first = leading_closers(text)
+    if !first.is_empty() && (has_script(before) || has_script(first)) { r.wide(sh, first, font_for(way, marks), lean) } else { 0.0 }
+}
+
+/// Whether the last thing on the line is text in this face.
+priv fn Line.ends_in(line: Line, face: u8) -> bool {
+    let n = line.words.len()
+    n > 0 && line.words[n - 1] is .Text { font, .. } && font.face == face
+}
+
 /// Joins a word to the run before it when they look the same, so a line is few pieces.
 priv fn add_word(mut line: Line, word: str, gap: f32, ww: f32, font: ui.Font, marks: u8, link: str) {
     let n = line.words.len()
-    if n > 0 && line.words[n - 1] is .Text { x, w: old, text, marks: m, link: l, font: f } && m == marks && l == link && f.size_pt == font.size_pt
+    let joins = false
+    if n > 0 && line.words[n - 1] is .Text { x, w: old, text, marks: m, link: l, font: f, joins: is_joined } && m == marks && l == link && f.size_pt == font.size_pt
         && std.f32.abs(x + old - line.w) < 0.01 {
+        if f.face != font.face {
+            // One face can't draw both.
+            if word.is_empty() { line.w += gap; return }
+            joins = true
+        } else {
         let joined = if gap > 0.0 { "$text $word" } else { "$text$word" }
         let from = x
-        line.words[n - 1] = .Text { x: from, w: line.w + gap + ww - from, text: joined, font, marks, link: link.clone() }
+        line.words[n - 1] = .Text { x: from, w: line.w + gap + ww - from, text: joined, font, marks, link: link.clone(), joins: is_joined }
         line.w += gap + ww
         return
+        }
     }
-    line.words.push(.Text { x: line.w + gap, w: ww, text: word.clone(), font, marks, link: link.clone() })
+    line.words.push(.Text { x: line.w + gap, w: ww, text: word.clone(), font, marks, link: link.clone(), joins })
     line.w += gap + ww
 }
 
@@ -367,6 +504,16 @@ priv fn fit(s: str, room: f32, font: ui.Font, mut r: Ruler, sh: ui.Window) -> u6
         let mid = s.floor_char_boundary((lo + hi) / 2)
         if mid <= lo { break }
         if w_of(s[0..mid].clone(), font, sh) <= room { lo = mid } else { hi = mid }
+    }
+    if has_script(s) {
+        // Vowels and tones stay on their letter.
+        let whole: u64 = 0
+        while whole < lo {
+            let next = std.text.next_grapheme(s, whole)
+            if next > lo { break }
+            whole = next
+        }
+        return if whole > 0 { whole } else { std.text.next_grapheme(s, 0) }
     }
     if lo > 0 { return lo }
     let one: u64 = 1
@@ -397,24 +544,40 @@ priv fn put_line(mut p: Pen, mut line: Line, x0: f32, y: f32, w: f32, row: f32, 
     let x = x0 + (match way.side { .Left => 0.0, .Center => (w - used) / 2.0, .Right => w - used })
     // Everything on the line stands on one baseline.
     let ground = y + tall - (row - up - down) / 2.0 - down
+    // Where each text's own parts end, as a box, a line under it and a link are around all of them.
+    let ends = Vec.filled<f32>(words.len(), 0.0)
+    let k = words.len()
+    while k > 0 {
+        k -= 1
+        if words[k] is .Text { x: bx, w: bw, .. } { ends[k] = if k + 1 < words.len() && words[k + 1] is .Text { joins: true, .. } { ends[k + 1] } else { bx + bw } }
+    }
+    let at: u64 = 0
     for b in move words {
+        let end = ends[at]
+        at += 1
         match move b {
-            .Text { x: bx, w: bw, text, font, marks, link } => {
-                let (a, d) = r.reach(sh, font)
+            .Text { x: bx, w: part_w, text, font, marks, link, joins } => {
+                let look = font_for(way, marks)
+                let (a, d) = r.reach(sh, if font.face >= SCRIPT_SLOTS { look } else { font })
+                let bw = end - bx
                 let ink: Ink = if !link.is_empty() { .Accent } else { way.ink }
-                if marks & patch.CODE != 0 {
+                if marks & patch.CODE != 0 && !joins {
                     p.marks.push(.Slab { x: x + bx - 5.0, y: ground - a - 1.0, w: bw + 10.0, h: a + d + 3.0, fill: .Code, edge: .Clear, radius: 6.0 })
                 }
-                if marks & patch.KBD != 0 {
+                if marks & patch.KBD != 0 && !joins {
                     p.marks.push(.Slab { x: x + bx - 5.0, y: ground - a - 2.0, w: bw + 10.0, h: a + d + 4.0, fill: .Subtle, edge: .Border, radius: 6.0 })
                 }
-                if !link.is_empty() {
+                if !link.is_empty() && !joins {
                     if marks & (patch.CODE | patch.KBD) == 0 { p.marks.push(.Slab { x: x + bx, y: ground + 2.0, w: bw, h: 1.0, fill: .Accent, edge: .Clear, radius: 0.0 }) }
                     p.marks.push(.Link { x: x + bx, y: ground - a, w: bw, h: a + d, to: link })
                 }
-                if marks & patch.STRIKE != 0 { p.marks.push(.Slab { x: x + bx, y: ground - a * 0.32, w: bw, h: 1.0, fill: ink, edge: .Clear, radius: 0.0 }) }
+                if marks & patch.STRIKE != 0 && !joins { p.marks.push(.Slab { x: x + bx, y: ground - a * 0.32, w: bw, h: 1.0, fill: ink, edge: .Clear, radius: 0.0 }) }
                 let lift: f32 = if marks & patch.SMALL != 0 { 4.0 } else { 0.0 }
-                p.marks.push(.Words { x: x + bx, y: ground - a - lift, w: bw + 4.0, text, font, ink })
+                // The window puts a line in the middle of its box, so a face with another reach is moved
+                // to stand on the same ground.
+                let (own_a, own_d) = r.reach(sh, font)
+                let level = ((a - d) - (own_a - own_d) + font.size_pt * 1.5 - word_box(font)) / 2.0
+                p.marks.push(.Words { x: x + bx, y: ground - a - lift + level, w: part_w + 4.0, text, font, ink })
             }
             .Picture { x: bx, w: bw, h: bh, url, alt, link } => {
                 if !link.is_empty() { p.marks.push(.Link { x: x + bx, y: ground - bh + 4.0, w: bw, h: bh, to: link.clone() }) }
@@ -485,13 +648,22 @@ priv fn cell_width(c: patch.Cell, way: Way, mut r: Ruler, sh: ui.Window, facts: 
     let full: f32 = 0.0
     let best: f32 = 0.0
     let word: f32 = 0.0
+    let lean = inline_lean(c.text).or(way.lean)
     for t in emoji_inlines(c.text, way.size) {
         match t {
             .Text { text, marks, .. } => {
                 let font = font_for(Way { heavy: c.head, ..way }, marks)
                 let pad: f32 = if marks & (patch.CODE | patch.KBD) != 0 { 10.0 } else { 0.0 }
-                full += r.width(sh, text, font) + pad + 1.0
+                full += r.wide(sh, text, font, lean) + pad + 1.0
                 for part in text.split(" ") {
+                    if has_script(part) {
+                        for u in line_units(r.parts(part, font, lean)) {
+                            let one = pad + 1.0
+                            for x in u { one += r.width(sh, x.0, ui.Font { face: x.1, ..font }) }
+                            if one > word { word = if one > 260.0 { 260.0 } else { one } }
+                        }
+                        continue
+                    }
                     let one = r.width(sh, part, font) + pad + 1.0
                     if one > word { word = if one > 260.0 { 260.0 } else { one } }
                 }
@@ -502,7 +674,7 @@ priv fn cell_width(c: patch.Cell, way: Way, mut r: Ruler, sh: ui.Window, facts: 
                 full += iw + 4.0
                 if word < 40.0 { word = if iw < 40.0 { iw } else { 40.0 } }
             }
-            .Chip { name, .. } => full += r.width(sh, name, medium(12.0)) + 16.0
+            .Chip { name, .. } => full += r.wide(sh, name, medium(12.0), lean) + 16.0
             .Break => { if full > best { best = full }; full = 0.0 }
         }
     }

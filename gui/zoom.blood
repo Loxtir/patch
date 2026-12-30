@@ -80,9 +80,9 @@ pub fn Zoom.apply(mut z: Zoom, mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App
             if !macos { lw.sh.set_logical_size(want[0].to_u32(), want[1].to_u32()) }
             // No host says so in time for the next frame.
             resize_scene(mut lw, want)
-            ruler = Ruler.new()
+            ruler.forget()
             a.adv = ruler.mono(lw.sh)
-            a.remeasure(lw.sh)
+            a.remeasure(lw.sh, ruler.scripts)
             a.act(.Sized { w: want[0], h: want[1] })
             a.laid.clear()
             a.rows.clear()
@@ -93,13 +93,13 @@ pub fn Zoom.apply(mut z: Zoom, mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App
 }
 
 /// Measures the text of the pictures again.
-priv fn App.remeasure(mut a: App, w: ui.Window) needs { ui.WindowHost } {
+priv fn App.remeasure(mut a: App, w: ui.Window, scripts: Scripts) needs { ui.WindowHost } {
     let old = std.mem.replace(mut a.pictures, Map.new())
     old.for_each { url, p =>
         let next = p.clone()
         if !next.words.is_empty() {
             next.texts = next.words.clone()
-            measure_texts(mut next.texts, w)
+            measure_texts(mut next.texts, w, scripts)
         }
         a.pictures.insert(url.clone(), move next)
     }

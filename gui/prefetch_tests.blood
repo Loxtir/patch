@@ -16,7 +16,10 @@ test "a mode is read as it is kept, and screen-view stands for anything else" {
     assert patch_gui.App.new(home(), true, NOW).prefetch_mode == .Viewport
 }
 
-layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
+layer NoPictures: patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
 
 fn home() -> patch.Page { .Home { search: "" } }
 fn repo(i: u64) -> patch.RepoId { patch.RepoId { owner: "a", name: "r$i" } }

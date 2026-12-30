@@ -15,7 +15,7 @@ priv const EMOJI_FONTS: [str; 5] = [
 pub const EMOJI: str = "emoji:"
 
 /// The character at `i` and how many bytes it takes.
-priv fn char_at(s: str, i: u64) -> (u32, u64) {
+pub fn char_at(s: str, i: u64) -> (u32, u64) {
     let b = s.byte(i).to_u32()
     if b < 0x80 { return (b, 1) }
     let n: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
