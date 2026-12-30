@@ -1,5 +1,4 @@
-/// Where the person is. Both apps move between the same pages, and each page has the address it
-/// has on github.com, so links work both ways.
+/// Where the person is. Each page has the address it has on github.com, so links work both ways.
 namespace patch
 
 @derive(Copy, Eq, Show)

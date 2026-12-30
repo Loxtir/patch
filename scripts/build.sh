@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds both apps for this system and packs them the way the installers unpack them.
+# Builds the app for this system and packs it the way the installers unpack it.
 #
 #   scripts/build.sh 0.1.7 out
 #
@@ -15,7 +15,7 @@ out="$(cd "$out" && pwd)"
 cd "$(dirname "$0")/.."
 
 # The version is compiled in. The files go back to how they were at the end.
-stamped=(core/version.blood gui/package.blood tui/package.blood)
+stamped=(core/version.blood gui/package.blood)
 kept="$(mktemp -d)"
 work="$(mktemp -d)"
 cp --parents "${stamped[@]}" "$kept" 2>/dev/null || for f in "${stamped[@]}"; do mkdir -p "$kept/$(dirname "$f")"; cp "$f" "$kept/$f"; done
@@ -23,14 +23,11 @@ trap 'for f in "${stamped[@]}"; do cp "$kept/$f" "$f"; done; rm -rf "$kept" "$wo
 stamp() { sed "$1" "$2" > "$work/stamp"; cat "$work/stamp" > "$2"; }
 stamp "s/VERSION: str = \"dev\"/VERSION: str = \"$version\"/" core/version.blood
 stamp "s/version: \"0.1.0\"/version: \"$version\"/" gui/package.blood
-stamp "s/version: \"0.1.0\"/version: \"$version\"/" tui/package.blood
 grep -q "\"$version\"" core/version.blood
 
 build() { # target folder [suffix]
   mkdir -p "$2"
-  # One after the other: two first builds at once trip over Blood's lock on macOS.
   blood build patch_gui.main --release ${1:+--target "$1"} -o "$2/patch-gui${3:-}"
-  blood build patch_tui.main --release ${1:+--target "$1"} -o "$2/patch-tui${3:-}"
   rm -f "$2"/*.lock
 }
 
@@ -65,14 +62,13 @@ mac_app() { # folder arch
 PLIST
   plutil -lint -s "$app/Info.plist"
   # Signed for this machine's rules only: a Mac won't start an unsigned program at all.
-  codesign --force --sign - "$1/patch-tui"
   codesign --force --deep --sign - "$1/Patch.app"
 }
 
 case "$(uname -s)" in
   Linux)
     build "" "$work/linux"
-    strip "$work/linux/patch-gui" "$work/linux/patch-tui"
+    strip "$work/linux/patch-gui"
     cp assets/icon.svg "$work/linux/patch.svg"
     cp THIRD-PARTY-NOTICES.md "$work/linux"
     tar -czf "$out/patch-linux-x64.tar.gz" -C "$work/linux" .
@@ -81,9 +77,9 @@ case "$(uname -s)" in
     export MACOSX_DEPLOYMENT_TARGET=15.0
     for arch in arm64 x64; do
       build "macos-$arch" "$work/$arch"
-      strip -x "$work/$arch/patch-gui" "$work/$arch/patch-tui"
+      strip -x "$work/$arch/patch-gui"
       mac_app "$work/$arch"
-      COPYFILE_DISABLE=1 tar -czf "$out/patch-macos-$arch.tar.gz" -C "$work/$arch" Patch.app patch-tui
+      COPYFILE_DISABLE=1 tar -czf "$out/patch-macos-$arch.tar.gz" -C "$work/$arch" Patch.app
     done
     ;;
   MINGW* | MSYS*)

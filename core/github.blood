@@ -1,6 +1,6 @@
 /// Requests to GitHub, and who signs them.
 ///
-/// `GitHub` is the only way the apps reach the network. Each way of signing in is one layer of it:
+/// `GitHub` is the only way the app reaches the network. Each way of signing in is one layer of it:
 /// `GitHub.Cli` uses the GitHub CLI's own sign-in. A token or a browser sign-in would be another
 /// layer and another `SignIn` case, and nothing else would change.
 namespace patch

@@ -1,13 +1,13 @@
-# Checks both apps on every push that touches them. On main, and on branches named preview/…, it
-# also builds them for Linux, macOS and Windows, tries the installers there, makes a release of it
-# and puts the website up again with it. Installed copies on main's website then update themselves.
+# Checks the app on every push that touches it. On main, and on branches named preview/…, it also
+# builds it for Linux, macOS and Windows, tries the installers there, makes a release of it and
+# puts the website up again with it. Installed copies on main's website then update themselves.
 # The version is 0.1.<the number of the run>, so this file has to keep its name.
 name: Apps
 
 on:
   push:
     branches: ["**"]
-    paths: [core/**, gui/**, tui/**, workspace.blood, package.lock, assets/**, scripts/**, website/src/install/**, .github/workflows/apps.yml]
+    paths: [core/**, gui/**, workspace.blood, package.lock, assets/**, scripts/**, website/src/install/**, .github/workflows/apps.yml]
   workflow_dispatch:
 
 permissions:
@@ -46,7 +46,7 @@ jobs:
     timeout-minutes: 60
     env:
       VERSION: 0.1.${{ github.run_number }}
-      # The apps read GitHub with it, for the pictures.
+      # The app reads GitHub with it, for the pictures.
       GH_TOKEN: ${{ github.token }}
     steps:
       - run: git config --global core.autocrlf false
@@ -56,9 +56,6 @@ jobs:
       - name: A graphics driver, in software
         if: runner.os == 'Linux'
         run: sudo apt-get install -qy --no-install-recommends mesa-vulkan-drivers
-      - name: A terminal to open the terminal app in
-        if: runner.os == 'Windows'
-        run: python -m pip install --quiet pywinpty
       - run: scripts/try-install.sh out "$VERSION" pictures
       - uses: actions/upload-artifact@v7
         if: always()

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Tries a build the way a person gets it: installs it with the real installer from a local copy of
-# the website, takes pictures, opens the terminal app, lets it update itself while it is open, and
-# removes it.
+# the website, takes pictures, lets it update itself while it is open, and removes it.
 #
 #   scripts/try-install.sh out 0.1.7 pictures
 #
@@ -48,10 +47,8 @@ esac
 
 echo "--- install"
 install
-for app in patch-gui patch-tui; do
-  said="$("$bin/$app$exe" --version | tr -d '\r')"
-  [ "$said" = "$version" ] || { echo "::error::$app says it is '$said', not $version"; exit 1; }
-done
+said="$("$bin/patch-gui$exe" --version | tr -d '\r')"
+[ "$said" = "$version" ] || { echo "::error::patch-gui says it is '$said', not $version"; exit 1; }
 echo "--- install over it"
 install > /dev/null
 
@@ -65,20 +62,16 @@ code=$!
 shot diff cli/cli/pull/9000/files
 wait "$code"
 
-echo "--- the terminal app"
-PYTHONIOENCODING=utf-8 "$python" scripts/try-tui.py "$(native "$bin/patch-tui$exe")"
-
 echo "--- update while it is open"
 echo "${version%.*}.$((${version##*.} + 1))" > "$web/releases/version.txt"
 : > "$web/log"
 file() { ls -i "$bin/$1$exe" 2> /dev/null || true; }
 gui="$(file patch-gui)"
-tui="$(file patch-tui)"
 PATCH_SITE="$at" "$bin/patch-gui$exe" cli/cli --headless-daemon &
 app=$!
 updated=0
 for _ in $(seq 90); do
-  if [ -n "$(file patch-gui)" ] && [ "$(file patch-gui)" != "$gui" ] && [ -n "$(file patch-tui)" ] && [ "$(file patch-tui)" != "$tui" ]; then updated=1; break; fi
+  if [ -n "$(file patch-gui)" ] && [ "$(file patch-gui)" != "$gui" ]; then updated=1; break; fi
   sleep 1
 done
 kill -0 "$app" 2> /dev/null || { echo "::error::it didn't stay open"; exit 1; }
@@ -90,9 +83,9 @@ if [ "$updated" = 0 ]; then
 fi
 kill "$app" 2> /dev/null || true
 wait "$app" 2> /dev/null || true
-"$bin/patch-tui$exe" --version
+"$bin/patch-gui$exe" --version
 
 echo "--- remove"
 remove
-if [ -e "$bin/patch-gui$exe" ] || [ -e "$bin/patch-tui$exe" ]; then echo "::error::it is still there"; exit 1; fi
+if [ -e "$bin/patch-gui$exe" ]; then echo "::error::it is still there"; exit 1; fi
 echo "All of it works."

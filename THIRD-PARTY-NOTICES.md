@@ -2,12 +2,12 @@
 
 Patch is not made by or affiliated with GitHub. The GitHub mark in it is GitHub's, and stands for GitHub.
 
-These are in the apps, all under the MIT License below:
+These are in the app, all under the MIT License below:
 
 | What | Where | Copyright |
 | --- | --- | --- |
 | [Octicons](https://github.com/primer/octicons) | `gui/icons.blood` | Copyright (c) 2026 GitHub Inc. |
-| [Blood](https://github.com/anomalyco/blood) and its packages | both apps | Copyright (c) 2026 Anomaly |
+| [Blood](https://github.com/anomalyco/blood) and its packages | the app | Copyright (c) 2026 Anomaly |
 | [wgpu-native](https://github.com/gfx-rs/wgpu-native) | the Linux desktop app | Copyright (c) 2021 The gfx-rs developers |
 
 Blood's own packages build on other people's work, which

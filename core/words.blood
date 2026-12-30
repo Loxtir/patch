@@ -1,4 +1,4 @@
-/// The words for things: how a run, a check or a search is described. Both apps say the same.
+/// The words for things: how a run, a check or a search is described.
 namespace patch
 
 /// The search with its state changed and the rest kept.

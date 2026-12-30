@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gets what both apps are built with: Blood 0.0.26, and on Linux what its `ui` package links with.
+# Gets what the app is built with: Blood 0.0.26, and on Linux what its `ui` package links with.
 #
 #   scripts/setup.sh [folder]    # ~/.local/blood when no folder is given
 #

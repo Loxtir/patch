@@ -40,14 +40,15 @@ param([switch]$Update, [switch]$Uninstall)
     Expand-Archive "$tmp\$file" "$tmp\new"
 
     New-Item -ItemType Directory $dir -Force | Out-Null
-    foreach ($name in 'patch-gui.exe', 'patch-tui.exe') {
-      $at = Join-Path $dir $name
-      # Windows won't write over a program that is open, but it lets it be renamed.
-      Get-ChildItem $dir -Filter "$name.old-*" | Remove-Item -Force -ErrorAction SilentlyContinue
-      if (Test-Path $at) { Rename-Item $at "$name.old-$([guid]::NewGuid())" }
-      Move-Item "$tmp\new\$name" $at
-      Get-ChildItem $dir -Filter "$name.old-*" | Remove-Item -Force -ErrorAction SilentlyContinue
-    }
+    $name = 'patch-gui.exe'
+    $at = Join-Path $dir $name
+    # Windows won't write over a program that is open, but it lets it be renamed.
+    Get-ChildItem $dir -Filter "$name.old-*" | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (Test-Path $at) { Rename-Item $at "$name.old-$([guid]::NewGuid())" }
+    Move-Item "$tmp\new\$name" $at
+    Get-ChildItem $dir -Filter "$name.old-*" | Remove-Item -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $dir 'patch-tui.exe') -Force -ErrorAction SilentlyContinue
+    Get-ChildItem $dir -Filter 'patch-tui.exe.old-*' | Remove-Item -Force -ErrorAction SilentlyContinue
 
     $shell = New-Object -ComObject WScript.Shell
     $s = $shell.CreateShortcut($link)
@@ -60,7 +61,7 @@ param([switch]$Update, [switch]$Uninstall)
 
     Say "Patch $version is installed."
     Say '  Patch is in the Start menu'
-    Say '  patch-gui opens the window, patch-tui the terminal app'
+    Say '  patch-gui opens the window'
     if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
       Say ''
       Say 'Patch signs in through the GitHub CLI. Get it with: winget install GitHub.cli'
