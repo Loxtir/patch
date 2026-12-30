@@ -63,7 +63,8 @@ test "staleTime keeps Me and Repo fresh for 60s and refetches at >= 60s" {
     assert s.repo(r) is .Some(info) && info.issues == 1
 }
 
-test "gcTime never evicts active entries, retains unused entries under 5 minutes, and evicts at >= 5 minutes" {
+test "gcTime is 24 hours, never evicts active entries, retains unused entries under 24 hours, and evicts at >= 24 hours" {
+    assert patch.GC_TIME_MS == 86_400_000
     let s = patch.Store.new()
     let r = repo()
     let q_me = patch.Query.Me
@@ -567,9 +568,9 @@ fn thread_q(n: u64) -> patch.Query { .Thread { repo: repo(), number: n } }
 
 fn repos_answer() -> patch.Answer { .Repos { repos: [] } }
 
-test "a prefetch skips what is active, out, retrying, queued or fresh enough" {
+test "a prefetch skips what is active, out, retrying, queued, or cached in memory or on disk" {
     let s = patch.Store.new()
-    let (on_screen, slow, again, old) = (patch.Query.MyRepos, thread_q(1), thread_q(2), thread_q(3))
+    let (on_screen, slow, again, old, on_disk) = (patch.Query.MyRepos, thread_q(1), thread_q(2), thread_q(3), thread_q(4))
 
     // `old` was seen at 1_000 and left at 2_000; `slow` is still out, and `again` waits for a retry.
     s.sync([old.clone()], 1, 1_000)
@@ -579,7 +580,11 @@ test "a prefetch skips what is active, out, retrying, queued or fresh enough" {
     let _ = s.take_jobs()
     s.land(patch.Landed { key: on_screen.key(), result: .Ok(repos_answer()) }, 2_000)
     s.land(patch.Landed { key: again.key(), result: .Err(.Offline) }, 2_000)
-    s.prefetch([on_screen.clone(), slow.clone(), again.clone(), old.clone()], 2_100)
+    // `on_disk` exists only in the unhydrated persistent disk cache.
+    let wall_now: u64 = 1_700_000_000_000
+    s.seed_disk([(on_disk.key(), wall_now - 3_600_000)], 2_000, wall_now)
+
+    s.prefetch([on_screen.clone(), slow.clone(), again.clone(), old.clone(), on_disk.clone()], 2_100)
     assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE
 
     // Left behind, `slow` is still on its way for the view that asked.
@@ -588,24 +593,53 @@ test "a prefetch skips what is active, out, retrying, queued or fresh enough" {
     s.prefetch([slow.clone()], 2_300)
     assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE
 
-    // 30s after it landed an answer that is always stale may be asked again; one queued may not.
-    s.prefetch([old.clone()], 1_000 + patch.PREFETCH_FRESH_MS - 1)
+    // Even hours later (while still within 24h gcTime), stale memory and disk answers are NOT prefetched!
+    let twelve_hours: u64 = 43_200_000
+    s.prefetch([old.clone(), on_disk.clone()], 2_000 + twelve_hours)
     assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE
-    s.prefetch([old.clone(), old.clone()], 1_000 + patch.PREFETCH_FRESH_MS)
-    s.prefetch([old.clone()], 1_000 + patch.PREFETCH_FRESH_MS)
+
+    // Still skipped 1ms before 24h expiry.
+    s.prefetch([old.clone()], 2_000 + patch.GC_TIME_MS - 1)
+    assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE
+
+    // Once 24h GC has passed, zero cache remains and prefetching is allowed again (and deduplicated in queue).
+    s.prefetch([old.clone(), old.clone()], 2_000 + patch.GC_TIME_MS)
+    s.prefetch([old.clone()], 2_000 + patch.GC_TIME_MS)
     assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE - 1
+
+    // Same for on_disk once its remaining 23h expires!
+    let disk_expire = 2_000 + (patch.GC_TIME_MS - 3_600_000)
+    s.prefetch([on_disk.clone()], disk_expire - 1)
+    assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE - 1
+    s.prefetch([on_disk.clone()], disk_expire)
+    assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE - 2
 }
 
-test "a prefetch respects a staleTime that is longer than its own" {
+test "a cached Repo is never prefetched while unexpired, even past staleTime, and prefetches again after invalidation or 24h GC" {
     let s = patch.Store.new()
-    let q = patch.Query.Repo { repo: repo() }
+    let r = repo()
+    let q = patch.Query.Repo { repo: r.clone() }
     s.prefetch([q.clone()], 0)
     assert keys(s.take_prefetch_jobs(0)) == [q.key()]
-    s.land(patch.Landed { key: q.key(), result: .Ok(.Repo { info: repo_info(repo(), 1) }) }, 0)
-    s.prefetch([q.clone()], patch.APP_STALE_MS - 1)
-    assert s.take_prefetch_jobs(patch.APP_STALE_MS - 1).len() == 0
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Repo { info: repo_info(r, 1) }) }, 0)
+
+    // Well past 60s staleTime (e.g. 10 minutes, 12 hours), still cached -> zero prefetch.
     s.prefetch([q.clone()], patch.APP_STALE_MS)
-    assert keys(s.take_prefetch_jobs(patch.APP_STALE_MS)) == [q.key()]
+    assert s.take_prefetch_jobs(patch.APP_STALE_MS).len() == 0
+    s.prefetch([q.clone()], 43_200_000)
+    assert s.take_prefetch_jobs(43_200_000).len() == 0
+
+    // After invalidation via drop_issues -> zero cache -> prefetches again.
+    s.drop_issues(r)
+    s.prefetch([q.clone()], 43_200_001)
+    assert keys(s.take_prefetch_jobs(43_200_001)) == [q.key()]
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Repo { info: repo_info(r, 2) }) }, 43_200_010)
+
+    // After 24h GC expiry -> zero cache -> prefetches again.
+    s.prefetch([q.clone()], 43_200_010 + patch.GC_TIME_MS - 1)
+    assert s.take_prefetch_jobs(43_200_010 + patch.GC_TIME_MS - 1).len() == 0
+    s.prefetch([q.clone()], 43_200_010 + patch.GC_TIME_MS)
+    assert keys(s.take_prefetch_jobs(43_200_010 + patch.GC_TIME_MS)) == [q.key()]
 }
 
 test "prefetches wait for the view, up to MAX_PREFETCH_INFLIGHT at a time, and the queue has an end" {
@@ -718,16 +752,16 @@ test "a failed prefetch is silent, isn't retried, and rests for 30s" {
     }
 }
 
-test "a failed prefetch leaves the answer from before" {
+test "a failed prefetch does not pollute error state and leaves unexpired cache untouched" {
     let s = patch.Store.new()
     let q = thread_q(1)
     s.sync([q.clone()], 1, 0)
     let _ = s.take_jobs()
     s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, 0)
     s.sync([], 2, 10)
+    // While cached, prefetch does not even fire.
     s.prefetch([q.clone()], 40_000)
-    let _ = s.take_prefetch_jobs(40_000)
-    s.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }, 40_100)
+    assert s.take_prefetch_jobs(40_000).len() == 0
     assert s.look(q.clone()) is .Some(_) && s.error(q) is .None
 }
 
@@ -761,7 +795,7 @@ fn prefetched(mut s: patch.Store, q: patch.Query, at: u64) {
     s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, at)
 }
 
-test "a prefetched answer shows at once, is asked again by a visit, and goes after 5 minutes unused" {
+test "a prefetched answer shows at once, is asked again by a visit, and goes after 24 hours unused" {
     let s = patch.Store.new()
     prefetched(mut s, thread_q(1), 1_000)
     prefetched(mut s, thread_q(2), 1_000)

@@ -6,11 +6,11 @@ namespace patch_gui
 /// Where a link goes when it is clicked, and its address on the web.
 pub enum Link {
     /// A page of Patch. Its address is only worked out when it is asked for.
-    Page { page: patch.Page }
+    Page { page: patch.Page, prefetch: PrefetchRule = .Follow }
     /// An address that opens in the browser either way.
     Web { url: str }
     /// Something else that has an address.
-    Both { act: Do, url: str }
+    Both { act: Do, url: str, prefetch: PrefetchRule = .Follow }
 }
 
 pub enum Press {
@@ -25,14 +25,14 @@ pub service Targets {
     fn begin()
     /// The page a link in a document leads to, if it is another page of Patch.
     fn follow(href: str) -> Option<patch.Page>
-    fn found(id: ui.Id, page: patch.Page)
+    fn found(id: ui.Id, page: patch.Page, rule: PrefetchRule)
 }
 
 /// For drawing where nobody prefetches.
 pub layer NoTargets: Targets {
     fn begin() {}
     fn follow(_href: str) -> Option<patch.Page> { .None }
-    fn found(_id: ui.Id, _page: patch.Page) {}
+    fn found(_id: ui.Id, _page: patch.Page, _rule: PrefetchRule) {}
 }
 
 /// Makes the last thing drawn a button or a link.
@@ -51,13 +51,27 @@ pub fn on_act(mut v: ui.View<Do>, move act: Do) {
     v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Pass }
 }
 
+/// Whether `page` is a repository file or non-root subfolder view (which opts out of prefetching).
+pub fn is_file_or_folder_page(page: patch.Page) -> bool {
+    match page {
+        .File { .. } => true
+        .Code { path, .. } => !path.is_empty()
+        _ => false
+    }
+}
+
 /// Makes the last thing drawn a link. Without an address it isn't one: it is a button if it does
 /// something else, and nothing at all if it doesn't.
 pub fn on_link(mut v: ui.View<Do>, move to: Link) needs { Targets } {
     // The toolkit draws again to find a click's handler, and only a part of the window.
+    let rule: PrefetchRule = match to {
+        .Page { prefetch, .. } | .Both { prefetch, .. } => prefetch
+        .Web { .. } => .Follow
+    }
+    let is_follow_href = to is .Both { act: .Follow { .. }, .. }
     let page: Option<patch.Page> = if v.is_probe { .None } else {
         match to {
-            .Page { page } => .Some(page.clone())
+            .Page { page, .. } => .Some(page.clone())
             .Both { act: .Go { page }, .. } => .Some(page.clone())
             .Both { act: .Follow { href }, .. } => Targets.follow(href)
             _ => .None
@@ -65,11 +79,18 @@ pub fn on_link(mut v: ui.View<Do>, move to: Link) needs { Targets } {
     }
     let before = v.msgs.len()
     match move to {
-        .Page { page } => on_link_fn(mut v, .Go { page: page.clone() }) { page.url() }
+        .Page { page, .. } => on_link_fn(mut v, .Go { page: page.clone() }) { page.url() }
         .Web { url } => if !url.is_empty() { on_link_fn(mut v, .Browse { url: url.clone() }) { url.clone() } }
-        .Both { act, url } => if url.is_empty() { on_act(mut v, move act) } else { on_link_fn(mut v, move act) { url.clone() } }
+        .Both { act, url, .. } => if url.is_empty() { on_act(mut v, move act) } else { on_link_fn(mut v, move act) { url.clone() } }
     }
-    if page is .Some(p) && node_of(v, before) is .Some(id) { Targets.found(id, p) }
+    if page is .Some(p) && node_of(v, before) is .Some(id) {
+        let effective_rule = if is_follow_href && rule == .Follow && is_file_or_folder_page(p) {
+            PrefetchRule.Force { mode: .None }
+        } else {
+            rule
+        }
+        Targets.found(id, p, effective_rule)
+    }
 }
 
 /// The control whose click sends message `msg`. `v.last_id()` would be the last thing in it.

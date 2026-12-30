@@ -142,7 +142,7 @@ test "SWR navigation shows cached data immediately, updates layout on fresh answ
     assert a.store.dir(repo(), "", "") is .Some(entries) && entries[0].name == "v2.rs"
 }
 
-test "revisiting after 5 minutes unused evicts stale cache so the view loads fresh" {
+test "revisiting after 24 hours unused evicts stale cache so the view loads fresh" {
     let code = patch.Page.Code { repo: repo(), rev: "", path: "" }
     let home = patch.Page.Home { search: "" }
     let a = patch_gui.App.new_at(code.clone(), true, NOW, 1_000)
@@ -152,7 +152,7 @@ test "revisiting after 5 minutes unused evicts stale cache so the view loads fre
     a.act(.Go { page: home })
     finish_all(mut a, "v1.rs", 1)
 
-    // Revisit after >= 5 minutes (300_000ms) unused.
+    // Revisit after >= 24 hours (86_400_000ms) unused.
     a.now_ms = 2_000 + patch.GC_TIME_MS
     a.act(.Back)
     assert a.store.dir(repo(), "", "") is .None

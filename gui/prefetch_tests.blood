@@ -5,15 +5,15 @@ const NOWHERE: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 
 const MODES: [patch_gui.PrefetchMode; 4] = [.None, .Hover, .Viewport, .Render]
 
-test "a mode is read as it is kept, and hovering stands for anything else" {
-    for s in ["", " \n", "hover", "HOVER", "on hover", "all", "nonesuch"] { assert patch_gui.PrefetchMode.parse(s) == .Hover }
+test "a mode is read as it is kept, and screen-view stands for anything else" {
+    for s in ["", " \n", "viewport", "\tViewport ", "on screen-view", "all", "nonesuch"] { assert patch_gui.PrefetchMode.parse(s) == .Viewport }
     for s in ["none", " None\n", "NONE\r\n"] { assert patch_gui.PrefetchMode.parse(s) == .None }
-    for s in ["viewport", "\tViewport "] { assert patch_gui.PrefetchMode.parse(s) == .Viewport }
+    for s in ["hover", "HOVER", " hover\n"] { assert patch_gui.PrefetchMode.parse(s) == .Hover }
     for s in ["render", "RENDER\n"] { assert patch_gui.PrefetchMode.parse(s) == .Render }
     for m in MODES { assert patch_gui.PrefetchMode.parse(m.name()) == m }
     assert [m.name() for m in MODES] == ["none", "hover", "viewport", "render"]
     assert [m.title() for m in MODES] == ["No prefetch", "On hover / focus", "On screen-view", "On render"]
-    assert patch_gui.App.new(home(), true, NOW).prefetch_mode == .Hover
+    assert patch_gui.App.new(home(), true, NOW).prefetch_mode == .Viewport
 }
 
 layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
@@ -621,4 +621,355 @@ test "a limit that writing an issue runs into stops prefetching" {
     let a = patch_gui.App.new_at(.NewIssue { repo: repo(1) }, true, NOW, 1_000)
     a.report(patch_gui.Report { id: 77, outcome: .Drawn { result: .Err(.Offline) } })
     assert !a.store.is_prefetch_paused(1_000)
+}
+
+/// Sheet of links with explicit per-link PrefetchRule values, plus an off-screen link.
+fn rule_sheet(items: Vec<(patch.Page, patch_gui.PrefetchRule)>, offscreen: (patch.Page, patch_gui.PrefetchRule), mut v: ui.View<patch_gui.Do>) needs { patch_gui.Targets } {
+    patch_gui.Targets.begin()
+    v.row("wide", ui.Box { w: .Fixed(2000.0), h: .Fixed(500.0) }) { mut v =>
+        v.scroll("page0", ui.Box { w: .Fixed(1280.0), h: .Fixed(500.0) }) { mut v =>
+            v.col("in", ui.Box {}) { mut v =>
+                for i in 0..items.len() {
+                    v.rect("l$i", ui.Box { w: .Fixed(100.0), h: .Fixed(20.0) })
+                    patch_gui.on_link(mut v, .Page { page: items[i].0.clone(), prefetch: items[i].1 })
+                }
+            }
+        }
+        v.rect("gap", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) })
+        v.rect("beside", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) })
+        patch_gui.on_link(mut v, .Page { page: offscreen.0.clone(), prefetch: offscreen.1 })
+    }
+}
+
+fn rule_desk(mode: patch_gui.PrefetchMode, items: Vec<(patch.Page, patch_gui.PrefetchRule)>, offscreen: (patch.Page, patch_gui.PrefetchRule)) -> Desk {
+    let d = desk(mode, 1280.0)
+    let notes = std.sync.Channel.new<patch_gui.Targets.Note>(0)
+    let from = home()
+    d.w = ui.Scene.open<patch_gui.Do>(512, 1280.0, 500.0)
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}) { _, mut v => provide { patch_gui.Targets.Noted(from, 0, notes) } { rule_sheet(items, offscreen, mut v) } }
+    d.frame.read(notes)
+    std.sync.Channel.release(move notes)
+    d
+}
+
+test "PrefetchRule.Follow and Force override user prefetch mode cleanly across all four modes" {
+    for user in MODES {
+        assert patch_gui.PrefetchRule.Follow.effective(user) == user
+        for forced in MODES {
+            assert patch_gui.PrefetchRule.Force { mode: forced }.effective(user) == forced
+        }
+    }
+
+    let p_follow = code(1)
+    let p_none = code(2)
+    let p_hover = code(3)
+    let p_view = code(4)
+    let p_render_off = code(5)
+
+    // 1. Force { mode: .None } never prefetches in Hover, Viewport, or Render, and doesn't start dwell timers.
+    for user in [patch_gui.PrefetchMode.Hover, .Viewport, .Render] {
+        let d = rule_desk(user, [(p_none.clone(), .Force { mode: .None })], (code(9), .Force { mode: .None }))
+        d.tab_to(p_none.clone())
+        assert d.look(0).len() == 0 && !d.a.prefetcher.is_counting()
+        assert d.look(patch_gui.HOVER_INTENT_MS).len() == 0 && !d.a.prefetcher.is_counting()
+        assert d.send(200).len() == 0
+    }
+
+    // 2. Force { mode: .Hover } works even when user mode is .None, and does NOT bulk-prefetch in .Viewport/.Render.
+    for user in MODES {
+        let d = rule_desk(user, [(p_hover.clone(), .Force { mode: .Hover }), (p_none.clone(), .Force { mode: .None })], (code(9), .Force { mode: .None }))
+        assert d.look(0).len() == 0
+        d.tab_to(p_hover.clone())
+        assert d.look(0).len() == 0 && d.a.prefetcher.is_counting()
+        assert d.look(patch_gui.HOVER_INTENT_MS) == [p_hover.clone()]
+    }
+
+    // 3. Force { mode: .Viewport } and Force { mode: .Render } work even when user mode is .None.
+    let d_none = rule_desk(
+        .None,
+        [(p_follow.clone(), .Follow), (p_none.clone(), .Force { mode: .None }), (p_view.clone(), .Force { mode: .Viewport })],
+        (p_render_off.clone(), .Force { mode: .Render }),
+    )
+    assert d_none.look(0) == [p_view.clone(), p_render_off.clone()]
+
+    // 4. Hover-forced link is NOT blocked even after bulk Viewport/Render exhausts MAX_BULK_COST!
+    let runs: Vec<(patch.Page, patch_gui.PrefetchRule)> = [(.Run { repo: repo(1), id: n, job: 0 }, .Follow) for n in 1..10]
+    runs.push((p_hover.clone(), .Force { mode: .Hover }))
+    let d_mix = rule_desk(.Viewport, runs, (code(9), .Force { mode: .None }))
+    let bulk_sent = d_mix.drain()
+    assert bulk_sent.contains("run a/r1 4") && !bulk_sent.contains("run a/r1 5")
+    assert d_mix.a.prefetcher.spent() <= patch_gui.MAX_BULK_COST
+    d_mix.tab_to(p_hover.clone())
+    assert d_mix.send(0).len() == 0
+    let hover_sent = d_mix.send(patch_gui.HOVER_INTENT_MS)
+    assert hover_sent.contains("repo a/r3")
+}
+
+test "disk-cached targets are skipped by prefetch and recognized on resume" {
+    let d = desk(.Viewport, 1280.0)
+    let wall_now: u64 = 1_700_000_000_000
+    // Seed every Wave-1 query of code(0) on disk (12 hours old -> stale, yet unexpired).
+    let disk_entries: Vec<(str, u64)> = [
+        (q.key(), wall_now - 43_200_000) for q in code(0).prefetch_wants(d.a.store)
+    ]
+    d.a.store.seed_disk(disk_entries, d.a.now_ms, wall_now)
+    let sent = d.send(0)
+    // code(0)'s queries are already on disk, so prefetch skips them and immediately starts with code(1)!
+    assert !sent.contains("repo a/r0") && !sent.contains("dir a/r0 :")
+    assert sent.contains("repo a/r1") && sent.contains("dir a/r1 :")
+}
+
+fn mona() -> patch.Actor { patch.Actor { login: "mona", avatar: "" } }
+
+fn sample_commit(sha: str) -> patch.Commit {
+    patch.Commit { sha: sha.clone(), title: "Fix it", body: "", author: mona(), at: NOW - 60, check: .Passed, parents: [] }
+}
+
+fn sample_repo(id: patch.RepoId) -> patch.RepoInfo {
+    patch.RepoInfo {
+        id: id.clone(), owner_avatar: "", about: "", homepage: "", is_private: false, is_archived: false, is_fork: true, is_template: false,
+        parent: "c/d", stars: 1, forks: 2, watchers: 3, issues: 4, pulls: 5, license: "MIT", branch: "main", topics: [], languages: [], releases: 2,
+        latest: .Some(patch.ReleaseBrief { name: "One", tag: "v1", at: NOW }), branches: 2, tags: 2, packages: 0, deployments: 0, conduct: "",
+        security: "", contributing: "", starred: false, watching: false,
+    }
+}
+
+/// Draws a real screen page with sample answers and returns the reported Targets.Frame + Desk.
+fn screen_desk(page: patch.Page, mode: patch_gui.PrefetchMode, file_words: str) -> Desk {
+    let r = repo(1)
+    let a = patch_gui.App.new_at(page, true, NOW, 1_000)
+    a.prefetch_mode = mode
+    a.w = 1280.0
+    a.h = 860.0
+    if !file_words.is_empty() { a.file_words = file_words.clone(); a.ask() }
+    for _ in 0..4 {
+        for q in a.store.take_jobs() {
+            let ans: Option<patch.Answer> = match q {
+                .Me => .Some(.Me { me: mona() })
+                .Repo { .. } => .Some(.Repo { info: sample_repo(r) })
+                .Dir { path, .. } => .Some(.Dir {
+                    entries: [
+                        patch.TreeEntry { name: "src", path: if path.is_empty() { "src" } else { "$path/src" }, kind: .Dir, size: 0 },
+                        patch.TreeEntry { name: "main.blood", path: if path.is_empty() { "main.blood" } else { "$path/main.blood" }, kind: .File, size: 42 },
+                    ],
+                    newest: .Some(sample_commit("abcdef0123")),
+                    all: 9,
+                })
+                .Latest { .. } => .Some(.Latest { newest: .Some(sample_commit("abcdef0123")), all: 9, each: [.Some(sample_commit("abcdef0123")), .Some(sample_commit("1234567890"))] })
+                .Paths { .. } => .Some(.Paths { paths: ["src/", "src/sub/", "src/sub/file.blood", "main.blood"], is_cut: false })
+                .Blob { .. } => .Some(.Blob { blob: patch.Blob { size: 10, lines: [], is_binary: false } })
+                .Commits { .. } => .Some(.Commits { commits: [sample_commit("abcdef0123")], more: false })
+                .Contributors { .. } => .Some(.People { people: [mona()], total: 1 })
+                _ => .None
+            }
+            if ans is .Some(x) { a.land(patch.Landed { key: q.key(), result: .Ok(x) }) }
+        }
+    }
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(4096, 1280.0, 860.0), sh: ui.FakeShell {}, frame: patch_gui.Targets.Frame {} }
+    d.w.prefer(.Instant)
+    d.show()
+    d
+}
+
+fn rules_for(f: patch_gui.Targets.Frame, page: patch.Page) -> Vec<patch_gui.PrefetchRule> {
+    [t.rule for t in f.links if t.page == page]
+}
+
+test "repo file and folder links carry Force None across files_box, found_files, sidebar tree, crumbs, and commits while other links follow user mode" {
+    let r = repo(1)
+    let root_code = patch.Page.Code { repo: r.clone(), rev: "", path: "" }
+    let sub_dir = patch.Page.Code { repo: r.clone(), rev: "", path: "src" }
+    let root_file = patch.Page.File { repo: r.clone(), rev: "", path: "main.blood" }
+    let deep_file = patch.Page.File { repo: r.clone(), rev: "", path: "src/sub/file.blood" }
+    let issues_tab = patch.Page.Tickets { repo: r.clone(), pulls: false, search: patch.OPEN, page: 1 }
+    let commit_page = patch.Page.Commit { repo: r.clone(), sha: "abcdef0123" }
+
+    // 1. Repo root Code page: files_box entry_row (dir + file) and found_files are Force None; tabs/commits/parent Follow.
+    let d_root = screen_desk(root_code.clone(), .Viewport, "main")
+    assert rules_for(d_root.frame, sub_dir.clone()) == [.Force { mode: .None }]
+    // main.blood appears in BOTH entry_row and found_files dropdown — every link to it is Force None!
+    let file_rules = rules_for(d_root.frame, root_file.clone())
+    assert file_rules.len() >= 2 && file_rules.all { x => x == .Force { mode: .None } }
+    // Non-file links follow the user's mode.
+    assert rules_for(d_root.frame, issues_tab.clone()) == [.Follow]
+    assert rules_for(d_root.frame, commit_page.clone()).all { x => x == .Follow }
+    assert rules_for(d_root.frame, .Code { repo: patch.RepoId { owner: "c", name: "d" }, rev: "", path: "" }) == [.Follow]
+    // Under Viewport, Render, and Hover, neither sub_dir nor root_file is ever prefetched!
+    for mode in [patch_gui.PrefetchMode.Hover, .Viewport, .Render] {
+        let d = screen_desk(root_code.clone(), mode, "main")
+        d.tab_to(root_file.clone())
+        let pages = d.look(patch_gui.HOVER_INTENT_MS)
+        assert !pages.contains(sub_dir.clone()) && !pages.contains(root_file.clone())
+        if mode != .Hover { assert pages.contains(issues_tab.clone()) && pages.contains(commit_page.clone()) }
+    }
+
+    // 2. Subfolder Code page: ".." parent folder in entry_row is Force None, while "root" crumb Follows!
+    let d_folder = screen_desk(sub_dir.clone(), .Viewport, "")
+    // Both ".." (Force None) and top-bar/tab/crumb links to repo root (Follow) point to root_code;
+    // verify the entry_row "up" link specifically carries Force None!
+    let up_id = ui.key("root").child("page0").child("in").child("beside").child("main").child("files").child("up").child("name")
+    let found_up = false
+    for t in d_folder.frame.links {
+        if t.id == up_id {
+            found_up = true
+            assert t.page == root_code && t.rule == .Force { mode: .None }
+        }
+    }
+    assert found_up
+
+    // 3. File page: sidebar tree files/folders AND subfolder crumbs carry Force None, while "root" crumb Follows!
+    let d_file = screen_desk(deep_file.clone(), .Viewport, "")
+    let crumb_root = ui.key("root").child("page0").child("in").child("beside").child("main").child("crumbs").child("root")
+    let crumb_src = ui.key("root").child("page0").child("in").child("beside").child("main").child("crumbs").child("c0")
+    let crumb_sub = ui.key("root").child("page0").child("in").child("beside").child("main").child("crumbs").child("c1")
+    let saw_root = false
+    let saw_src = false
+    let saw_sub = false
+    for t in d_file.frame.links {
+        if t.id == crumb_root { saw_root = true; assert t.rule == .Follow }
+        if t.id == crumb_src { saw_src = true; assert t.rule == .Force { mode: .None } }
+        if t.id == crumb_sub { saw_sub = true; assert t.rule == .Force { mode: .None } }
+    }
+    assert saw_root && saw_src && saw_sub
+    // Every link in the sidebar tree to src/, src/sub/, or main.blood is Force None!
+    assert rules_for(d_file.frame, root_file.clone()).all { x => x == .Force { mode: .None } }
+    assert rules_for(d_file.frame, sub_dir.clone()).all { x => x == .Force { mode: .None } }
+    assert rules_for(d_file.frame, .Code { repo: r.clone(), rev: "", path: "src/sub" }).all { x => x == .Force { mode: .None } }
+    let file_pages = d_file.look(0)
+    assert !file_pages.contains(root_file.clone()) && !file_pages.contains(sub_dir.clone())
+    assert file_pages.contains(issues_tab.clone())
+
+    // 4. Commits page for a path: "History for <path>" file link carries Force None; commit rows & "Browse files" Follow!
+    let d_commits = screen_desk(.Commits { repo: r.clone(), rev: "", path: "main.blood", page: 1 }, .Viewport, "")
+    assert rules_for(d_commits.frame, root_file.clone()) == [.Force { mode: .None }]
+    assert rules_for(d_commits.frame, commit_page.clone()).all { x => x == .Follow }
+    assert rules_for(d_commits.frame, .Code { repo: r.clone(), rev: "abcdef0123", path: "" }) == [.Follow]
+    let commit_pages = d_commits.look(0)
+    assert !commit_pages.contains(root_file) && commit_pages.contains(commit_page)
+}
+
+test "branch switcher on file and folder pages and markdown links to files/folders carry Force None while repo-root/issue/PR links Follow" {
+    let r = repo(1)
+    let root_code = patch.Page.Code { repo: r.clone(), rev: "", path: "" }
+    let sub_dir = patch.Page.Code { repo: r.clone(), rev: "", path: "src" }
+    let deep_file = patch.Page.File { repo: r.clone(), rev: "", path: "src/sub/file.blood" }
+
+    // 1. Branch switcher (`ref_button`) with `.Refs` menu open:
+    //    - On repo root: switching branches leads to repo-root `.Code { path: "" }` -> `.Follow`!
+    //    - On subfolder `.Code` or `.File`: switching branches leads to subfolder/file -> `.Force { mode: .None }`!
+    for page in [root_code.clone(), sub_dir.clone(), deep_file.clone()] {
+        let d = screen_desk(page.clone(), .Viewport, "")
+        d.a.act(.Pop { menu: .Refs })
+        let _ = d.a.store.take_jobs()
+        d.a.land(patch.Landed { key: patch.Query.Refs { repo: r.clone(), find: "" }.key(), result: .Ok(.Refs { branches: ["main", "dev"], tags: ["v1"] }) })
+        d.show()
+        let dev_target: patch.Page = match page {
+            .File { path, .. } => .File { repo: r.clone(), rev: "dev", path: path.clone() }
+            .Code { path, .. } => .Code { repo: r.clone(), rev: "dev", path: path.clone() }
+            _ => root_code.clone()
+        }
+        let want: patch_gui.PrefetchRule = if patch_gui.is_file_or_folder_page(dev_target) { .Force { mode: .None } } else { .Follow }
+        assert rules_for(d.frame, dev_target) == [want]
+    }
+
+    // 2. Markdown `.Both { act: .Follow { href } }` links:
+    //    - Links resolving to `.File` or non-root `.Code` get `.Force { mode: .None }`!
+    //    - Links resolving to repo root, issues, or PRs keep `.Follow`!
+    let notes = std.sync.Channel.new<patch_gui.Targets.Note>(0)
+    let v = ui.View.new<patch_gui.Do>(64, 600.0, 400.0)
+    v.begin()
+    let from = patch.Page.Thread { repo: r.clone(), number: 7, tab: .Talk }
+    provide { patch_gui.Targets.Noted(from, 1, notes) } {
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for href in [
+                "https://github.com/a/r1/blob/main/src/lib.blood",
+                "https://github.com/a/r1/tree/main/src",
+                "https://github.com/a/r1",
+                "#3",
+                "https://github.com/a/r2/pull/5/files",
+            ] {
+                v.rect(href, ui.Box { w: .Fixed(40.0), h: .Fixed(20.0) })
+                patch_gui.on_link(mut v, .Both { act: .Follow { href: href.clone() }, url: href.clone() })
+            }
+        }
+    }
+    v.finish_build()
+    let f = patch_gui.Targets.Frame {}
+    f.read(notes)
+    std.sync.Channel.release(move notes)
+    assert rules_for(f, .File { repo: r.clone(), rev: "main", path: "src/lib.blood" }) == [.Force { mode: .None }]
+    assert rules_for(f, .Code { repo: r.clone(), rev: "main", path: "src" }) == [.Force { mode: .None }]
+    assert rules_for(f, .Code { repo: r.clone(), rev: "", path: "" }) == [.Follow]
+    assert rules_for(f, .Thread { repo: r.clone(), number: 3, tab: .Talk }) == [.Follow]
+    assert rules_for(f, .Thread { repo: repo(2), number: 5, tab: .Files }) == [.Follow]
+}
+
+test "mixed-mode Prefetcher separates render cap from hover/viewport and drops only Viewport on scroll" {
+    // 1. Hover completions do NOT consume MAX_RENDER_PREFETCH_PAGES (20):
+    //    Put 5 Force(.Hover) links + 25 Follow(.Render) links under user mode .Render.
+    let items1: Vec<(patch.Page, patch_gui.PrefetchRule)> = []
+    for i in 0..5 { items1.push((code(100 + i), .Force { mode: .Hover })) }
+    for i in 0..25 { items1.push((code(i), .Follow)) }
+    let d1 = rule_desk(.Render, items1, (code(99), .Force { mode: .None }))
+    // Dwell and finish all 5 hover links while bulk queue is full, or finish them directly via look().
+    for i in 0..5 {
+        d1.tab_to(code(100 + i))
+        let _ = d1.a.prefetcher.look(.Render, d1.a.visit, d1.frame, d1.w, false, d1.a.scrolled, d1.a.now_ms)
+        d1.a.now_ms += patch_gui.HOVER_INTENT_MS
+        d1.a.prefetcher.look(.Render, d1.a.visit, d1.frame, d1.w, false, d1.a.scrolled, d1.a.now_ms)
+        assert d1.a.prefetcher.is_hover_waiting(code(100 + i))
+        d1.a.prefetcher.finish(code(100 + i), 0)
+    }
+    // All 20 Render links are still queued (hover completions did not consume the Render cap)!
+    d1.a.prefetcher.look(.Render, d1.a.visit, d1.frame, d1.w, false, d1.a.scrolled, d1.a.now_ms)
+    assert d1.a.prefetcher.waiting.len() == patch_gui.MAX_RENDER_PREFETCH_PAGES
+
+    // 2. Forced .Render links respect MAX_RENDER_PREFETCH_PAGES (20) even under user mode .Viewport or .Hover!
+    for user in [patch_gui.PrefetchMode.Viewport, .Hover] {
+        let items2: Vec<(patch.Page, patch_gui.PrefetchRule)> = [(code(i), .Force { mode: .Render }) for i in 0..25]
+        let d2 = rule_desk(user, items2, (code(99), .Force { mode: .None }))
+        let first = d2.look(0)
+        assert first.len() == patch_gui.MAX_RENDER_PREFETCH_PAGES
+        // Looking again after finishing all 20 does NOT prefetch links 20..25!
+        assert d2.look(0).len() == 0
+    }
+
+    // 3. Forced .Viewport links are NOT suppressed after render_done hits MAX_RENDER_PREFETCH_PAGES under user mode .Render!
+    let items3: Vec<(patch.Page, patch_gui.PrefetchRule)> = [(code(i), .Follow) for i in 0..25]
+    // Put 2 Force(.Viewport) links further down (past y = 500px, since 25 * 20px = 500px) so they start offscreen!
+    items3.push((code(50), .Force { mode: .Viewport }))
+    items3.push((code(51), .Force { mode: .Viewport }))
+    let d3 = rule_desk(.Render, items3, (code(99), .Force { mode: .None }))
+    let render_batch = d3.look(0)
+    assert render_batch.len() == patch_gui.MAX_RENDER_PREFETCH_PAGES
+    assert !render_batch.contains(code(50)) && !render_batch.contains(code(51))
+    // Scroll down so code(50) and code(51) enter the viewport and settle.
+    let _ = d3.w.eph.scroll_by(ui.key("wide").child("page0"), 200.0, 100_000.0, 0)
+    d3.a.scrolled = d3.w.scroll_of(ui.key("wide").child("page0"))
+    assert d3.look(0).len() == 0
+    let vp_batch = d3.look(patch_gui.SCROLL_SETTLE_MS)
+    assert vp_batch == [code(50), code(51)]
+
+    // 4. On scroll, drop ONLY waiting entries whose effective mode is .Viewport (keep .Hover and .Render intact)!
+    let items4: Vec<(patch.Page, patch_gui.PrefetchRule)> = [
+        (code(1), .Force { mode: .Viewport }),
+        (code(2), .Force { mode: .Render }),
+        (code(3), .Force { mode: .Hover }),
+    ]
+    let d4 = rule_desk(.Viewport, items4, (code(4), .Force { mode: .Render }))
+    d4.tab_to(code(3))
+    d4.a.prefetcher.look(.Viewport, d4.a.visit, d4.frame, d4.w, false, d4.a.scrolled, d4.a.now_ms)
+    d4.a.now_ms += patch_gui.HOVER_INTENT_MS
+    d4.a.prefetcher.look(.Viewport, d4.a.visit, d4.frame, d4.w, false, d4.a.scrolled, d4.a.now_ms)
+    assert d4.a.prefetcher.waiting.contains(code(1))
+    assert d4.a.prefetcher.waiting.contains(code(2))
+    assert d4.a.prefetcher.waiting.contains(code(3))
+    assert d4.a.prefetcher.waiting.contains(code(4))
+    // Scroll without finishing any waiting items: ONLY code(1) (.Viewport) is dropped!
+    d4.a.scrolled = 120.0
+    d4.a.prefetcher.look(.Viewport, d4.a.visit, d4.frame, d4.w, false, d4.a.scrolled, d4.a.now_ms)
+    assert !d4.a.prefetcher.waiting.contains(code(1))
+    assert d4.a.prefetcher.waiting.contains(code(2))
+    assert d4.a.prefetcher.waiting.contains(code(3))
+    assert d4.a.prefetcher.waiting.contains(code(4))
 }

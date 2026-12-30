@@ -10,7 +10,7 @@ pub fn commits(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, page: u
             ref_button(a, l, repo, shown, mut v)
             if !path.is_empty() {
                 say(mut v, "History for", regular(14.0), l.muted)
-                link(mut v, "p", path, bold(14.0), l.accent, l.accent, .Hug, .Page { page: .File { repo: repo.clone(), rev: rev.clone(), path: path.clone() } })
+                link(mut v, "p", path, bold(14.0), l.accent, l.accent, .Hug, .Page { page: .File { repo: repo.clone(), rev: rev.clone(), path: path.clone() }, prefetch: .Force { mode: .None } })
             }
         }
         let q = patch.Query.Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page }
