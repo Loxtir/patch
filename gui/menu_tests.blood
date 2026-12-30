@@ -342,6 +342,13 @@ test "the files that were found close too, and the field stays in reach" {
         d.press(d.middle("tabs/Issues/b"), .Left)
         assert d.a.file_words == "" && d.find("$find/found") is .None && d.find("away/all") is .None && d.a.page == page && d.a.go_words == "cli"
         d.click(field)
+        d.type_in("x.")
+        let find_box = d.box("$find/files")
+        d.press((find_box.x + 8.0, find_box.y + find_box.h / 2.0), .Left)
+        assert d.a.file_words == "x." && d.find("$find/found") is .Some(_)
+        d.press(d.middle("tabs/Issues/b"), .Left)
+        assert d.a.file_words == "" && d.find("$find/found") is .None
+        d.click(field)
         d.type_in("y")
         let r = d.box("$find/found")
         d.press((r.x + 60.0, r.y + 24.0), .Left)
@@ -359,6 +366,40 @@ test "words left in a field that a narrow window hides don't take a click" {
     d.a.w = 1280.0
     d.a.act(.Type { field: .File, text: "  " })
     assert !d.a.is_floating()
+}
+
+test "a hidden menu leaves no invisible backdrop behind" {
+    // Open Refs on a wide File page, then shrink narrow so the sidebar tree disappears.
+    let d = open_at(file(), 1280.0, 900.0)
+    d.click("page/beside/tree/ref/Switch branches or tags")
+    assert d.a.menu == .Refs && d.a.is_floating() && d.find("away/all") is .Some(_)
+    d.a.w = 900.0
+    d.show()
+    assert !d.a.is_floating() && d.find("away/all") is .None
+    // Clicking a tab works in a single click instead of being eaten by an invisible backdrop.
+    d.click("tabs/Issues/b")
+    assert d.a.page is .Tickets { pulls: false, .. }
+
+    // Refs on Commits stays visible at any width.
+    let c = open_at(.Commits { repo: repo(), rev: "", path: "", page: 1 }, 900.0, 900.0)
+    c.a.act(.Pop { menu: .Refs })
+    c.show()
+    assert c.a.is_floating() && c.find("away/all") is .Some(_)
+
+    // A sign-in error hides page menus while keeping top-bar menus floating.
+    let sa = patch_gui.App.new(front(), true, NOW)
+    sa.w = 1280.0
+    sa.h = 900.0
+    let _ = sa.store.take_jobs()
+    sa.land(patch.Landed { key: patch.Query.Me.key(), result: .Err(.SignedOut), gen: sa.store.account_gen })
+    let s = Desk { a: sa, w: ui.Scene.open<patch_gui.Do>(4096, 1280.0, 900.0), sh: ui.FakeShell {}, t: 1 }
+    s.w.prefer(.Instant)
+    s.a.act(.Pop { menu: .Clone })
+    s.show()
+    assert !s.a.is_floating() && s.find("away/all") is .None
+    s.a.act(.Pop { menu: .App })
+    s.show()
+    assert s.a.is_floating() && s.find("away/all") is .Some(_)
 }
 
 test "the lists of a new issue work as before, and close with a click beside them" {
@@ -399,6 +440,13 @@ test "the lists of a new issue work as before, and close with a click beside the
     assert d.a.draft.assignees == ["mona"] && d.a.menu == .Assignees
     d.click("$SIDE/Labels/open")
     assert d.a.menu == .Labels
+    // While Labels is open, clicking the inactive Assignees remove button dismisses Labels instead of mutating assignees.
+    d.click("$SIDE/Assignees/mona/x")
+    assert d.a.menu == .None && d.a.draft.assignees == ["mona"]
+    // Clicking the inactive Assignees opener while Labels is open still switches directly in one click.
+    d.click("$SIDE/Labels/open")
+    d.click("$SIDE/Assignees/open")
+    assert d.a.menu == .Assignees
     d.press(d.middle("tabs/Code/b"), .Left)
     assert d.a.menu == .None && d.a.page == form()
 }

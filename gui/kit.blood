@@ -261,6 +261,11 @@ pub fn raised(mut v: ui.View<Do>, on: bool) -> ui.StyleId {
     if on { v.style(ui.Style { overlay: true, blocks_input: false }) } else { ui.StyleId.none() }
 }
 
+/// The same, while also taking clicks on its own non-interactive padding and icons.
+pub fn raised_solid(mut v: ui.View<Do>, on: bool) -> ui.StyleId {
+    if on { v.style(ui.Style { overlay: true }) } else { ui.StyleId.none() }
+}
+
 /// A thin line across.
 pub fn rule(mut v: ui.View<Do>, key: str, color: ui.Color) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(color) })
