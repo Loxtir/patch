@@ -91,15 +91,18 @@ priv struct Intent { id: ui.Id, page: patch.Page, since_ms: u64, is_done: bool }
 @derive(Copy, Eq)
 priv struct Seen { frame: u64, scrolled: f32, h: f32 }
 
+/// One bulk-queued page together with the effective mode (`.Viewport` or `.Render`) that queued it.
+priv struct Waiting { page: patch.Page, mode: PrefetchMode }
+
 /// Decides which pages to load ahead of time. It only looks at the window and the clock.
 pub struct Prefetcher {
     /// The pages to load now, best first, until there is room for them. When links count for being
     /// there, these are the ones that are there now.
     pub waiting: Vec<patch.Page> = []
-    /// Pages triggered by hover/focus dwell (exempt from `MAX_BULK_COST`).
+    /// Pages triggered by hover/focus dwell (exempt from `MAX_BULK_COST` and `MAX_RENDER_PREFETCH_PAGES`).
     priv waiting_hover: Vec<patch.Page> = []
     /// Pages triggered by viewport/render scanning (subject to `MAX_BULK_COST`).
-    priv waiting_bulk: Vec<patch.Page> = []
+    priv waiting_bulk: Vec<Waiting> = []
     priv visit: Option<u64> = .None
     priv pointer: Option<Intent> = .None
     priv keyboard: Option<Intent> = .None
@@ -109,10 +112,12 @@ pub struct Prefetcher {
     priv seen: Option<Seen> = .None
     /// The pages of this visit that are dealt with, and how many requests each came to.
     priv done: Map<patch.Page, u64>
+    /// Pages dealt with specifically via `.Render` mode (counted against `MAX_RENDER_PREFETCH_PAGES`).
+    priv render_done: Set<patch.Page>
     priv is_paused: bool = false
 }
 
-pub fn Prefetcher.new() -> Prefetcher { Prefetcher { done: Map.new() } }
+pub fn Prefetcher.new() -> Prefetcher { Prefetcher { done: Map.new(), render_done: Set.new() } }
 
 /// Whether `page` is currently waiting due to explicit hover/focus intent rather than bulk scanning.
 pub fn Prefetcher.is_hover_waiting(p: Prefetcher, page: patch.Page) -> bool { p.waiting_hover.contains(page) }
@@ -120,8 +125,8 @@ pub fn Prefetcher.is_hover_waiting(p: Prefetcher, page: patch.Page) -> bool { p.
 priv fn Prefetcher.sync_waiting(mut p: Prefetcher) {
     p.waiting.clear()
     for page in p.waiting_hover { p.waiting.push(page.clone()) }
-    for page in p.waiting_bulk {
-        if !p.waiting.contains(page) { p.waiting.push(page.clone()) }
+    for item in p.waiting_bulk {
+        if !p.waiting.contains(item.page) { p.waiting.push(item.page.clone()) }
     }
 }
 
@@ -188,27 +193,31 @@ pub fn Prefetcher.look(mut p: Prefetcher, mode: PrefetchMode, visit: u64, f: Tar
     if has_viewport || has_render {
         if scrolled != p.scrolled {
             p.scrolled = scrolled
-            p.moved_ms = .Some(now_ms)
-            // Whatever still waits may be gone from the screen.
-            if !has_render { p.waiting_bulk.clear() }
+            // Drop only waiting entries whose effective mode is `.Viewport`; keep `.Hover` and `.Render` intact.
+            p.waiting_bulk.retain { w => w.mode != .Viewport }
+            if has_viewport { p.moved_ms = .Some(now_ms) }
         }
         if p.moved_ms is .Some(at) {
             if now_ms < at + SCROLL_SETTLE_MS { p.sync_waiting(); return }
             p.moved_ms = .None
             p.seen = .None
         }
-        if is_covered && !has_render {
-            p.waiting_bulk.clear()
-            p.seen = .None
-            p.sync_waiting()
-            return
+        if is_covered {
+            if has_viewport {
+                p.waiting_bulk.retain { w => w.mode != .Viewport }
+                p.seen = .None
+            }
+            if !has_render {
+                p.sync_waiting()
+                return
+            }
         }
         let seen = Seen { frame: f.count, scrolled, h: w.slab.v.vh }
         let render_only = has_render && !has_viewport
-        if p.seen != .Some(seen) && !(render_only && p.done.len() >= MAX_RENDER_PREFETCH_PAGES) {
+        if p.seen != .Some(seen) && !(render_only && p.render_done.len() >= MAX_RENDER_PREFETCH_PAGES) {
             p.seen = .Some(seen)
-            let shown: Vec<patch.Page> = []
-            let rest: Vec<patch.Page> = []
+            let shown: Vec<Waiting> = []
+            let rest: Vec<Waiting> = []
             for t in f.links {
                 let eff = t.rule.effective(mode)
                 if eff != .Viewport && eff != .Render { continue }
@@ -219,24 +228,32 @@ pub fn Prefetcher.look(mut p: Prefetcher, mode: PrefetchMode, visit: u64, f: Tar
                     p.seen = .None
                     continue
                 }
-                if is_visible(w, node.to_u64()) { shown.push(t.page.clone()) } else if eff == .Render { rest.push(t.page.clone()) }
+                if is_visible(w, node.to_u64()) {
+                    shown.push(Waiting { page: t.page.clone(), mode: eff })
+                } else if eff == .Render {
+                    rest.push(Waiting { page: t.page.clone(), mode: .Render })
+                }
             }
-            for page in rest { shown.push(page.clone()) }
-            let most = if mode == .Render || render_only {
-                if p.done.len() >= MAX_RENDER_PREFETCH_PAGES { 0 } else { MAX_RENDER_PREFETCH_PAGES - p.done.len() }
-            } else {
-                MAX_PREFETCH_WAIT
+            let visible_viewport: Set<patch.Page> = Set.new()
+            for item in shown {
+                if item.mode == .Viewport { let _ = visible_viewport.insert(item.page.clone()) }
             }
+            for item in rest { shown.push(item.clone()) }
+            let render_budget: u64 = if p.render_done.len() >= MAX_RENDER_PREFETCH_PAGES { 0 } else { MAX_RENDER_PREFETCH_PAGES - p.render_done.len() }
+            let render_queued: u64 = 0
             p.waiting_bulk.clear()
             let picked: Set<patch.Page> = Set.new()
-            for page in shown {
-                if !picked.insert(page.clone()) { continue }
-                if p.waiting_bulk.len() == most {
+            for item in shown {
+                if !picked.insert(item.page.clone()) { continue }
+                let eff = if visible_viewport.contains(item.page) { PrefetchMode.Viewport } else { item.mode }
+                if eff == .Render && render_queued >= render_budget { continue }
+                if p.waiting_bulk.len() == MAX_PREFETCH_WAIT {
                     // More than can wait: look again once some of them are dealt with.
                     p.seen = .None
                     break
                 }
-                p.waiting_bulk.push(page.clone())
+                p.waiting_bulk.push(Waiting { page: item.page.clone(), mode: eff })
+                if eff == .Render { render_queued += 1 }
             }
         }
     } else {
@@ -248,10 +265,13 @@ pub fn Prefetcher.look(mut p: Prefetcher, mode: PrefetchMode, visit: u64, f: Tar
 
 /// Takes a page off the list, for the rest of the visit when links count for being there.
 pub fn Prefetcher.finish(mut p: Prefetcher, page: patch.Page, cost: u64) {
+    let was_hover = p.waiting_hover.contains(page)
+    let was_render = !was_hover && p.waiting_bulk.any { w => w.page == page && w.mode == .Render }
     p.waiting.retain { x => x != page }
     p.waiting_hover.retain { x => x != page }
-    p.waiting_bulk.retain { x => x != page }
+    p.waiting_bulk.retain { w => w.page != page }
     p.done.insert(page.clone(), cost)
+    if was_render { let _ = p.render_done.insert(page.clone()) }
 }
 
 /// How many requests this visit has made ahead of time.
@@ -271,6 +291,7 @@ pub fn Prefetcher.resume(mut p: Prefetcher, s: patch.Store, now_ms: u64) {
     p.is_paused = false
     p.seen = .None
     p.done.retain { page, _ => is_loaded(page, s, now_ms) }
+    p.render_done.retain { page => p.done.contains(page) }
     if p.pointer is .Some(i) && i.is_done && !is_loaded(i.page, s, now_ms) { p.pointer = .Some(Intent { id: i.id, page: i.page.clone(), since_ms: i.since_ms, is_done: false }) }
     if p.keyboard is .Some(i) && i.is_done && !is_loaded(i.page, s, now_ms) { p.keyboard = .Some(Intent { id: i.id, page: i.page.clone(), since_ms: i.since_ms, is_done: false }) }
 }

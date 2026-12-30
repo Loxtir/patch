@@ -55,7 +55,10 @@ test "record_run and replay_query round-trip Dir, Blob, Thread, Contributors wit
     let .Ok((a_c, rec_c)) = run_scripted(q_contrib.clone(), [ok_str(page1), .Err { err: .RateLimited }]) else { assert false; return }
     assert rec_c.len() == 2 && rec_c[1] == .Err { err: .RateLimited }
     assert a_c is .People { people: p0, total: t0 } && p0.len() == 1 && t0 == 0
-    assert patch.replay_query(q_contrib, rec_c) is .Some(.People { people, total }) && people.len() == 1 && people[0].login == "mona" && total == 0
+    assert patch.replay_query(q_contrib.clone(), rec_c) is .Some(.People { people, total }) && people.len() == 1 && people[0].login == "mona" && total == 0
+
+    // Replay exhaustion returns .None even when count_contributors soft-catches the error!
+    assert patch.replay_query(q_contrib, [ok_str(page1)]) is .None
 
     // Run
     let q_run = patch.Query.Run { repo: r.clone(), id: 99 }
@@ -66,6 +69,16 @@ test "record_run and replay_query round-trip Dir, Blob, Thread, Contributors wit
     assert patch.replay_query(q_run.clone(), []) is .None
     assert patch.replay_query(q_run.clone(), [ok_str(RUN_JSON), ok_str(RUN_JSON)]) is .None
     assert patch.replay_query(q_run, [ok_str("not-json")]) is .None
+}
+
+test "RecordingGitHub bounds cumulative bytes before cloning and skips oversized recordings cleanly" {
+    let r = repo()
+    let q_blob = patch.Query.Blob { repo: r, rev: "main", path: "big.bin" }
+    let big: Vec<u8> = []
+    for _ in 0..(patch.MAX_ENTRY_BYTES + 16) { big.push(65) }
+    let .Ok((ans, recorded)) = run_scripted(q_blob, [.Ok { bytes: big }]) else { assert false; return }
+    assert ans is .Blob { blob } && blob.size == patch.MAX_ENTRY_BYTES + 16
+    assert recorded.len() == 0
 }
 
 test "binary entry codec round-trips all RecordedReply variants and rejects corrupt/mismatched data" {
@@ -108,7 +121,7 @@ test "binary entry codec round-trips all RecordedReply variants and rejects corr
     assert patch.decode_entry(trailing, key.clone()) is .None
 }
 
-test "disk persistence survives restart with lazy hydration, fresh staleTime skip, SWR stale, and corrupt miss fallback" {
+test "disk persistence survives restart with startup Me revalidation, fresh Repo skip, SWR stale, and corrupt miss fallback" {
     provide { std.sys.MemFs() } {
         let dir = "/cache/v1"
         let r = repo()
@@ -120,7 +133,7 @@ test "disk persistence survives restart with lazy hydration, fresh staleTime ski
         let wall_t0: u64 = 1_700_000_000_000
         let disk = patch.DiskCache.open(dir, wall_t0)
 
-        // Session 1: record and write entries to disk via write_cache_entry + DiskCache.note_saved.
+        // Session 1: record and write entries to disk via write_cache_entry + DiskCache.commit + flush.
         let .Ok((_, rec_me)) = run_scripted(q_me.clone(), [ok_str(ME_JSON)]) else { assert false; return }
         let .Ok((_, rec_repo)) = run_scripted(q_repo.clone(), [ok_str(REPO_JSON)]) else { assert false; return }
         let .Ok((_, rec_dir)) = run_scripted(q_dir.clone(), [ok_str(DIR_JSON)]) else { assert false; return }
@@ -131,15 +144,20 @@ test "disk persistence survives restart with lazy hydration, fresh staleTime ski
         let .Some(s_dir) = patch.write_cache_entry(dir, q_dir.key(), wall_t0, rec_dir) else { assert false; return }
         let .Some(s_blob) = patch.write_cache_entry(dir, q_blob.key(), wall_t0, rec_blob) else { assert false; return }
 
-        disk.note_saved(q_me.key(), s_me)
-        disk.note_saved(q_repo.key(), s_repo)
-        disk.note_saved(q_dir.key(), s_dir)
-        disk.note_saved(q_blob.key(), s_blob)
+        assert disk.commit(q_me.key(), s_me).len() == 0
+        assert disk.commit(q_repo.key(), s_repo.clone()).len() == 0
+        assert disk.commit(q_dir.key(), s_dir).len() == 0
+        assert disk.commit(q_blob.key(), s_blob.clone()).len() == 0
         assert !disk.set_account("mona")
-        assert disk.len() == 4
+        // Index writes are batched until flush().
+        assert disk.is_dirty()
+        assert (try std.sys.Fs.exists(std.path.join(dir, "index.json"))).ok() == .Some(false)
+        disk.flush()
+        assert !disk.is_dirty() && disk.len() == 4
+        assert (try std.sys.Fs.exists(std.path.join(dir, "index.json"))).ok() == .Some(true)
 
         // Corrupt q_blob's file on disk to test hydrate_miss fallback.
-        let _ = try std.sys.Fs.write_atomic(std.path.join(dir, patch.cache_file_name(q_blob.key())), [1, 2, 3])
+        let _ = try std.sys.Fs.write_atomic(std.path.join(dir, s_blob.file), [1, 2, 3])
 
         // Session 2 (20 seconds later, fresh boot with monotonic now_ms = 5_000 < 20_000!).
         let wall_t1 = wall_t0 + 20_000
@@ -153,28 +171,29 @@ test "disk persistence survives restart with lazy hydration, fresh staleTime ski
         assert store2.has_disk(q_dir.key(), boot_ms)
 
         // Sync Me, Repo, Dir, Blob:
-        // - Me & Repo are within 60s staleTime (20s old -> 40s left) => ZERO network jobs!
+        // - Me ALWAYS revalidates on startup (fresh_until_ms = 0 across restarts) while hydrating Frame 1!
+        // - Repo is within 60s staleTime (20s old -> 40s left) => ZERO network job!
         // - Dir & Blob have staleTime 0 => SWR network jobs queued immediately AND disk_loads queued!
         store2.sync([q_me.clone(), q_repo.clone(), q_dir.clone(), q_blob.clone()], 1, boot_ms)
         let net_jobs = [q.key() for q in store2.take_jobs()]
-        assert !net_jobs.contains(q_me.key()) && !net_jobs.contains(q_repo.key())
+        assert net_jobs.contains(q_me.key()) && !net_jobs.contains(q_repo.key())
         assert net_jobs.contains(q_dir.key()) && net_jobs.contains(q_blob.key())
 
         let loads = store2.take_disk_loads()
         assert loads.len() == 4
         for q in loads {
-            if disk2.read_and_replay(q) is .Some(ans) {
+            if disk2.read_and_replay(q, wall_t1) is .Some(ans) {
                 assert store2.hydrate(q, move ans, 1, boot_ms)
             } else {
                 store2.hydrate_miss(q.clone(), 1, boot_ms)
             }
         }
-        // Me, Repo, Dir hydrated immediately!
+        // Me, Repo, Dir hydrated immediately for Frame 1!
         assert store2.look(q_me.clone()) is .Some(.Me { me }) && me.login == "mona"
         assert store2.repo(r) is .Some(info) && info.issues == 3
         assert store2.dir(r, "", "") is .Some(entries) && entries.len() == 2
-        // Dir's SWR background refresh is still marked loading, while fresh Me & Repo are not.
-        assert !store2.is_loading(q_me.clone()) && !store2.is_loading(q_repo.clone()) && store2.is_loading(q_dir.clone())
+        // Me & Dir have background verification/refresh loading, while fresh Repo does not.
+        assert store2.is_loading(q_me.clone()) && !store2.is_loading(q_repo.clone()) && store2.is_loading(q_dir.clone())
         // Corrupt Blob triggered disk_deletes without duplicating its already-queued SWR job.
         assert store2.take_jobs().len() == 0
         let dels = store2.take_disk_deletes()
@@ -188,17 +207,17 @@ test "disk persistence survives restart with lazy hydration, fresh staleTime ski
         store2.sync([q_repo.clone()], 3, boot_ms + 40_000)
         assert [q.key() for q in store2.take_jobs()] == [q_repo.key()]
 
-        // Also verify fresh Me corrupt fallback DOES enqueue a network job via hydrate_miss!
-        let _ = try std.sys.Fs.write_atomic(std.path.join(dir, patch.cache_file_name(q_me.key())), [9, 9])
+        // Also verify fresh Repo corrupt fallback DOES enqueue a network job via hydrate_miss!
+        let _ = try std.sys.Fs.write_atomic(std.path.join(dir, s_repo.file), [9, 9])
         let store3 = patch.Store.new()
         store3.seed_disk(disk2.seed_entries(), boot_ms, wall_t1)
-        store3.sync([q_me.clone()], 1, boot_ms)
+        store3.sync([q_repo.clone()], 1, boot_ms)
         assert store3.take_jobs().len() == 0
         let loads3 = store3.take_disk_loads()
         assert loads3.len() == 1
-        assert disk2.read_and_replay(loads3[0]) is .None
+        assert disk2.read_and_replay(loads3[0], wall_t1) is .None
         store3.hydrate_miss(loads3[0].clone(), 1, boot_ms)
-        assert [q.key() for q in store3.take_jobs()] == [q_me.key()] && store3.is_loading(q_me)
+        assert [q.key() for q in store3.take_jobs()] == [q_repo.key()] && store3.is_loading(q_repo)
     }
 }
 
@@ -221,7 +240,7 @@ test "u64 monotonic clock safety when uptime is much smaller than disk entry age
     assert s.next_gc_ms() is .None
 }
 
-test "DiskCache.open prunes 24h expired, future-skewed, and orphan .bin files" {
+test "DiskCache.open prunes 24h expired, future-skewed, oversized index, and orphan .bin files" {
     provide { std.sys.MemFs() } {
         let dir = "/cache/prune"
         let wall_now: u64 = 1_700_200_000_000
@@ -233,9 +252,16 @@ test "DiskCache.open prunes 24h expired, future-skewed, and orphan .bin files" {
         let .Some(s_ok) = patch.write_cache_entry(dir, q_ok.key(), wall_now - 1_000, [ok_str(ME_JSON)]) else { assert false; return }
         let .Some(s_old) = patch.write_cache_entry(dir, q_old.key(), wall_now - patch.GC_TIME_MS, [ok_str("{}")]) else { assert false; return }
         let .Some(s_future) = patch.write_cache_entry(dir, q_future.key(), wall_now + patch.MAX_FUTURE_SKEW_MS + 1, [ok_str("{}")]) else { assert false; return }
-        d.note_saved(q_ok.key(), s_ok)
-        d.note_saved(q_old.key(), s_old)
-        d.note_saved(q_future.key(), s_future)
+        let _ = d.commit(q_ok.key(), s_ok.clone())
+        let _ = d.commit(q_old.key(), s_old.clone())
+        let _ = d.commit(q_future.key(), s_future.clone())
+        d.flush()
+
+        // read_entry rejects expired and future-skewed entries even before re-opening!
+        assert d.read_entry(q_ok.key(), wall_now) is .Some(_)
+        assert d.read_entry(q_old.key(), wall_now) is .None
+        assert d.read_entry(q_future.key(), wall_now) is .None
+        assert d.read_entry(q_ok.key(), wall_now - 1_000 + patch.GC_TIME_MS) is .None
 
         // Plant an unindexed orphan .bin file.
         let orphan = std.path.join(dir, "orphan.bin")
@@ -244,58 +270,132 @@ test "DiskCache.open prunes 24h expired, future-skewed, and orphan .bin files" {
         // Re-open: only q_ok survives; expired, future-skewed, and orphan files are deleted!
         let d2 = patch.DiskCache.open(dir, wall_now)
         assert d2.len() == 1
-        assert (try std.sys.Fs.exists(std.path.join(dir, patch.cache_file_name(q_ok.key())))).ok() == .Some(true)
-        assert (try std.sys.Fs.exists(std.path.join(dir, patch.cache_file_name(q_old.key())))).ok() == .Some(false)
-        assert (try std.sys.Fs.exists(std.path.join(dir, patch.cache_file_name(q_future.key())))).ok() == .Some(false)
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_ok.file))).ok() == .Some(true)
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_old.file))).ok() == .Some(false)
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_future.file))).ok() == .Some(false)
         assert (try std.sys.Fs.exists(orphan)).ok() == .Some(false)
+
+        // Oversized index.json (> MAX_INDEX_BYTES) is rejected cleanly and wipes unindexed files.
+        let huge: Vec<u8> = []
+        for _ in 0..(patch.MAX_INDEX_BYTES + 16) { huge.push(32) }
+        let _ = try std.sys.Fs.write_atomic(std.path.join(dir, "index.json"), huge)
+        let d3 = patch.DiskCache.open(dir, wall_now)
+        assert d3.len() == 0
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_ok.file))).ok() == .Some(false)
     }
 }
 
-test "account switch wipes disk cache and resets Store disk index and inactive/hydrated answers" {
+test "account switch and SignedOut bump account_gen, wipe private data, and delete stale previous-gen staged files" {
     provide { std.sys.MemFs() } {
         let dir = "/cache/acct"
         let wall_now: u64 = 1_700_300_000_000
         let d = patch.DiskCache.open(dir, wall_now)
         let q_me = patch.Query.Me
         let q_priv = patch.Query.Dir { repo: repo("secret"), rev: "", path: "" }
-        let q_inactive = patch.Query.MyRepos
+        let q_other = patch.Query.Dir { repo: repo("late"), rev: "", path: "" }
+        let q_pref = patch.Query.MyRepos
 
         let .Ok((_, rec_dir)) = run_scripted(q_priv.clone(), [ok_str(DIR_JSON)]) else { assert false; return }
-        let .Some(s_priv) = patch.write_cache_entry(dir, q_priv.key(), wall_now, rec_dir) else { assert false; return }
-        let .Some(s_inact) = patch.write_cache_entry(dir, q_inactive.key(), wall_now, [ok_str("{}")]) else { assert false; return }
-        d.note_saved(q_priv.key(), s_priv)
-        d.note_saved(q_inactive.key(), s_inact)
+        let .Some(s_priv) = patch.write_cache_entry(dir, q_priv.key(), wall_now, rec_dir.clone()) else { assert false; return }
+        let _ = d.commit(q_priv.key(), s_priv.clone())
         assert !d.set_account("alice")
-        assert d.len() == 2
+        d.flush()
+        assert d.len() == 1
 
         let s = patch.Store.new()
+        assert s.account_gen == 0
         s.seed_disk(d.seed_entries(), 1_000, wall_now)
-        // Hydrate q_priv as active, and put an inactive in-memory answer for another repo.
-        s.sync([q_me.clone(), q_priv.clone()], 1, 1_000)
+        // Hydrate q_priv and leave q_other in flight, plus a prefetch in flight.
+        s.sync([q_me.clone(), q_priv.clone(), q_other.clone()], 1, 1_000)
         let _ = s.take_jobs()
         let loads = s.take_disk_loads()
         assert loads.len() == 1
-        let .Some(ans) = d.read_and_replay(loads[0]) else { assert false; return }
+        let .Some(ans) = d.read_and_replay(loads[0], wall_now) else { assert false; return }
         assert s.hydrate(loads[0], move ans, 1, 1_000)
-        assert s.look(q_priv.clone()) is .Some(_)
-        s.land(patch.Landed { key: patch.Query.FindRepos { text: "old" }.key(), result: .Ok(.Repos { repos: [] }) }, 1_000)
-        assert s.look(.FindRepos { text: "old" }) is .Some(_)
+        assert s.look(q_priv.clone()) is .Some(_) && s.flying == 3
 
-        // Switch to "bob": disk is wiped and Store clears disk index, inactive memory, and Alice's hydrated answer!
-        s.land(patch.Landed { key: q_me.key(), result: .Ok(.Me { me: patch.Actor { login: "bob", avatar: "" } }) }, 1_100)
+        // Switch from alice -> bob: bumps account_gen, wipes disk + all old answers/inflight, keeps bob's Me!
         assert d.set_account("bob")
-        s.reset_for_account_switch()
-
+        d.flush()
+        let bob_me = patch.Answer.Me { me: patch.Actor { login: "bob", avatar: "" } }
+        s.reset_for_account_switch(.Some(bob_me), 1_100)
+        assert s.account_gen == 1 && s.flying == 0 && s.prefetch_flying == 0
         assert d.account == "bob" && d.len() == 0 && d.bytes() == 0
-        assert (try std.sys.Fs.exists(std.path.join(dir, patch.cache_file_name(q_priv.key())))).ok() == .Some(false)
-        assert !s.has_disk(q_inactive.key(), 1_100)
-        assert s.look(q_priv) is .None
-        assert s.look(.FindRepos { text: "old" }) is .None
-        assert s.look(q_me) is .Some(.Me { me }) && me.login == "bob"
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_priv.file))).ok() == .Some(false)
+        assert s.look(q_priv.clone()) is .None && !s.has_disk(q_priv.key(), 1_100)
+        assert s.look(q_me.clone()) is .Some(.Me { me }) && me.login == "bob"
+
+        // Stale gen=0 worker finishes AFTER switch and writes a staged file from Alice's account!
+        let .Some(s_late) = patch.write_cache_entry(dir, q_other.key(), wall_now + 100, rec_dir.clone()) else { assert false; return }
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_late.file))).ok() == .Some(true)
+        s.land(patch.Landed { key: q_other.key(), result: .Ok(.Dir { entries: [], newest: .None, all: 0 }), disk: .Some(s_late.clone()), gen: 0 }, 1_150)
+        // Ignored completely: no answer installed, flying stays 0, staged file queued for deletion!
+        assert s.look(q_other.clone()) is .None && s.flying == 0 && s.take_disk_saves().len() == 0
+        let stale_files = s.take_disk_delete_files()
+        assert stale_files == [s_late.file.clone()]
+        d.delete_files(stale_files)
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_late.file))).ok() == .Some(false)
+
+        // SignedOut: wipes Bob's data, clears disk account, bumps account_gen to 2, keeps no Me.
+        s.sync([q_me.clone(), q_pref.clone()], 2, 1_200)
+        let _ = s.take_jobs()
+        d.clear_account()
+        d.flush()
+        s.reset_for_account_switch(.None, 1_250)
+        assert s.account_gen == 2 && s.flying == 0 && d.account == "" && d.len() == 0
+        assert s.look(q_me) is .None && !s.has_any_cached()
+
+        // Stale gen=1 response arriving after SignedOut is ignored and its staged file deleted.
+        let .Some(s_bob_late) = patch.write_cache_entry(dir, q_pref.key(), wall_now + 200, [ok_str("{}")]) else { assert false; return }
+        s.land(patch.Landed { key: q_pref.key(), result: .Ok(.Repos { repos: [] }), disk: .Some(s_bob_late.clone()), gen: 1 }, 1_300)
+        assert s.look(q_pref) is .None && s.flying == 0
+        let bob_stale = s.take_disk_delete_files()
+        assert bob_stale == [s_bob_late.file.clone()]
+        d.delete_files(bob_stale)
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_bob_late.file))).ok() == .Some(false)
     }
 }
 
-test "drop_issues schedules disk deletion for both unhydrated and hydrated entries" {
+test "staged unique filenames: rejecting a stale response deletes only its own staged file and preserves newer committed file" {
+    provide { std.sys.MemFs() } {
+        let dir = "/cache/staged"
+        let wall_now: u64 = 1_700_350_000_000
+        let d = patch.DiskCache.open(dir, wall_now)
+        let q = patch.Query.Blob { repo: repo(), rev: "main", path: "a.txt" }
+
+        // Two writes for the exact same key and timestamp get distinct staged filenames.
+        let .Some(s_old) = patch.write_cache_entry(dir, q.key(), wall_now, [ok_str("old\n")]) else { assert false; return }
+        let .Some(s_new) = patch.write_cache_entry(dir, q.key(), wall_now, [ok_str("new\n")]) else { assert false; return }
+        assert s_old.file != s_new.file
+
+        // Commit s_new as the current valid entry.
+        assert d.commit(q.key(), s_new.clone()).len() == 0
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_old.file))).ok() == .Some(true)
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_new.file))).ok() == .Some(true)
+
+        // Reject a stale response carrying s_old (e.g. from older account_gen or invalidated in-flight).
+        let s = patch.Store.new()
+        s.reset_for_account_switch(.None, 1_000)
+        s.land(patch.Landed { key: q.key(), result: .Ok(.Blob { blob: patch.Blob { size: 4, lines: [], is_binary: false } }), disk: .Some(s_old.clone()), gen: 0 }, 1_050)
+        let files = s.take_disk_delete_files()
+        assert files == [s_old.file.clone()]
+        assert s.take_disk_deletes().len() == 0
+        d.delete_files(files)
+
+        // ONLY s_old was deleted; s_new remains intact and readable!
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_old.file))).ok() == .Some(false)
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_new.file))).ok() == .Some(true)
+        assert d.read_and_replay(q.clone(), wall_now) is .Some(.Blob { blob }) && blob.size == 4
+
+        // Replacing s_new with s_newest via commit deletes s_new and keeps s_newest.
+        let .Some(s_newest) = patch.write_cache_entry(dir, q.key(), wall_now + 10, [ok_str("newest\n")]) else { assert false; return }
+        assert d.commit(q.key(), s_newest.clone()).len() == 0
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_new.file))).ok() == .Some(false)
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_newest.file))).ok() == .Some(true)
+    }
+}
+
+test "drop_issues and sweep cancel pending disk_loads and Store.hydrate rejects invalidated or expired entries" {
     provide { std.sys.MemFs() } {
         let dir = "/cache/drop"
         let wall_now: u64 = 1_700_400_000_000
@@ -305,49 +405,96 @@ test "drop_issues schedules disk deletion for both unhydrated and hydrated entri
         let q_issues = patch.Query.Tickets { repo: r.clone(), pulls: false, search: patch.OPEN, page: 1 }
         let q_pulls = patch.Query.Tickets { repo: r.clone(), pulls: true, search: patch.OPEN, page: 1 }
 
-        for q in [q_repo.clone(), q_issues.clone(), q_pulls.clone()] {
-            let .Some(saved) = patch.write_cache_entry(dir, q.key(), wall_now, [ok_str(REPO_JSON)]) else { assert false; return }
-            d.note_saved(q.key(), saved)
-        }
+        let .Some(s_repo) = patch.write_cache_entry(dir, q_repo.key(), wall_now, [ok_str(REPO_JSON)]) else { assert false; return }
+        let .Some(s_issues) = patch.write_cache_entry(dir, q_issues.key(), wall_now, [ok_str(REPO_JSON)]) else { assert false; return }
+        let .Some(s_pulls) = patch.write_cache_entry(dir, q_pulls.key(), wall_now - patch.GC_TIME_MS + 5_000, [ok_str(REPO_JSON)]) else { assert false; return }
+        let _ = d.commit(q_repo.key(), s_repo.clone())
+        let _ = d.commit(q_issues.key(), s_issues.clone())
+        let _ = d.commit(q_pulls.key(), s_pulls.clone())
         assert d.len() == 3
 
         let s = patch.Store.new()
         s.seed_disk(d.seed_entries(), 1_000, wall_now)
-        // Hydrate q_repo into memory while leaving q_issues and q_pulls unhydrated on disk.
-        s.sync([q_repo.clone()], 1, 1_000)
-        let loads = s.take_disk_loads()
-        assert loads.len() == 1
-        let .Some(ans) = d.read_and_replay(loads[0]) else { assert false; return }
-        assert s.hydrate(loads[0], move ans, 1, 1_000)
-
+        // Queue all three for lazy disk hydration, then invalidate issues BEFORE taking disk_loads!
+        s.sync([q_repo.clone(), q_issues.clone(), q_pulls.clone()], 1, 1_000)
         s.drop_issues(r)
+
+        let loads = [q.key() for q in s.take_disk_loads()]
+        assert !loads.contains(q_repo.key()) && !loads.contains(q_issues.key()) && loads.contains(q_pulls.key())
+        // Attempting to hydrate an invalidated entry directly is rejected by Store.hydrate!
+        assert !s.hydrate(q_issues.clone(), .Tickets { tickets: [], total: 0, open: 0, closed: 0 }, 1, 1_000)
+        assert s.look(q_issues.clone()) is .None
+
         let dels = s.take_disk_deletes()
         assert dels.contains(q_repo.key()) && dels.contains(q_issues.key()) && !dels.contains(q_pulls.key())
         d.delete_keys(dels)
         assert d.len() == 1
-        assert (try std.sys.Fs.exists(std.path.join(dir, patch.cache_file_name(q_issues.key())))).ok() == .Some(false)
-        assert (try std.sys.Fs.exists(std.path.join(dir, patch.cache_file_name(q_pulls.key())))).ok() == .Some(true)
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_issues.file))).ok() == .Some(false)
+        assert (try std.sys.Fs.exists(std.path.join(dir, s_pulls.file))).ok() == .Some(true)
+
+        // Sweep cancels pending disk_loads for expired entries and Store.hydrate rejects expired entries!
+        s.sync([q_pulls.clone()], 2, 1_100)
+        s.sweep(6_000) // 1_000 + 5_000 remaining lifetime = 6_000!
+        assert s.take_disk_loads().len() == 0
+        assert !s.hydrate(q_pulls.clone(), .Tickets { tickets: [], total: 0, open: 0, closed: 0 }, 2, 6_000)
+        assert s.look(q_pulls) is .None
     }
 }
 
-test "DiskCache enforces MAX_DISK_ENTRIES by evicting oldest wall_ms first" {
+test "DiskCache LRU eviction returns evicted keys and Store.forget_disk keeps disk index and on_disk in sync" {
     provide { std.sys.MemFs() } {
         let dir = "/cache/cap"
         let wall_base: u64 = 1_700_500_000_000
         let d = patch.DiskCache.open(dir, wall_base + 10_000)
+        let s = patch.Store.new()
         let total = patch.MAX_DISK_ENTRIES + 5
+        let files: Vec<str> = []
+        let all_evicted: Vec<str> = []
+
         for i in 0..total {
-            let key = "find-repos q$i"
+            let q = patch.Query.FindRepos { text: "q$i" }
+            let key = q.key()
             let .Some(saved) = patch.write_cache_entry(dir, key.clone(), wall_base + i, [ok_str("{}")]) else { assert false; return }
-            d.note_saved(key, saved)
+            files.push(saved.file.clone())
+            if i == 0 {
+                // Keep q0 in memory with on_disk = true!
+                s.sync([q.clone()], i + 1, 1_000 + i)
+                let _ = s.take_jobs()
+                s.land(patch.Landed { key: key.clone(), result: .Ok(.Repos { repos: [] }), disk: .Some(saved.clone()) }, 1_000 + i)
+                let _ = s.take_disk_saves()
+            } else if i == 1 {
+                // Keep q1 unhydrated in Store.disk!
+                s.seed_disk([(key.clone(), wall_base + i)], 1_000 + i, wall_base + 10_000)
+                assert s.has_disk(key.clone(), 1_000 + i)
+            }
+            let evicted = d.commit(key, saved)
+            if evicted.len() > 0 {
+                for ek in evicted { all_evicted.push(ek.clone()) }
+                s.forget_disk(evicted)
+            }
         }
+        d.flush()
         assert d.len() == patch.MAX_DISK_ENTRIES
+        assert all_evicted.len() == 5
+        assert all_evicted.contains("find-repos q0") && all_evicted.contains("find-repos q1")
+        // Unhydrated q1 was removed from Store.disk by forget_disk!
+        assert !s.has_disk("find-repos q1", 2_000)
         // Oldest 5 (0..5) were evicted and deleted; newest (5..total) remain.
         for i in 0..5 {
-            assert (try std.sys.Fs.exists(std.path.join(dir, patch.cache_file_name("find-repos q$i")))).ok() == .Some(false)
+            assert (try std.sys.Fs.exists(std.path.join(dir, files[i]))).ok() == .Some(false)
         }
-        assert (try std.sys.Fs.exists(std.path.join(dir, patch.cache_file_name("find-repos q5")))).ok() == .Some(true)
-        assert (try std.sys.Fs.exists(std.path.join(dir, patch.cache_file_name("find-repos q${total - 1}")))).ok() == .Some(true)
+        assert (try std.sys.Fs.exists(std.path.join(dir, files[5]))).ok() == .Some(true)
+        assert (try std.sys.Fs.exists(std.path.join(dir, files[total - 1]))).ok() == .Some(true)
+
+        // Evict q0 from memory under ROOM: because forget_disk cleared on_disk, q0 must NOT reappear in Store.disk!
+        for i in 0..260 {
+            let q = patch.Query.FindRepos { text: "mem$i" }
+            s.sync([q.clone()], 1_000 + i, 5_000 + i)
+            let _ = s.take_jobs()
+            s.land(patch.Landed { key: q.key(), result: .Ok(.Repos { repos: [] }) }, 5_000 + i)
+        }
+        assert s.look(.FindRepos { text: "q0" }) is .None
+        assert !s.has_disk("find-repos q0", 6_000)
 
         // Re-opening preserves the 500 surviving entries.
         let d2 = patch.DiskCache.open(dir, wall_base + 10_000)
@@ -355,7 +502,43 @@ test "DiskCache enforces MAX_DISK_ENTRIES by evicting oldest wall_ms first" {
     }
 }
 
-test "work_cached records and writes entries off-thread and Store.take_disk_saves/deletes handles stale discards" {
+test "failed disk write (disk: None) clears prev_on_disk and schedules deletion of older disk file" {
+    provide { std.sys.MemFs() } {
+        let dir = "/cache/none"
+        let wall_now: u64 = 1_700_550_000_000
+        let d = patch.DiskCache.open(dir, wall_now)
+        let q = patch.Query.MyRepos
+        let .Some(s1) = patch.write_cache_entry(dir, q.key(), wall_now, [ok_str("{}")]) else { assert false; return }
+
+        let s = patch.Store.new()
+        s.sync([q.clone()], 1, 1_000)
+        let _ = s.take_jobs()
+        s.land(patch.Landed { key: q.key(), result: .Ok(.Repos { repos: [] }), disk: .Some(s1.clone()) }, 1_050)
+        for item in s.take_disk_saves() { let _ = d.commit(item.0, item.1) }
+        assert d.len() == 1
+
+        // Re-fetch lands fresh .Ok answer with disk: .None (e.g. > 8 MiB or write failure).
+        s.sync([q.clone()], 2, 2_000)
+        let _ = s.take_jobs()
+        s.land(patch.Landed { key: q.key(), result: .Ok(.Repos { repos: [] }), disk: .None }, 2_050)
+        let dels = s.take_disk_deletes()
+        assert dels == [q.key()]
+        d.delete_keys(dels)
+        assert d.len() == 0
+        assert (try std.sys.Fs.exists(std.path.join(dir, s1.file))).ok() == .Some(false)
+
+        // Evicting q from memory under ROOM must NOT resurrect it into Store.disk!
+        for i in 0..260 {
+            let other = patch.Query.FindRepos { text: "fill$i" }
+            s.sync([other.clone()], 10 + i, 3_000 + i)
+            let _ = s.take_jobs()
+            s.land(patch.Landed { key: other.key(), result: .Ok(.Repos { repos: [] }) }, 3_000 + i)
+        }
+        assert s.look(q.clone()) is .None && !s.has_disk(q.key(), 4_000)
+    }
+}
+
+test "work_cached records, stamps account_gen, and stale discards delete only rejected staged files" {
     provide { std.sys.MemFs(), std.sys.Clock.Live } {
         let dir = "/cache/worker"
         let r = repo()
@@ -366,13 +549,13 @@ test "work_cached records and writes entries off-thread and Store.take_disk_save
         let wall_now = patch.wall_now_ms()
         let disk = patch.DiskCache.open(dir, wall_now)
 
-        let jobs = std.sync.Channel.new<patch.Query>(4)
+        let jobs = std.sync.Channel.new<(patch.Query, u64)>(4)
         let out = std.sync.Channel.new<patch.Landed>(4)
         let replies = std.sync.Channel.new<patch.RecordedReply>(4)
         let _ = replies.try_send(ok_str(ME_JSON))
         let _ = replies.try_send(ok_str(tickets_json))
-        let _ = jobs.try_send(q_me.clone())
-        let _ = jobs.try_send(q_issues.clone())
+        let _ = jobs.try_send((q_me.clone(), 0))
+        let _ = jobs.try_send((q_issues.clone(), 0))
         jobs.close()
 
         provide { ScriptedGitHub(replies) } {
@@ -381,24 +564,55 @@ test "work_cached records and writes entries off-thread and Store.take_disk_save
         std.sync.Channel.release(move replies)
         std.sync.Channel.release(move jobs)
         let landed = std.sync.Channel.into_vec(move out)
-        assert landed.len() == 2
+        assert landed.len() == 2 && landed[0].gen == 0 && landed[1].gen == 0
+        let .Some(issues_saved) = landed[1].disk.clone() else { assert false; return }
 
         let s = patch.Store.new()
         s.sync([q_me.clone(), q_issues.clone()], 1, 1_000)
         let _ = s.take_jobs()
-        // Invalidate issues while q_issues is in-flight so its landed disk write is discarded and deleted!
+        // Invalidate issues while q_issues is in-flight so its landed staged file is discarded and deleted!
         s.drop_issues(r)
         for item in move landed { s.land(move item, 1_050) }
 
         let saves = s.take_disk_saves()
-        let deletes = s.take_disk_deletes()
+        let delete_files = s.take_disk_delete_files()
         assert saves.len() == 1 && saves[0].0 == q_me.key()
-        assert deletes.contains(q_issues.key())
-        for item in move saves { disk.note_saved(item.0, item.1) }
-        disk.delete_keys(deletes)
+        assert delete_files == [issues_saved.file.clone()]
+        for item in move saves { let _ = disk.commit(item.0, item.1) }
+        disk.delete_files(delete_files)
+        disk.flush()
 
         assert disk.len() == 1
-        assert disk.read_and_replay(q_me) is .Some(.Me { me }) && me.login == "mona"
-        assert (try std.sys.Fs.exists(std.path.join(dir, patch.cache_file_name(q_issues.key())))).ok() == .Some(false)
+        assert disk.read_and_replay(q_me, wall_now) is .Some(.Me { me }) && me.login == "mona"
+        assert (try std.sys.Fs.exists(std.path.join(dir, issues_saved.file))).ok() == .Some(false)
+    }
+}
+
+test "POSIX cache directories use 0o700 and cache files use 0o600 permissions" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("patch-cache-perms-") else { assert false; return }
+        defer tmp.close_quiet()
+        let cache_parent = std.path.join(tmp.path(), "patch/cache")
+        let dir = std.path.join(cache_parent, "v1")
+        let wall_now = patch.wall_now_ms()
+        let d = patch.DiskCache.open(dir.clone(), wall_now)
+        let q = patch.Query.Me
+        let .Some(saved) = patch.write_cache_entry(dir.clone(), q.key(), wall_now, [ok_str(ME_JSON)]) else {
+            assert false
+            return
+        }
+        let _ = d.commit(q.key(), saved.clone())
+        d.flush()
+
+        let st_parent = try std.sys.Fs.stat(cache_parent)
+        let st_dir = try std.sys.Fs.stat(dir.clone())
+        let st_bin = try std.sys.Fs.stat(std.path.join(dir.clone(), saved.file))
+        let st_idx = try std.sys.Fs.stat(std.path.join(dir, "index.json"))
+
+        assert st_parent is .Ok(sp) && (sp.mode & 0o777) == 0o700
+        assert st_dir is .Ok(sd) && (sd.mode & 0o777) == 0o700
+        assert st_bin is .Ok(sb) && (sb.mode & 0o777) == 0o600
+        assert st_idx is .Ok(si) && (si.mode & 0o777) == 0o600
     }
 }

@@ -415,6 +415,7 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
 
 /// Files an answer from a worker.
 pub fn App.land(mut a: App, move l: patch.Landed) {
+    if l.gen != a.store.account_gen { a.store.land(move l, a.now_ms); return }
     // Nothing on screen waits for a prefetch.
     if a.store.is_prefetching(l.key) { a.store.land(move l, a.now_ms); return }
     // An answer that replaces another may read differently. Other layouts stay.

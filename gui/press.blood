@@ -51,6 +51,15 @@ pub fn on_act(mut v: ui.View<Do>, move act: Do) {
     v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Pass }
 }
 
+/// Whether `page` is a repository file or non-root subfolder view (which opts out of prefetching).
+pub fn is_file_or_folder_page(page: patch.Page) -> bool {
+    match page {
+        .File { .. } => true
+        .Code { path, .. } => !path.is_empty()
+        _ => false
+    }
+}
+
 /// Makes the last thing drawn a link. Without an address it isn't one: it is a button if it does
 /// something else, and nothing at all if it doesn't.
 pub fn on_link(mut v: ui.View<Do>, move to: Link) needs { Targets } {
@@ -59,6 +68,7 @@ pub fn on_link(mut v: ui.View<Do>, move to: Link) needs { Targets } {
         .Page { prefetch, .. } | .Both { prefetch, .. } => prefetch
         .Web { .. } => .Follow
     }
+    let is_follow_href = to is .Both { act: .Follow { .. }, .. }
     let page: Option<patch.Page> = if v.is_probe { .None } else {
         match to {
             .Page { page, .. } => .Some(page.clone())
@@ -73,7 +83,14 @@ pub fn on_link(mut v: ui.View<Do>, move to: Link) needs { Targets } {
         .Web { url } => if !url.is_empty() { on_link_fn(mut v, .Browse { url: url.clone() }) { url.clone() } }
         .Both { act, url, .. } => if url.is_empty() { on_act(mut v, move act) } else { on_link_fn(mut v, move act) { url.clone() } }
     }
-    if page is .Some(p) && node_of(v, before) is .Some(id) { Targets.found(id, p, rule) }
+    if page is .Some(p) && node_of(v, before) is .Some(id) {
+        let effective_rule = if is_follow_href && rule == .Follow && is_file_or_folder_page(p) {
+            PrefetchRule.Force { mode: .None }
+        } else {
+            rule
+        }
+        Targets.found(id, p, effective_rule)
+    }
 }
 
 /// The control whose click sends message `msg`. `v.last_id()` would be the last thing in it.
