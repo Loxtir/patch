@@ -1,189 +1,167 @@
 ---
+import "../styles/fonts.css"
+import "../styles/cloth.css"
 import { host, real, version } from "../site"
 
-const ways = [
-  { os: "macOS and Linux", command: `curl -fsSL https://${host}/install.sh | sh` },
-  { os: "Windows, in PowerShell", command: `irm https://${host}/install.ps1 | iex` },
-]
-const shots = [
-  { name: "diff", alt: "A pull request's changed files in Patch, with a file tree beside the diff" },
-  { name: "code", alt: "A repository's code page in Patch, with its files, releases and languages" },
-]
+const unixCmd = `curl -fsSL https://${host}/install.sh | sh`
+const winCmd = `irm https://${host}/install.ps1 | iex`
 ---
 
 <!doctype html>
 <html lang="en" data-commit={process.env["GITHUB_SHA"]}>
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Patch</title>
-    <meta name="description" content="A GitHub client for your desktop." />
-    {!real && <meta name="robots" content="noindex" />}
-    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-  </head>
-  <body>
-    <main>
-      <h1><img src="/icon.svg" alt="" width="56" height="56" />Patch</h1>
-      <p class="lead">A GitHub client for your desktop.</p>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Patch</title>
+<meta name="description" content="A fully native GitHub client for macOS, Linux and Windows.">
+{!real && <meta name="robots" content="noindex">}
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/barlowc-500.woff2">
+<link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/barlowc-600.woff2">
+<link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/jbmono.woff2">
+</head>
+<body>
+<div id="page">
+  <div id="felt" aria-hidden="true"><i></i></div>
+  <canvas id="cloth" aria-hidden="true"></canvas>
+  <h1>Patch. Fully native GitHub client.</h1>
+  <nav class="at" id="nav"><a href="https://blood-lang.org">Blood</a><a href="https://github.com/smrdotgg/patch">GitHub</a></nav>
+  <p class="at name sys" id="mac">macOS</p><p class="at name sys" id="linux">Linux</p><p class="at name sys" id="windows">Windows</p>
+  {version ? (
+    <div class="at tape" id="tape" data-install data-unix={unixCmd} data-win={winCmd}>
+      <div class="tabs"><div role="tablist" aria-label="Your system" style="display:contents"><button role="tab" data-os="unix">macOS, Linux</button><button role="tab" data-os="win">Windows</button></div><span class="size">(<span data-size></span><span class="dl"> download</span>)</span></div>
+      <div class="cmd"><code data-cmd>{unixCmd}</code><button data-copy={unixCmd}>Copy</button></div>
+    </div>
+  ) : (
+    <div class="at tape" id="tape">Coming soon.</div>
+  )}
+  <h2>Smart caching</h2><p class="at" id="cached">Pages you visit are cached on your disk.</p>
+  <button class="at" id="wifi" role="switch" aria-checked="true"><i><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="19" fill="#f3e6c8"/><circle cx="20" cy="20" r="18" fill="none" stroke="#fff" stroke-width="1.500"/><circle cx="20" cy="20" r="12.500" fill="#e6d4ac" stroke="#bfa877" stroke-width="1.300"/><g fill="#4a3a1e"><circle cx="16" cy="16" r="2.300"/><circle cx="24" cy="16" r="2.300"/><circle cx="16" cy="24" r="2.300"/><circle cx="24" cy="24" r="2.300"/></g><path d="M16 16 24 24M24 16 16 24" stroke="#c3142b" stroke-width="2.400" stroke-linecap="round"/></svg></i><span>Wi-Fi on</span></button>
+  <p class="at name on-felt" id="us-name">Patch <i>(native app)</i></p><p class="at name time on-felt" id="us-time">0.03 s</p>
+  <figure class="at win" id="us"><div><img src="/pair/p-talk.webp" width="1600" height="1000" alt="A pull request’s conversation in Patch"><img class="two off" src="/pair/p-diff.webp" width="1600" height="1000" alt="The files changed in the same pull request, in Patch"><svg class="hand" style="left:37%;top:32%" viewBox="0 0 20 26" aria-hidden="true"><path d="M2 1v20l5-4.600 3.400 7.600 3.800-1.700-3.400-7.400H18z" fill="#111" stroke="#fff" stroke-width="1.600" stroke-linejoin="round"/></svg></div><svg aria-hidden="true"><rect width="100%" height="100%"/></svg></figure>
+  <p class="at name on-felt" id="them-name">github.com <i>(website)</i></p><p class="at name time on-felt" id="them-time">0.66 s</p>
+  <figure class="at win" id="them"><div><img src="/pair/g-talk.webp" width="1600" height="1000" alt="The same conversation on github.com"><img class="two off" src="/pair/g-diff.webp" width="1600" height="1000" alt="The files changed, on github.com"><img class="dead" src="/pair/g-off.webp" width="1600" height="1000" alt="Chrome’s page for no internet, with its dinosaur"><svg class="hand" style="left:43%;top:37.6%" viewBox="0 0 20 26" aria-hidden="true"><path d="M2 1v20l5-4.600 3.400 7.600 3.800-1.700-3.400-7.400H18z" fill="#111" stroke="#fff" stroke-width="1.600" stroke-linejoin="round"/></svg></div><svg aria-hidden="true"><rect width="100%" height="100%"/></svg></figure>
+  <footer class="at" id="foot">
+    <p>Made by <a href="https://x.com/smrdotgg">smr</a> in <a href="https://blood-lang.org">Blood</a>. Not made by Anomaly or GitHub.</p>
+    <p>Needs macOS 15, 64-bit Windows, or Linux with glibc 2.39.</p>
+    <p>Pages stay cached for 24 hours.</p>
+    <p>Times are for going back to a page you already opened: median of 30 clicks on 5 pull requests, signed out of github.com, December 2026.</p>
+  </footer>
+</div>
+<script>
+import "../scripts/install.js"
+import { $, sew, wide } from "../scripts/cloth.js"
 
-      {
-        version ? (
-          <>
-            {ways.map((way) => (
-              <section>
-                <h2>{way.os}</h2>
-                <div class="command">
-                  <code>{way.command}</code>
-                  <button type="button" data-copy={way.command}>Copy</button>
-                </div>
-              </section>
-            ))}
-            <p>
-              Patch signs in through the <a href="https://cli.github.com">GitHub CLI</a>: install it and run{" "}
-              <code>gh auth login</code> once. Then open Patch from your apps, or run <code>patch-gui</code>. It keeps
-              itself up to date.
-            </p>
-          </>
-        ) : (
-          <p class="lead">Coming soon.</p>
-        )
-      }
+sew({
+  // Small enough that the two windows show at the bottom of the first screen
+  cell: (W, small) => small ? W / 78 : W < 1280 ? W / 128 : Math.min(12, Math.round(W / 144), Math.max(10, Math.floor(innerHeight / 92))),
+  margin: small => small ? 4 : 7,
+  plan(s) {
+    document.querySelectorAll(".made").forEach(e => e.remove())
+    const { m, inner, small, C, W } = s, u = small ? 1 : Math.max(1, Math.min(1.35, W / 1440))
+    let y = small ? 6 : 4
+    s.mark(m, y); s.word("Patch", m + 28, y + 2, 1, "k"); s.right("#nav", y + (small ? 2 : 3)); y += small ? 17 : 16
+    for (const [l, t] of small ? [["Fully", "r"], ["native", "r"], ["GitHub", "k"], ["client.", "k"]] : [["Fully native", "r"], ["GitHub client.", "k"]]) { s.word(l, m, y, 2, t, 1, true); y += 18 }
 
-      {
-        shots.map((shot) => (
-          <picture>
-            <source srcset={`/shots/${shot.name}-dark.webp`} media="(prefers-color-scheme: dark)" />
-            <img src={`/shots/${shot.name}-light.webp`} alt={shot.alt} width="2560" height="1600" />
-          </picture>
-        ))
-      }
+    const z = small ? 1 : .75, gap = small ? (inner - 45) / 2 : 9; let x = small ? m + 3 : m
+    for (const id of ["mac", "linux", "windows"]) {
+      const e = $("#" + id), [w, h] = s.pic(id, x, y + (id === "windows" ? z : 0), z)
+      if (small) { s.place(e, x - 3, y + 15, w + 6); x += w + gap } else { s.place(e, x + w + 2, y + 7 * z); x += w + 2 + e.offsetWidth / C + gap }
+    }
+    y += 14 * z + (small ? s.high("#mac") + 3 : 2.5)
+    s.place("#tape", m, y, small ? inner : Math.min(inner, 660 * u / C)); y += s.high("#tape")
 
-      <footer>
-        {version && <p>Version {version}, for macOS 15, 64-bit Windows, and Linux with glibc 2.39 (Ubuntu 24.04, Fedora 40) or newer.</p>}
-        <p>
-          Built with <a href="https://blood-lang.org">Blood</a>. Not made by or affiliated with GitHub.
-        </p>
-      </footer>
-    </main>
-    <script>
-      for (const button of document.querySelectorAll<HTMLButtonElement>("[data-copy]")) {
-        button.addEventListener("click", async () => {
-          await navigator.clipboard.writeText(button.dataset.copy!)
-          button.textContent = "Copied"
-          setTimeout(() => (button.textContent = "Copy"), 1500)
-        })
+    // The two videos with their labels: how wide together, how far apart, and where they start. Returns where they end.
+    const k = n => small ? n * .75 : n, pair = (top, width, gap) => {
+      const w = small ? inner : (width - gap) / 2, c0 = (W / C - (small ? inner : width)) / 2 - s.off / C, labels = ["#us-name", "#us-time", "#them-name", "#them-time"].map($)
+      // Where a video is too narrow for its label and time, both labels shrink alike
+      for (const e of labels) e.style.fontSize = e.style.width = ""
+      // github.com's time is measured as "Offline", the longer of the two things it says
+      const now = labels[3].textContent; labels[3].textContent = "Offline"
+      const room = w * C - 16, need = Math.max(labels[0].offsetWidth + labels[1].offsetWidth, labels[2].offsetWidth + labels[3].offsetWidth); labels[3].textContent = now
+      if (need > room) for (const e of labels) e.style.fontSize = parseFloat(getComputedStyle(e).fontSize) * room / need + "px"
+      for (const [i, id] of ["#us", "#them"].entries()) {
+        const c = small ? c0 : c0 + i * (w + gap); s.place(id + "-name", c, top); s.place(id + "-time", c, top, w)
+        const v = top + $(id + "-name").offsetHeight / C + .8; s.place(id, c, v, w); const end = v + $(id).offsetHeight / C
+        if (small && !i) top = end + 6; else if (i) return end
       }
-    </script>
-  </body>
+    }
+    // A piece of red felt behind them, cut with pinking shears
+    const t = y + k(8), felt = small ? inner : inner - 12, left = (W / C - felt) / 2 - s.off / C, b = $("#wifi")
+    // "Smart caching" with a line under it, and the switch at the other end, or below where there is no room
+    const big = small ? .9 : .72; let top = t + k(12)
+    for (const l of small ? ["Smart", "caching"] : ["Smart caching"]) { s.word(l, left, top, 2, "w", big, true); top += 18 * big }
+    const row = top - 18 * big, beside = wide("Smart caching", 2) * big + 6 + b.offsetWidth / C <= felt && !small
+    s.place("#cached", left, top - (small ? 0 : .4)); top += $("#cached").offsetHeight / C; b.classList.toggle("right", beside)
+    if (beside) { s.place(b, left + felt - b.offsetWidth / C - .8, row + 7 * big - b.offsetHeight / C / 2); top += 5 } else { const air = small ? 5 : 3.5; s.place(b, left + 1.2, top + air); top += air + b.offsetHeight / C + 7 }
+    const e = pair(top, inner - 12, 6) + k(16), high = (e - t) * C, teeth = Math.round(W / 26), edge = []
+    for (let i = 0; i <= teeth; i++) edge.push(`${(i / teeth * 100).toFixed(3)}% ${i % 2 ? 15 : 0}px`)
+    for (let i = teeth; i >= 0; i--) edge.push(`${(i / teeth * 100).toFixed(3)}% ${high - (i % 2 ? 15 : 0)}px`)
+    $("#felt").style.cssText = `top:${t * C}px;height:${high}px`; $("#felt i").style.clipPath = `polygon(${edge})`
+    y = Math.ceil(e + k(9)); const dark = y; y += small ? 9 : 8
+    s.place("#foot", m, y, small ? inner : Math.min(inner, 820 * u / C)); y = Math.ceil(y + s.high("#foot") + (small ? 9 : 8))
+    s.panel(dark, Math.max(y, Math.ceil(innerHeight / C)), "#23201d"); return y
+  },
+})
+
+// The switch. Off, github.com is gone at the next click, as it is in a browser; Patch goes on as before.
+let on = true, held = false, poke; const sw = $("#wifi"), time = $("#them-time").textContent
+const lost = v => { $("#them").classList.toggle("gone", v); $("#them-time").textContent = v ? "Offline" : time }
+const wifi = v => { on = v; sw.setAttribute("aria-checked", v); sw.querySelector("span").textContent = v ? "Wi-Fi on" : "Wi-Fi off"; if (v) lost(false) }
+sw.onclick = () => { held = true; wifi(!on); if (!on) poke?.(); if (matchMedia("(prefers-reduced-motion:reduce)").matches) lost(!on) }
+
+// Both hands move and press together. Each window turns the page as long after the click as was measured.
+void (async () => {
+  const still = matchMedia("(prefers-reduced-motion:reduce)").matches
+  // Where the two tabs are, in hundredths of the picture: on the conversation page, then on the files page
+  const wins = [[$("#us"), 33, [[8.200, 32], [37, 32]], [[8, 32], [36, 32]]], [$("#them"), 664, [[7.400, 37.600], [43, 37.600]], [[7.400, 39.300], [43, 39.300]]]].map(([f, ms, talk, diff]) => ({ ms, talk, diff, hand: f.querySelector(".hand"), two: f.querySelector(".two") }))
+  const point = (w, [x, y]) => { w.hand.style.left = x + "%"; w.hand.style.top = y + "%" }, wait = ms => new Promise(r => { const id = setTimeout(r, ms); poke = () => { clearTimeout(id); r() } }), frame = () => new Promise(requestAnimationFrame)
+  for (const w of wins) { point(w, w.talk[1]); if (still) w.two.classList.remove("off") }
+  const seen = new Set, look = new IntersectionObserver(es => { for (const e of es) seen[e.isIntersecting ? "add" : "delete"](e.target) }, { threshold: .3 }); look.observe($("#us")); look.observe($("#them"))
+  // Have all four pictures ready, so the first turn isn't late
+  await Promise.all([...document.querySelectorAll(".win img")].map(i => i.decode().catch(() => {})))
+  if (!still) for (let files = false, turn = 1; ; files = !files, turn++) {
+    do await wait(files ? 2300 : 1500); while (!seen.size || document.hidden)
+    // Two turns with the internet, two without, until somebody works the switch themselves
+    if (!held && turn > 1 && turn % 2) { wifi(!on); await wait(900) }
+    for (const w of wins) point(w, files ? w.diff[0] : w.talk[1])
+    await wait(800); const t0 = performance.now(), left = [...wins], off = !on
+    for (const w of wins) { w.hand.classList.add("down"); setTimeout(() => w.hand.classList.remove("down"), 140) }
+    while (left.length) { await frame(); while (left.length && performance.now() - t0 >= (off ? 33 : left[0].ms)) { const w = left.shift(); w.two.classList.toggle("off", files); if (off && w === wins[1]) lost(true) } }
+  }
+})()
+</script>
+</body>
 </html>
 
 <style is:global>
-  :root {
-    color-scheme: light dark;
-    --page: light-dark(#fff, #0d1117);
-    --box: light-dark(#f6f8fa, #151b23);
-    --line: light-dark(#d1d9e0, #3d444d);
-    --text: light-dark(#1f2328, #f0f6fc);
-    --quiet: light-dark(#59636e, #9198a1);
-    --link: light-dark(#0969da, #4493f8);
-  }
-  * {
-    box-sizing: border-box;
-  }
-  body {
-    margin: 0;
-    background: var(--page);
-    color: var(--text);
-    font: 16px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  }
-  main {
-    max-width: 960px;
-    margin: 0 auto;
-    padding: clamp(2.5rem, 8vw, 5.5rem) 1.25rem 3rem;
-  }
-  h1 {
-    display: flex;
-    align-items: center;
-    gap: 1rem;
-    margin: 0;
-    font-size: clamp(2.75rem, 8vw, 4rem);
-    font-weight: 600;
-    letter-spacing: -0.03em;
-    line-height: 1;
-  }
-  h1 img {
-    margin: 0;
-    border: 0;
-  }
-  h2 {
-    margin: 0 0 0.375rem;
-    font-size: 0.875rem;
-    font-weight: 600;
-  }
-  .lead {
-    margin: 1rem 0 2.25rem;
-    font-size: 1.25rem;
-    color: var(--quiet);
-  }
-  section {
-    margin-bottom: 1.25rem;
-  }
-  a {
-    color: var(--link);
-  }
-  code {
-    font: 0.875em ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
-  }
-  p code {
-    white-space: nowrap;
-  }
-  .command {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-    padding: 0.5rem 0.5rem 0.5rem 1rem;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: var(--box);
-  }
-  .command code {
-    flex: 1;
-    padding: 0.375rem 0;
-    overflow-wrap: anywhere;
-  }
-  button {
-    min-width: 5rem;
-    padding: 0.3125rem 0.75rem;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: var(--page);
-    color: inherit;
-    font: inherit;
-    font-size: 0.875rem;
-    font-weight: 500;
-    cursor: pointer;
-  }
-  button:hover {
-    background: var(--box);
-  }
-  :focus-visible {
-    outline: 2px solid var(--link);
-    outline-offset: 2px;
-  }
-  picture img {
-    display: block;
-    width: 100%;
-    height: auto;
-    margin-top: 2rem;
-    border: 1px solid var(--line);
-    border-radius: 10px;
-  }
-  footer {
-    margin-top: 3rem;
-    color: var(--quiet);
-    font-size: 0.875rem;
-  }
-  footer p {
-    margin: 0.25rem 0;
-  }
+/* --u grows with the window, so nothing is small on a big screen */
+body{font-size:calc(24px*var(--u))}
+nav{font-size:calc(21px*var(--u));gap:calc(26px*var(--u))}
+.name{font-weight:600;font-size:calc(34px*var(--u));line-height:1.1;white-space:nowrap}.name i{font-style:normal;font-weight:500;color:#6b6256}
+.time{text-align:right}
+.sys{transform:translateY(-50%)}
+.tape{font-size:calc(19px*var(--u));padding:calc(16px*var(--u)) calc(34px*var(--u))}.cmd code{font-size:calc(15px*var(--u))}
+.size{margin-left:auto;color:#7a7266;white-space:nowrap}
+.win{padding:calc(12px*var(--u));background:#fdfbf5;box-shadow:0 2px 3px #4a3a1e66,0 18px 36px #4a3a1e33;border-radius:2px}
+.win div{overflow:hidden;position:relative}.win img{display:block;width:100%;height:auto}
+.win>svg{position:absolute;inset:5px;pointer-events:none;width:calc(100% - 10px);height:calc(100% - 10px);overflow:visible}.win rect{fill:none;stroke:#c3142b;stroke-width:3.4;stroke-dasharray:13 8;stroke-linecap:round;filter:drop-shadow(0 1px 1px #0004)}#them rect{stroke:#2a2622}
+.win .two{position:absolute;inset:0}.win .off{visibility:hidden}
+.hand{position:absolute;width:3.4%;left:0;top:0;transition:left .55s cubic-bezier(.4,0,.2,1),top .55s cubic-bezier(.4,0,.2,1);filter:drop-shadow(0 1px 2px #0006)}.hand.down{transform:scale(.8)}
+.panel{position:absolute;left:0;right:0;background-size:var(--c) var(--c);background-position:var(--off) 0;box-shadow:0 10px 24px -10px #0006 inset}
+/* Red felt behind the videos, and the labels on it */
+#felt{position:absolute;left:0;right:0;pointer-events:none;filter:drop-shadow(0 5px 7px #3a0a1266)}#felt i{display:block;height:100%;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.55' numOctaves='4' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .5 0 0 0 0 .5 0 0 0 0 .5 0 0 0 1.500 -.45'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23n)'/%3E%3C/svg%3E"),#b3182d;background-blend-mode:soft-light}
+.on-felt,.on-felt i{color:#f6eedb}.on-felt i{opacity:.72}#us-time.on-felt{color:#fff}
+#cached{font-size:calc(28px*var(--u));line-height:1.2;color:#f6eedb}h2{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);margin:0}
+/* The switch: a clothes button in a slot cut in the felt */
+#wifi{border:0;padding:0;background:none;cursor:pointer;display:flex;align-items:center;gap:calc(20px*var(--u));color:#f6eedb;font:600 calc(34px*var(--u))/1 "Barlow Condensed",sans-serif;white-space:nowrap}
+#wifi:focus-visible{outline:3px solid #fff;outline-offset:14px;border-radius:8px}#wifi.right{flex-direction:row-reverse}#wifi.right span{text-align:right}#wifi span{min-width:4.2em;text-align:left}
+#wifi i{--h:calc(46px*var(--u));flex:none;position:relative;width:calc(var(--h)*2.05);height:var(--h);border-radius:99px;background:#5d0916;box-shadow:0 3px 7px #0009 inset,0 0 0 calc(5px*var(--u)) #b3182d,0 0 0 calc(7px*var(--u)) #8f1022}
+#wifi i::after{content:"";position:absolute;inset:calc(-7px*var(--u));border-radius:99px;border:2.5px dashed #f6eedb}
+#wifi svg{position:absolute;left:3px;top:3px;height:calc(var(--h) - 6px);width:calc(var(--h) - 6px);transition:transform .18s;filter:drop-shadow(0 2px 2px #0008)}#wifi[aria-checked=true] svg{transform:translateX(calc(var(--h)*1.05)) rotate(90deg)}
+/* What a browser shows without internet, over the github.com window */
+.win .dead{position:absolute;inset:0;visibility:hidden}.gone .dead{visibility:visible}.gone .hand{visibility:hidden}
+#foot{color:#f6eedb;font-size:calc(24px*var(--u));line-height:1.32}#foot p{margin:0 0 .45em}#foot p:last-child{margin:0}
+@media(max-width:760px){body{font-size:21px}nav{font-size:19px}.name{font-size:26px}.tape{font-size:19px;padding:14px 24px}.cmd code{font-size:min(11.3px,2.85vw)}.dl{display:none}.size{font-size:17px;align-self:center;margin-bottom:3px}.tabs{gap:14px}.sys{transform:none;text-align:center}.win{padding:9px}.win>svg{inset:3px;width:calc(100% - 6px);height:calc(100% - 6px)}.hand{width:5%}#foot{font-size:20px}#cached{font-size:22px}#wifi{font-size:26px}}
+@media(prefers-reduced-motion:reduce){#wifi svg{transition:none}}
 </style>

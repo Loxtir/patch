@@ -7,24 +7,36 @@ fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
 fn is_whole(a: patch_gui.Art) -> bool { a.rgba.len() == a.pw.to_u64() * a.ph.to_u64() * 4 }
 
 /// The same file as `assets/icon.svg`.
-const ICON: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">\n  <rect width=\"64\" height=\"64\" rx=\"14\" fill=\"#16a34a\"/>\n  <text x=\"32\" y=\"32\" dy=\"0.35em\" text-anchor=\"middle\" font-family=\"ui-sans-serif, system-ui, -apple-system, sans-serif\" font-size=\"32\" font-weight=\"600\" fill=\"#ffffff\">P</text>\n</svg>\n"
+const ICON: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\">\n  <defs>\n    <linearGradient id=\"t\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"#26262a\"/><stop offset=\".5\" stop-color=\"#131315\"/><stop offset=\"1\" stop-color=\"#0a0a0b\"/></linearGradient>\n    <linearGradient id=\"e\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"#fff\" stop-opacity=\".28\"/><stop offset=\".4\" stop-color=\"#fff\" stop-opacity=\".05\"/><stop offset=\"1\" stop-color=\"#fff\" stop-opacity=\".02\"/></linearGradient>\n  </defs>\n  <rect width=\"1024\" height=\"1024\" rx=\"232\" fill=\"url(#t)\"/>\n  <rect x=\"5\" y=\"5\" width=\"1014\" height=\"1014\" rx=\"227\" fill=\"none\" stroke=\"url(#e)\" stroke-width=\"10\"/>\n  <path fill=\"#f0313f\" d=\"M132 526C320 466 700 462 892 506 700 556 320 566 132 526Z\"/><path fill=\"none\" stroke=\"#f0313f\" stroke-linecap=\"round\" stroke-width=\"70\" d=\"M322 366 298 652M524 348 510 668M708 362 736 650\"/>\n</svg>\n"
 
-test "Patch's icon has its square and its letter" {
+test "Patch's icon has its dark square and its red stitch mark" {
     let .Some(a) = read(ICON) else { assert false; return }
-    assert a.w == 64 && a.h == 64
-    assert a.pw == a.w * 2 && a.ph == a.h * 2
+    assert a.w == 1024 && a.h == 1024
+    assert a.pw == 1400 && a.ph == 1400
     assert is_whole(a)
-    // The middle of the picture, as the letter isn't in its pixels.
-    let i = (64 * a.pw.to_u64() + 64) * 4
-    assert a.rgba[i] == 0x16 && a.rgba[i + 1] == 0xA3 && a.rgba[i + 2] == 0x4A && a.rgba[i + 3] == 255
+    // The middle of the picture is on the red mark (#f0313f).
+    let mid = (700 * a.pw.to_u64() + 700) * 4
+    assert a.rgba[mid] == 0xF0 && a.rgba[mid + 1] == 0x31 && a.rgba[mid + 2] == 0x3F && a.rgba[mid + 3] == 255
+    // Near the top of the square is the dark background gradient.
+    let bg = (150 * a.pw.to_u64() + 700) * 4
+    assert a.rgba[bg] < 0x30 && a.rgba[bg + 1] < 0x30 && a.rgba[bg + 2] < 0x35 && a.rgba[bg + 3] == 255
     // Outside the round corner.
     assert a.rgba[3] == 0
+    assert a.texts.is_empty()
+    assert near(a.vb_x, 0.0) && near(a.vb_y, 0.0) && near(a.vb_w, 1024.0) && near(a.vb_h, 1024.0)
+}
+
+test "an SVG icon with centered text keeps its box and letter" {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\" rx=\"14\" fill=\"#16a34a\"/><text x=\"32\" y=\"32\" dy=\"0.35em\" text-anchor=\"middle\" font-family=\"ui-sans-serif, system-ui, -apple-system, sans-serif\" font-size=\"32\" font-weight=\"600\" fill=\"#ffffff\">P</text></svg>"
+    let .Some(a) = read(svg) else { assert false; return }
+    assert a.w == 64 && a.h == 64 && a.pw == 128 && a.ph == 128 && is_whole(a)
+    let i = (64 * a.pw.to_u64() + 64) * 4
+    assert a.rgba[i] == 0x16 && a.rgba[i + 1] == 0xA3 && a.rgba[i + 2] == 0x4A && a.rgba[i + 3] == 255
     assert a.texts.len() == 1
     let t = a.texts[0]
     assert t.text == "P" && t.anchor == .Middle
     assert near(t.x, 32.0) && near(t.y, 32.0 + 0.35 * 32.0) && near(t.size, 32.0)
     assert t.heavy && !t.mono && t.color == 0xFFFFFF && near(t.alpha, 1.0)
-    assert near(a.vb_x, 0.0) && near(a.vb_y, 0.0) && near(a.vb_w, 64.0) && near(a.vb_h, 64.0)
 }
 
 test "a large drawing is kept small, in its shape" {

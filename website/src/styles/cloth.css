@@ -1,0 +1,21 @@
+:root{--ink:#2a2622;--red:#c3142b}
+*{box-sizing:border-box}
+html{background:#e9e0cd;color:var(--ink);-webkit-font-smoothing:antialiased}
+body{margin:0;overflow-x:clip;font:500 24px/1.3 "Barlow Condensed",sans-serif;background-image:var(--aida);background-size:var(--c) var(--c);background-position:var(--off) 0}
+body::before{content:"";position:absolute;inset:0;height:var(--tall);pointer-events:none;background:radial-gradient(70% 700px at 30% 0,#fff6,transparent),linear-gradient(90deg,#0000 60%,#5b45200f)}
+#page{position:relative;height:var(--tall)}
+#cloth{display:block;position:absolute;left:0;top:0;touch-action:pan-y}
+.at{position:absolute;margin:0;text-wrap:pretty}
+a{color:inherit;text-underline-offset:3px}
+:focus-visible{outline:3px solid #1c5fae;outline-offset:3px}
+h1{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);margin:0}
+nav{display:flex;gap:26px;font-weight:600;font-size:21px;line-height:1}
+.small{font-size:18px;color:#5b5247}.small p{margin:0}
+/* A woven label, sewn on at both ends */
+.tape{background:repeating-linear-gradient(0deg,#0000 0 1px,#00000008 1px 2px),repeating-linear-gradient(90deg,#0000 0 2px,#00000007 2px 3px),#fdfbf5;box-shadow:0 1px 0 #fff inset,0 -1px 0 #0001 inset,0 2px 3px #4a3a1e55,0 8px 16px #4a3a1e22;padding:16px 34px;border-radius:1.5px;font-size:19px}
+.tape::before,.tape::after{content:"";position:absolute;top:7px;bottom:7px;width:3px;background:repeating-linear-gradient(var(--red) 0 8px,transparent 8px 13px);border-radius:3px;box-shadow:0 1px 1px #0003}.tape::before{left:12px}.tape::after{right:12px}
+.tape button{all:unset;cursor:pointer;font-weight:600}.tape button:focus-visible{outline:3px solid #1c5fae;outline-offset:3px}
+.tabs{display:flex;gap:18px;margin-bottom:4px}.tabs button{color:#6d655a;border-bottom:3px solid transparent}.tabs button[aria-selected=true]{color:var(--ink);border-color:var(--red)}
+.cmd{display:flex;align-items:center;gap:18px;justify-content:space-between}.cmd code{font:500 15px/1.45 "JetBrains Mono",monospace;letter-spacing:-.02em;overflow-wrap:anywhere}
+.tape .cmd button{color:var(--red);min-width:52px;text-align:right}.cmd button:hover{text-decoration:underline;text-underline-offset:3px}
+@media(max-width:760px){body{font-size:21px}.tape{padding:14px 24px}.cmd{gap:10px}.cmd code{font-size:min(11.3px,2.85vw);letter-spacing:-.045em}nav{font-size:19px}nav a:first-child{display:none}.small{font-size:17px}}
