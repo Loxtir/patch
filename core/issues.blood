@@ -3,8 +3,15 @@ namespace patch
 
 /// Makes the issue and returns its number.
 pub fn create_issue(draft: IssueDraft) -> u64 needs { GitHub } fails { ApiError } {
-    let path = "repos/${encoded(draft.repo.owner)}/${encoded(draft.repo.name)}/issues"
-    let v = ask(.Post { path, body: draft.json(), accept: "" })?
+    let owner = ""
+    std.url.encode_component(mut owner, draft.repo.owner)
+    let name = ""
+    std.url.encode_component(mut name, draft.repo.name)
+    let path = "repos/$owner/$name/issues"
+    let raw = GitHub.send(.Post { path, body: draft.json(), accept: "" })?
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(raw)) catch {
+        _ => fail .Refused { why: "GitHub didn't say whether the issue was created. Check the list of issues before you try again." }
+    }
     let number = count(v, "number")
     if number == 0 { fail .Refused { why: "GitHub didn't say whether the issue was created. Check the list of issues before you try again." } }
     number

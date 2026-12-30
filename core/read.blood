@@ -16,7 +16,7 @@ priv fn read_issue_meta(v: std.json.Value) -> IssueMeta {
     IssueMeta {
         has_issues: flag(v, "hasIssuesEnabled"),
         can_triage: match text(v, "viewerPermission") {
-            "ADMIN" | "MAINTAIN" | "WRITE" | "TRIAGE" => true
+            "ADMIN" | "MAINTAIN" | "WRITE" => true
             _ => false
         },
         labels: each(v, "labels.nodes") { l => read_label(l) },

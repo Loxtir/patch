@@ -63,7 +63,7 @@ test "an issue that wasn't made says why" {
     }
     for odd in ["{}", "{\"number\":0}", "[]", "<html>"] {
         let (_, got) = made(draft("x", "", [], []), .Ok(odd.clone()))
-        assert got is .Err(.Refused { .. })
+        assert got is .Err(.Refused { why }) && why.contains("Check the list of issues")
     }
 }
 
@@ -118,6 +118,8 @@ test "a long body goes through a running program and back" {
             // One that gives up without reading still gets to say why.
             assert posted("echo 'gh: Not Found (HTTP 404)' >&2; exit 1", long) is .Err(.NotFound)
             assert posted("cat >/dev/null; echo 'gh: Validation Failed (HTTP 422)' >&2; exit 1", "{}") is .Err(.Refused { why }) && why == "Validation Failed (HTTP 422)"
+            assert posted("cat >/dev/null; echo 'Post \"https://api.github.com\": context deadline exceeded (Client.Timeout exceeded)' >&2; exit 1", "{}") is .Err(.Refused { why }) && why.contains("check before you try again")
+            assert posted("cat >/dev/null; echo 'dial tcp: lookup api.github.com: i/o timeout' >&2; exit 1", "{}") is .Err(.Offline)
             provide { patch.GitHub.Cli("/nowhere/gh") } {
                 let got = try patch.GitHub.send(.Post { path: "x", body: "{}", accept: "" })
                 assert got is .Err(.NoCli)
@@ -126,7 +128,7 @@ test "a long body goes through a running program and back" {
     }
 }
 
-const META: str = "{\"data\":{\"repository\":{\"hasIssuesEnabled\":true,\"viewerPermission\":\"TRIAGE\",\"labels\":{\"nodes\":[{\"name\":\"bug\",\"color\":\"d73a4a\",\"description\":\"It breaks\"},{\"name\":\"docs\",\"color\":\"0075ca\",\"description\":null}]},\"assignableUsers\":{\"nodes\":[{\"login\":\"mona\",\"avatarUrl\":\"https://a/1\"}]}}}}"
+const META: str = "{\"data\":{\"repository\":{\"hasIssuesEnabled\":true,\"viewerPermission\":\"WRITE\",\"labels\":{\"nodes\":[{\"name\":\"bug\",\"color\":\"d73a4a\",\"description\":\"It breaks\"},{\"name\":\"docs\",\"color\":\"0075ca\",\"description\":null}]},\"assignableUsers\":{\"nodes\":[{\"login\":\"mona\",\"avatarUrl\":\"https://a/1\"}]}}}}"
 
 fn meta(answer: str) -> Result<patch.Answer, patch.ApiError> {
     let sent = std.sync.Channel.new<str>(4)
@@ -142,7 +144,7 @@ test "what a new issue can have" {
         assert m.labels.len() == 2 && m.labels[0].name == "bug" && m.labels[0].color == 0xd73a4a && m.labels[0].about == "It breaks" && m.labels[1].about == ""
         assert m.assignees == [patch.Actor { login: "mona", avatar: "https://a/1" }]
     }
-    for x in [("ADMIN", true), ("MAINTAIN", true), ("WRITE", true), ("TRIAGE", true), ("READ", false), ("", false)] {
+    for x in [("ADMIN", true), ("MAINTAIN", true), ("WRITE", true), ("TRIAGE", false), ("READ", false), ("", false)] {
         let said = "{\"data\":{\"repository\":{\"hasIssuesEnabled\":false,\"viewerPermission\":\"${x.0}\"}}}"
         let got = meta(said)
         assert got is .Ok(.IssueMeta { meta: m }) && !m.has_issues && m.can_triage == x.1 && m.labels.len() == 0

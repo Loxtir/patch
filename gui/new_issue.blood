@@ -186,12 +186,15 @@ priv fn App.close_form(mut a: App, repo: patch.RepoId) {
 
 /// Whether a repository takes issues.
 @derive(Copy, Eq)
-pub enum FormState { Open, Archived, Off }
+pub enum FormState { Loading, Open, Archived, Off }
 
 pub fn App.form_state(a: App, repo: patch.RepoId) -> FormState {
-    if a.store.repo(repo) is .Some(info) && info.is_archived { return .Archived }
-    if a.store.issue_meta(repo) is .Some(m) && !m.has_issues { return .Off }
-    .Open
+    let .Some(info) = a.store.repo(repo) else { return .Loading }
+    if info.is_archived { return .Archived }
+    if a.store.issue_meta(repo) is .Some(m) {
+        return if m.has_issues { .Open } else { .Off }
+    }
+    if a.store.error(.IssueMeta { repo: repo.clone() }) is .Some(_) { .Open } else { .Loading }
 }
 
 pub fn new_issue(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures } {
@@ -201,18 +204,18 @@ pub fn new_issue(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs 
         match a.form_state(repo) {
             .Archived => { shut(mut v, l, "This repository is archived", "Issues here are read-only.", "Back to issues", .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 }); return }
             .Off => { shut(mut v, l, "Issues are turned off", "This repository doesn't take issues.", "Back to the repository", .Code { repo: repo.clone(), rev: "", path: "" }); return }
-            .Open => {}
+            .Loading | .Open => {}
         }
         say(mut v, "Create new issue", bold(24.0), l.fg)
         if a.is_wide() {
             v.row("cols", ui.Box { gap: 24.0, align: .Start }) { mut v =>
-                v.col("main", ui.Box { w: .Fixed(a.main_w()), gap: 8.0 }) { mut v => words(a, l, mut v); ending(a, l, mut v) }
+                v.col("main", ui.Box { w: .Fixed(a.main_w()), gap: 8.0 }) { mut v => words(a, l, mut v); ending(a, l, repo, mut v) }
                 v.col("side", ui.Box { w: .Fixed(SIDE) }) { mut v => pickers(a, l, repo, SIDE, mut v) }
             }
         } else {
             v.col("main", ui.Box { w: .Fixed(a.main_w()), gap: 8.0 }) { mut v => words(a, l, mut v) }
             v.col("side", ui.Box { w: .Fixed(a.main_w()) }) { mut v => pickers(a, l, repo, a.main_w(), mut v) }
-            v.col("end", ui.Box { w: .Fixed(a.main_w()), gap: 8.0 }) { mut v => ending(a, l, mut v) }
+            v.col("end", ui.Box { w: .Fixed(a.main_w()), gap: 8.0 }) { mut v => ending(a, l, repo, mut v) }
         }
     }
 }
@@ -277,13 +280,14 @@ priv fn banner(mut v: ui.View<Do>, l: Look, title: str, why: str) needs { Pictur
 }
 
 /// What went wrong the last time, and the buttons.
-priv fn ending(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+priv fn ending(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures } {
     let d = a.draft
     if !d.error.is_empty() { banner(mut v, l, "Couldn't create the issue", d.error) }
     v.row("end", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
-        button(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, .Plain { act: .Discard })
+        if d.sending { button_face(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, false) } else { button(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, .Plain { act: .Discard }) }
         let name = if d.sending { "Creating…" } else { "Create" }
-        if d.is_ready() { button(mut v, l, "Create", .None, name, .None, .Primary, .Plain { act: .Create }) } else { button_face(mut v, l, "Create", .None, name, .None, .Primary, false) }
+        let ready = d.is_ready() && a.form_state(repo) == .Open
+        if ready { button(mut v, l, "Create", .None, name, .None, .Primary, .Plain { act: .Create }) } else { button_face(mut v, l, "Create", .None, name, .None, .Primary, false) }
     }
 }
 
@@ -295,14 +299,14 @@ priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>)
         return
     }
     if !meta.can_triage {
-        prose(mut v, "note", "Assignees and labels are set by people with triage access to this repository.", regular(12.0), l.muted)
+        prose(mut v, "note", "Assignees and labels are set by people with write access to this repository.", regular(12.0), l.muted)
         return
     }
     let d = a.draft
     let me: Option<patch.Actor> = if a.store.look(.Me) is .Some(.Me { me }) { .Some(me.clone()) } else { .None }
     let low = std.text.ascii_lower_str(d.find.trim())
-    picker(mut v, l, "Assignees", false, .Assignees) { mut v =>
-        if a.menu == .Assignees {
+    picker(mut v, l, "Assignees", false, .Assignees, !d.sending) { mut v =>
+        if a.menu == .Assignees && !d.sending {
             pick_list(a, l, "Find someone…", mut v) { mut v =>
                 let n: u64 = 0
                 for x in meta.assignees {
@@ -320,15 +324,17 @@ priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>)
             v.row(login, ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 avatar(mut v, l, "p", known(meta, me, login), 20.0)
                 line(mut v, "n", login, bold(12.0), l.fg, .Hug)
-                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
-                v.row("x", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, .X, 16.0, l.muted) }
-                on_act(mut v, .Assign { login: login.clone() })
-                v.describe_click_label("Remove $login")
+                if !d.sending {
+                    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+                    v.row("x", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, .X, 16.0, l.muted) }
+                    on_act(mut v, .Assign { login: login.clone() })
+                    v.describe_click_label("Remove $login")
+                }
             }
         }
         if d.assignees.len() == 0 {
             v.row("none", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-                if me is .Some(x) {
+                if me is .Some(x) && !d.sending {
                     say(mut v, "No one —", regular(12.0), l.muted)
                     let st = v.style(ui.Style { font: regular(12.0), color: .Some(l.muted), hover_color: .Some(l.accent) })
                     v.text("self", "assign yourself", st)
@@ -337,8 +343,8 @@ priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>)
             }
         }
     }
-    picker(mut v, l, "Labels", true, .Labels) { mut v =>
-        if a.menu == .Labels {
+    picker(mut v, l, "Labels", true, .Labels, !d.sending) { mut v =>
+        if a.menu == .Labels && !d.sending {
             pick_list(a, l, "Find a label…", mut v) { mut v =>
                 let n: u64 = 0
                 for x in meta.labels {
@@ -369,17 +375,17 @@ priv fn known(meta: patch.IssueMeta, me: Option<patch.Actor>, login: str) -> pat
 }
 
 /// A part of the sidebar whose name opens a list to choose from.
-priv fn picker(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, menu: Menu, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+priv fn picker(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, menu: Menu, on: bool, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
     if ruled { rule(mut v, "$name-r", l.soft) }
     let g = v.open_col(name, ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 12.0) })
     defer v.end(move g)
-    let st = v.style(ui.Style { font: bold(12.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true })
+    let st = v.style(ui.Style { font: bold(12.0), color: .Some(l.muted), hover_color: if on { .Some(l.accent) } else { .None }, inherit_hover: on })
     v.row("open", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
         v.text("n", name, st)
         v.space()
-        icon_in(mut v, .TriangleDown, 16.0, l.muted, l.accent)
+        if on { icon_in(mut v, .TriangleDown, 16.0, l.muted, l.accent) } else { icon(mut v, .TriangleDown, 16.0, l.muted) }
     }
-    on_act(mut v, .Pop { menu })
+    if on { on_act(mut v, .Pop { menu }) }
     body(mut v)
 }
 

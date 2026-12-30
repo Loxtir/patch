@@ -92,7 +92,12 @@ priv fn post_gh(program: str, r: Request, body: str) -> Vec<u8> needs { std.sys.
     gh.close_stdin()
     let out = gh.close() catch { e => fail if e.kind is .TimedOut { unsure() } else { not_run(e) } }
     if out.timed_out { fail unsure() }
-    if !(out.status is .Code(0)) { fail read_error(out.stderr) }
+    if !(out.status is .Code(0)) {
+        let low = std.text.ascii_lower_str(out.stderr)
+        let pre = low.contains("dial tcp") || low.contains("no such host") || low.contains("error connecting")
+        if !pre && (low.contains("timeout") || low.contains("timed out") || low.contains("deadline exceeded")) { fail unsure() }
+        fail read_error(out.stderr)
+    }
     std.bytes.of_str(out.stdout)
 }
 

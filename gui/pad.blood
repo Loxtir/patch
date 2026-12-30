@@ -57,6 +57,7 @@ pub enum PadAsk { None, Copy { text: str }, Paste }
 priv struct Change { at: u64, old: str, new: str, anchor: u64, caret: u64 }
 
 priv const MOST_UNDO: u64 = 500
+priv const MOST_UNDO_BYTES: u64 = 1_048_576
 
 pub struct Pad {
     pub text: str = ""
@@ -171,14 +172,16 @@ pub fn Pad.selected(p: Pad) -> str { let (lo, hi) = p.selection(); p.text[lo..hi
 /// The text on screen, which has in it what an input method is composing.
 pub fn Pad.shown(p: Pad) -> str {
     if p.composing.is_empty() { return p.text.clone() }
-    "${p.text[0..p.caret]}${p.composing}${p.text[p.caret..p.text.len()]}"
+    let (lo, hi) = p.selection()
+    "${p.text[0..lo]}${p.composing}${p.text[hi..p.text.len()]}"
 }
 
 /// Where the caret is drawn: its row, and its column there.
 pub fn Pad.caret_at(p: Pad, g: Sheet) -> (u64, u64) {
     let s = p.shown()
     let rows = pad_rows(s, g.cols)
-    let at = p.caret + p.composing_at
+    let (lo, _) = p.selection()
+    let at = if p.composing.is_empty() { p.caret } else { lo + p.composing_at }
     let r = row_of(rows, at, p.tail)
     (r, column_at(s, std.bytes.of_str(s), rows[r].lo, at))
 }
@@ -204,16 +207,15 @@ pub fn Pad.take(mut p: Pad, move s: Stroke, g: Sheet, locked: bool) -> PadAsk {
     let ask: PadAsk = .None
     let follow = true
     match move s {
-        .Insert { text } => { p.stop_composing(); p.put(pad_clean(text)) }
+        .Insert { text } => { p.dragging = false; p.stop_composing(); p.put(pad_clean(text)) }
         .Compose { text, caret } => {
-            let (lo, hi) = p.selection()
-            if lo < hi && !text.is_empty() { p.swap(lo, hi, "") }
+            p.dragging = false
             p.composing_at = if caret > text.len() { text.len() } else { caret }
             p.composing = text
             p.tail = false
         }
-        .Edit { key } => { p.stop_composing(); ask = p.edit(key, g) }
-        .Climb { down, by, extend } => { p.stop_composing(); p.climb(down, by, extend, g) }
+        .Edit { key } => { p.dragging = false; p.stop_composing(); ask = p.edit(key, g) }
+        .Climb { down, by, extend } => { p.dragging = false; p.stop_composing(); p.climb(down, by, extend, g) }
         .Press { x, y, clicks, extend } => {
             p.stop_composing()
             p.dragging = true
@@ -268,6 +270,7 @@ priv fn Pad.put(mut p: Pad, text: str) {
         let was_space = last > 0 && is_space(p.text.byte(last - 1))
         if last == lo && !p.undo[n - 1].new.is_empty() && !(was_space && !is_space(text.byte(0))) {
             p.undo[n - 1].new.push(text)
+            p.trim_undo()
             p.text = "${p.text[0..lo]}$text${p.text[lo..p.text.len()]}"
             p.move_to(lo + text.len(), false)
             p.grows = true
@@ -283,10 +286,19 @@ priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' }
 /// Makes one change that can be undone.
 priv fn Pad.swap(mut p: Pad, lo: u64, hi: u64, with: str) {
     p.undo.push(Change { at: lo, old: p.text[lo..hi].clone(), new: with.clone(), anchor: p.anchor, caret: p.caret })
-    if p.undo.len() > MOST_UNDO { let _ = try p.undo.remove(0) }
+    p.trim_undo()
     p.redo.clear()
     p.text = "${p.text[0..lo]}$with${p.text[hi..p.text.len()]}"
     p.move_to(lo + with.len(), false)
+}
+
+priv fn Pad.trim_undo(mut p: Pad) {
+    let bytes: u64 = 0
+    for c in p.undo { bytes += c.old.len() + c.new.len() }
+    while p.undo.len() > MOST_UNDO || (p.undo.len() > 1 && bytes > MOST_UNDO_BYTES) {
+        bytes -= p.undo[0].old.len() + p.undo[0].new.len()
+        let _ = try p.undo.remove(0)
+    }
 }
 
 priv fn Pad.edit(mut p: Pad, key: ui.EditKey, g: Sheet) -> PadAsk {
@@ -338,6 +350,7 @@ priv fn Pad.erase(mut p: Pad, to: u64) {
     if p.grows && n > 0 && p.undo[n - 1].new.is_empty() && p.undo[n - 1].at == hi {
         p.undo[n - 1].old = "${p.text[lo..hi]}${p.undo[n - 1].old}"
         p.undo[n - 1].at = lo
+        p.trim_undo()
         p.text = "${p.text[0..lo]}${p.text[hi..p.text.len()]}"
         p.move_to(lo, false)
     } else { p.swap(lo, hi, "") }
@@ -444,19 +457,19 @@ pub fn pad(p: Pad, g: Sheet, l: Look, key: str, label: str, hint: str, mut v: ui
     let rows = pad_rows(s, g.cols)
     let h = g.h(rows.len())
     let most = g.most(rows.len())
+    let top = std.num.clamp(p.top, 0.0, most)
     let font = mono(PAD_PT)
     let st = v.style(ui.Style { bg: .Some(l.canvas), clip_children: true })
     v.stack(key, ui.Box { w: .Fixed(g.w), h: .Fixed(h), style: st }) { mut v =>
-        let first = (p.top / PAD_LEAD).to_u64()
+        let first = (top / PAD_LEAD).to_u64()
         let last = std.num.min(rows.len(), first + (h / PAD_LEAD).to_u64() + 2)
         let (lo, hi) = p.selection()
         let emoji: Vec<(f32, f32, str)> = []
         if s.is_empty() { let _ = v.paint_text(hint, ui.PaintText { at: ui.Rect { x: PAD_X, y: PAD_Y + 1.0, w: g.w - PAD_X * 2.0, h: PAD_LEAD }, color: l.muted, font }) }
         for r in first..last {
             let row = rows[r]
-            let y = p.row_y(r)
-            // Nothing is selected while something is composed, so the places agree.
-            if lo < hi && lo <= row.hi && hi > row.lo {
+            let y = PAD_Y + r.to_f32() * PAD_LEAD - top
+            if p.composing.is_empty() && lo < hi && lo <= row.hi && hi > row.lo {
                 let x = column_at(s, bytes, row.lo, std.num.max(lo, row.lo)).to_f32()
                 let end = column_at(s, bytes, row.lo, std.num.min(hi, row.hi)).to_f32()
                 // A selected line end shows as well.
@@ -467,15 +480,16 @@ pub fn pad(p: Pad, g: Sheet, l: Look, key: str, label: str, hint: str, mut v: ui
         }
         let (r, col) = p.caret_at(g)
         let x = PAD_X + std.num.min(col, g.cols).to_f32() * g.adv
+        let caret_y = PAD_Y + r.to_f32() * PAD_LEAD - top
         if !p.composing.is_empty() {
-            let from = column_at(s, bytes, rows[r].lo, std.num.max(p.caret, rows[r].lo))
-            let to = column_at(s, bytes, rows[r].lo, std.num.min(p.caret + p.composing.len(), rows[r].hi))
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: PAD_X + from.to_f32() * g.adv, y: p.row_y(r) + PAD_LEAD - 2.0, w: (to - from).to_f32() * g.adv, h: 1.0 }, fill: l.fg })
+            let from = column_at(s, bytes, rows[r].lo, std.num.max(lo, rows[r].lo))
+            let to = column_at(s, bytes, rows[r].lo, std.num.min(lo + p.composing.len(), rows[r].hi))
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: PAD_X + from.to_f32() * g.adv, y: caret_y + PAD_LEAD - 2.0, w: (to - from).to_f32() * g.adv, h: 1.0 }, fill: l.fg })
         }
-        if p.focused { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: p.row_y(r) + 1.0, w: 1.5, h: PAD_LEAD - 2.0 }, fill: l.fg }) }
+        if p.focused { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: caret_y + 1.0, w: 1.5, h: PAD_LEAD - 2.0 }, fill: l.fg }) }
         if most > 0.0 {
             let tall = h * h / (h + most)
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: g.w - 9.0, y: 2.0 + (h - 4.0 - tall) * p.top / most, w: 6.0, h: tall }, fill: l.muted.with_alpha(0.5), radius: 3.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: g.w - 9.0, y: 2.0 + (h - 4.0 - tall) * top / most, w: 6.0, h: tall }, fill: l.muted.with_alpha(0.5), radius: 3.0 })
         }
         for i in 0..emoji.len() {
             place(mut v, i, emoji[i].0, emoji[i].1) { mut v =>
@@ -484,7 +498,6 @@ pub fn pad(p: Pad, g: Sheet, l: Look, key: str, label: str, hint: str, mut v: ui
         }
     }
     let dragging = p.dragging
-    let top = p.top
     v.on_input_masked(pad_mask()) { move e =>
         match e.kind {
             .Down { button: .Left, clicks } => .Send(.Write { stroke: .Press { x: e.x, y: e.y, clicks, extend: e.mods.shift } })

@@ -223,6 +223,7 @@ pub fn App.act(mut a: App, move act: Do) {
         }
         .Browse { url } => a.chores.push(.Browse { url })
         .Pop { menu } => {
+            if a.draft.sending && menu is .Assignees | .Labels { return }
             a.menu = if a.menu == menu { .None } else { menu }
             a.ref_words = ""
             a.draft.find = ""
@@ -255,7 +256,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .Copy { text } => { a.copied = text.clone(); a.chores.push(.Copy { text }) }
         .Split { on } => { a.split = on; a.rows.clear() }
         .Raw { on } => a.raw = on
-        .Sized { w, h } => { a.w = w; a.h = h }
+        .Sized { w, h } => { a.w = w; a.h = h; a.draft.body.settle(a.sheet(), false) }
         .Tick => {}
         .Poll => { if a.page.live() is .Some(q) { a.store.refresh([q]) } }
         .CheckUpdate => if !a.update.is_busy() {
@@ -269,10 +270,10 @@ pub fn App.act(mut a: App, move act: Do) {
         }
         .Write { stroke } => a.write(move stroke)
         .Preview { on } => a.preview(on)
-        .Label { name } => toggle(mut a.draft.labels, name)
-        .Assign { login } => toggle(mut a.draft.assignees, login)
+        .Label { name } => if !a.draft.sending { toggle(mut a.draft.labels, name) }
+        .Assign { login } => if !a.draft.sending { toggle(mut a.draft.assignees, login) }
         .Create => a.create()
-        .Discard => a.discard()
+        .Discard => if !a.draft.sending { a.discard() }
     }
 }
 

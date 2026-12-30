@@ -481,8 +481,13 @@ test "from writing an issue to reading it" {
     // Once is enough, and what is on its way stays as it is.
     d.key(.Enter, CMD)
     d.click("main", ["end", "Create"])
+    d.click("main", ["end", "Cancel"])
+    d.a.act(.Label { name: "docs" })
+    d.a.act(.Assign { login: "hubot" })
+    d.a.act(.Pop { menu: .Labels })
     d.type_in("zzz")
-    assert d.a.errands.len() == 1 && d.body() == "a\nb"
+    assert d.a.page == form() && d.a.draft.sending && d.a.menu == .None
+    assert d.a.errands.len() == 1 && d.body() == "a\nb" && d.a.draft.labels == ["bug"] && d.a.draft.assignees == ["mona"]
     assert d.a.errands[0].work is .Create { issue } && issue == patch.IssueDraft { repo: repo(), title: "It breaks", body: "a\nb", labels: ["bug"], assignees: ["mona"] }
 
     d.answer(.Err(.Offline))
@@ -540,13 +545,75 @@ test "an issue that is created after the person left doesn't bring them back" {
     d.a.act(.Back)
     d.answer(.Ok("{\"number\":4}"))
     assert d.a.page == list() && d.a.draft.title == "" && d.a.forward.len() == 0
-    // And one for a draft that was given up leaves the next one alone.
+    // And one for a draft from another repository leaves the next one alone.
     d.a.act(.Go { page: form() })
     d.a.draft.title = "one"
     d.a.act(.Create)
-    d.a.act(.Discard)
-    d.a.act(.Go { page: form() })
+    d.a.act(.Go { page: .NewIssue { repo: patch.RepoId { owner: "a", name: "c" } } })
     d.a.draft.title = "two"
     d.answer(.Ok("{\"number\":5}"))
-    assert d.a.page == form() && d.a.draft.title == "two" && !d.a.draft.sending
+    assert d.a.page == .NewIssue { repo: patch.RepoId { owner: "a", name: "c" } } && d.a.draft.title == "two" && !d.a.draft.sending
+}
+
+test "editing during a drag cancels the drag safely on multibyte text" {
+    let d = open_form(640.0)
+    let g = patch_gui.Sheet.of(320.0, 7.2)
+    let _ = d.a.draft.body.take(.Insert { text: "café 🎉" }, g, false)
+    let _ = d.a.draft.body.take(.Press { x: 200.0, y: 12.0, clicks: 1, extend: false }, g, false)
+    assert d.a.draft.body.dragging
+    let _ = d.a.draft.body.take(.Edit { key: .Delete { unit: .Grapheme, right: false } }, g, false)
+    assert !d.a.draft.body.dragging && d.body() == "café "
+    // A late move after editing must not resurrect stale byte offsets.
+    let _ = d.a.draft.body.take(.Drag { x: 0.0, y: 12.0 }, g, false)
+    assert d.a.draft.body.anchor == d.body().len() && d.a.draft.body.caret == d.body().len()
+    let _ = d.a.draft.body.take(.Insert { text: "!" }, g, false)
+    assert d.body() == "café !"
+}
+
+test "cancelling IME over a selection keeps the selection intact, and committing is one undo" {
+    let d = open_form(640.0)
+    let g = patch_gui.Sheet.of(320.0, 7.2)
+    let _ = d.a.draft.body.take(.Insert { text: "hello world" }, g, false)
+    let _ = d.a.draft.body.take(.Edit { key: .SelectAll }, g, false)
+    let _ = d.a.draft.body.take(.Compose { text: "か", caret: 3 }, g, false)
+    assert d.a.draft.body.shown() == "か" && d.body() == "hello world"
+    // Cancel composition -> original text and selection survive.
+    let _ = d.a.draft.body.take(.Compose { text: "", caret: 0 }, g, false)
+    assert d.a.draft.body.shown() == "hello world" && d.a.draft.body.selected() == "hello world"
+    // Focus loss while composing also preserves the selection.
+    let _ = d.a.draft.body.take(.Compose { text: "か", caret: 3 }, g, false)
+    let _ = d.a.draft.body.take(.Focus { on: false }, g, false)
+    assert d.body() == "hello world" && d.a.draft.body.selected() == "hello world"
+    // Committing replaces the selection as one undoable step.
+    let _ = d.a.draft.body.take(.Compose { text: "か", caret: 3 }, g, false)
+    let _ = d.a.draft.body.take(.Insert { text: "漢" }, g, false)
+    assert d.body() == "漢" && d.a.draft.body.composing.is_empty()
+    let _ = d.a.draft.body.take(.Edit { key: .Undo }, g, false)
+    assert d.body() == "hello world" && d.a.draft.body.selected() == "hello world"
+}
+
+test "resizing wider clamps a scrolled editor into range" {
+    let d = open_form(640.0)
+    d.a.act(.Write { stroke: .Insert { text: "word ".repeat(400) } })
+    let narrow_top = d.a.draft.body.top
+    assert narrow_top > 0.0
+    d.a.act(.Sized { w: 1280.0, h: 860.0 })
+    let wide = d.a.sheet()
+    let rows = patch_gui.pad_rows(d.a.draft.body.shown(), wide.cols).len()
+    assert d.a.draft.body.top <= wide.most(rows) && d.a.draft.body.top < narrow_top
+}
+
+test "submission waits until repository eligibility is known" {
+    let a = patch_gui.App.new(form(), false, NOW)
+    a.draft.title = "Early"
+    assert a.form_state(repo()) == .Loading
+    a.act(.Create)
+    assert !a.draft.sending && a.errands.len() == 0
+    // Once repo loads and IssueMeta fails, the form is still usable.
+    a.store.land(patch.Landed { key: patch.Query.Repo { repo: repo() }.key(), result: .Ok(.Repo { info: about(.Mine) }) })
+    assert a.form_state(repo()) == .Loading
+    a.store.land(patch.Landed { key: patch.Query.IssueMeta { repo: repo() }.key(), result: .Err(.Offline) })
+    assert a.form_state(repo()) == .Open
+    a.act(.Create)
+    assert a.draft.sending && a.errands.len() == 1
 }
