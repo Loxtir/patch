@@ -327,8 +327,6 @@ pub struct Step { pub number: u64, pub name: str, pub check: Check, pub started:
 
 pub struct Artifact { pub name: str, pub size: u64, pub expired: bool }
 
-pub struct RunDetail { pub run: Run, pub jobs: Vec<Job>, pub artifacts: Vec<Artifact> }
-
 pub struct Annotation { pub is_error: bool, pub is_warning: bool, pub title: str, pub text: str, pub path: str, pub line: u64, pub job: str }
 
 /// A file as text, or why it can't be shown as text.
