@@ -9,9 +9,12 @@ pub fn App.prepare(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.Wi
     match a.page.clone() {
         .Home { .. } | .Commits { .. } | .Tickets { .. } | .Actions { .. } => {}
         .Code { repo, rev, path } => {
-            if a.store.look(.Readme { repo, rev, path }) is .Some(.Page { doc }) {
+            let has_readme = if path.is_empty() { true } else if a.store.dir(repo, rev, path) is .Some(entries) { patch.readme_of(entries) is .Some(_) } else { false }
+            if has_readme && a.store.look(.Readme { repo, rev, path }) is .Some(.Page { doc }) {
                 let laid = a.fresh("page", doc, a.main_w() - 66.0, 16.0, mut r, w)
                 made = a.keep("page", move laid)
+            } else if !has_readme && a.laid.remove("page") is .Some(_) {
+                made = true
             }
         }
         .File { repo, rev, path } => {
@@ -181,10 +184,18 @@ priv fn App.prepare_thread(mut a: App, repo: patch.RepoId, number: u64, tab: pat
         }
     }
     if tab == .Files {
-        for page in 1..=30 {
-            let q = patch.Query.PullFiles { repo: repo.clone(), number, page }
-            let .Some(answer) = a.store.look(q) else { break }
-            if answer is .Files { files } { for x in move a.diff_rows(files, "d") { rows.push(move x) } }
+        let pages: u64 = if a.store.thread(repo, number) is .Some(t) && t.pull is .Some(pull) { patch.file_pages(pull) } else { 0 }
+        if pages > 0 {
+            let seen: Set<str> = Set.new()
+            for page in 1..=pages {
+                let q = patch.Query.PullFiles { repo: repo.clone(), number, page }
+                let .Some(answer) = a.store.look(q) else { break }
+                if answer is .Files { files } {
+                    let unique: Vec<patch.FileDiff> = []
+                    for f in files { if seen.insert(f.path.clone()) { unique.push(f.clone()) } }
+                    for x in move a.diff_rows(unique, "d") { rows.push(move x) }
+                }
+            }
         }
     }
     let one = a.keep_all(move docs)

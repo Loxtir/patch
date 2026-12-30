@@ -100,7 +100,11 @@ priv fn found_files(a: App, l: Look, w: f32, mut v: ui.View<Do>) needs { Picture
     let found = a.find_files(12)
     let st = menu_style(mut v, l)
     v.col("found", ui.Box { w: .Fixed(w), pad: ui.Insets.all(8.0), style: st }) { mut v =>
-        if found.len() == 0 { say(mut v, if a.store.flying > 0 { "Loading files…" } else { "No matching files" }, regular(14.0), l.muted) }
+        let loading_files = match a.page {
+            .Code { repo, rev, .. } | .File { repo, rev, .. } => a.store.is_loading(.Paths { repo: repo.clone(), rev: rev.clone() })
+            _ => false
+        }
+        if found.len() == 0 { say(mut v, if loading_files { "Loading files…" } else { "No matching files" }, regular(14.0), l.muted) }
         let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
         for i in 0..found.len() {
             let page: patch.Page = match a.page {

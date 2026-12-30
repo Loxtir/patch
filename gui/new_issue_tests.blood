@@ -605,14 +605,26 @@ test "resizing wider clamps a scrolled editor into range" {
 
 test "submission waits until repository eligibility is known" {
     let a = patch_gui.App.new(form(), false, NOW)
+    let _ = a.store.take_jobs()
     a.draft.title = "Early"
     assert a.form_state(repo()) == .Loading
     a.act(.Create)
     assert !a.draft.sending && a.errands.len() == 0
-    // Once repo loads and IssueMeta fails, the form is still usable.
-    a.store.land(patch.Landed { key: patch.Query.Repo { repo: repo() }.key(), result: .Ok(.Repo { info: about(.Mine) }) })
+    // Once repo loads and IssueMeta fails (after retries exhaust on transient errors), the form is still usable.
+    a.store.land(patch.Landed { key: patch.Query.Repo { repo: repo() }.key(), result: .Ok(.Repo { info: about(.Mine) }) }, 10)
     assert a.form_state(repo()) == .Loading
-    a.store.land(patch.Landed { key: patch.Query.IssueMeta { repo: repo() }.key(), result: .Err(.Offline) })
+    let meta_key = patch.Query.IssueMeta { repo: repo() }.key()
+    a.store.land(patch.Landed { key: meta_key.clone(), result: .Err(.Offline) }, 20)
+    // Transient error is retrying in the background, so eligibility stays loading until retries exhaust.
+    assert a.form_state(repo()) == .Loading
+    let t: u64 = 20
+    for delay in [1_000u64, 2_000, 4_000] {
+        t += delay
+        a.store.tick(t)
+        let jobs = a.store.take_jobs()
+        assert jobs.len() == 1 && jobs[0].key() == meta_key
+        a.store.land(patch.Landed { key: meta_key.clone(), result: .Err(.Offline) }, t)
+    }
     assert a.form_state(repo()) == .Open
     a.act(.Create)
     assert a.draft.sending && a.errands.len() == 1

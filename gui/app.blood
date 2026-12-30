@@ -29,6 +29,8 @@ pub enum Do {
     /// A Markdown file as code, or as a document.
     Raw { on: bool }
     Sized { w: f32, h: f32 }
+    /// The window resized or changed focus.
+    Window { w: f32, h: f32, focused: bool }
     /// Scroll to a file of the diff.
     Jump { path: str }
     Tick
@@ -87,6 +89,16 @@ pub struct App {
     /// Whether the app is: what the two above come to.
     pub dark: bool
     pub now: i64
+    /// Monotonic milliseconds for cache freshness, GC, retry backoff, and focus cooldown.
+    pub now_ms: u64
+    /// Increments on view navigation, window refocus, and explicit refresh.
+    pub visit_epoch: u64
+    /// Last known window focus state.
+    pub window_focused: bool
+    /// Whether the window has become focused at least once (so initial startup activation is not a refocus).
+    pub has_focused: bool
+    /// Monotonic ms of the last focus-triggered refetch, to suppress OS focus-bounce storms.
+    pub last_focus_refetch_ms: Option<u64>
     pub menu: Menu
     pub tags: bool
     pub go_words: str
@@ -131,10 +143,17 @@ pub struct App {
 /// Long texts are drawn this far beyond the window, and again after this much scrolling.
 pub const STRIDE: f32 = 600.0
 
+/// Minimum gap between focus-triggered background refetches, guarding against OS focus bounce.
+pub const FOCUS_COOLDOWN_MS: u64 = 1_000
+
 /// The app at a page, in the system's theme.
-pub fn App.new(page: patch.Page, system_dark: bool, now: i64) -> App {
+pub fn App.new(page: patch.Page, system_dark: bool, now: i64) -> App { App.new_at(page, system_dark, now, 0) }
+
+/// The app at a page, with an explicit initial monotonic clock reading in milliseconds.
+pub fn App.new_at(page: patch.Page, system_dark: bool, now: i64, now_ms: u64) -> App {
     let a = App {
-        store: patch.Store.new(), page: page.clone(), back: [], forward: [], theme_mode: .Auto, system_dark, dark: system_dark, now, menu: .None, tags: false,
+        store: patch.Store.new(), page: page.clone(), back: [], forward: [], theme_mode: .Auto, system_dark, dark: system_dark,
+        now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: "",
@@ -152,11 +171,19 @@ pub fn App.wear(mut a: App, mode: ThemeMode) {
 
 pub fn App.look(a: App) -> Look { Look.of(a.dark, a.now) }
 
-/// Asks for whatever the page still needs.
-pub fn App.ask(mut a: App) {
+/// Every query the current view needs, including open menus and file search.
+pub fn App.page_wants(a: App) -> Vec<patch.Query> {
     let qs = a.page.wants(a.store)
     if a.menu == .Refs && a.page.repo() is .Some(repo) { qs.push(.Refs { repo, find: a.ref_find() }) }
-    a.store.want(move qs)
+    if !a.file_words.is_empty() && a.page is .Code { repo, rev, .. } | .File { repo, rev, .. } {
+        qs.push(.Paths { repo: repo.clone(), rev: rev.clone() })
+    }
+    qs
+}
+
+/// Asks for whatever the page still needs.
+pub fn App.ask(mut a: App) {
+    a.store.sync(a.page_wants(), a.visit_epoch, a.now_ms)
 }
 
 /// What to ask GitHub for as a branch's name is typed: nothing while the first 100 are all there are.
@@ -187,6 +214,7 @@ pub fn App.go(mut a: App, move page: patch.Page) {
 pub fn App.arrive(mut a: App) {
     a.menu = .None
     a.visit += 1
+    a.visit_epoch += 1
     a.scroll = 0.0
     a.scrolled = 0.0
     a.long_top = 0.0
@@ -199,6 +227,7 @@ pub fn App.arrive(mut a: App) {
     a.laid.clear()
     a.rows.clear()
     a.start_draft()
+    a.store.sweep(a.now_ms)
     a.ask()
 }
 
@@ -243,7 +272,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.draft.find = ""
             a.ask()
         }
-        .Shut => { a.menu = .None; a.go_words = ""; a.file_words = "" }
+        .Shut => { a.menu = .None; a.go_words = ""; a.file_words = ""; a.ask() }
         .Flip { key } => {
             if a.open.contains(key) { let _ = a.open.remove(key) } else { let _ = a.open.insert(key) }
             // A fold in a document changes the document; one in a log, how many lines it shows.
@@ -257,23 +286,27 @@ pub fn App.act(mut a: App, move act: Do) {
             .Ref => { a.ref_words = text; a.ask() }
             .File => {
                 a.file_words = text
-                if a.page is .Code { repo, rev, .. } | .File { repo, rev, .. } { a.store.want([.Paths { repo: repo.clone(), rev: rev.clone() }]) }
+                a.ask()
             }
             .Search => a.search_words = text
             .Title => if !a.draft.sending { a.draft.title = text }
             .Pick => a.draft.find = text
         }
         .Submit { field } => a.submit(field)
-        .Tags { on } => { a.tags = on; a.ref_words = "" }
+        .Tags { on } => { a.tags = on; a.ref_words = ""; a.ask() }
         .SetTheme { mode } => { a.wear(mode); a.menu = .None; a.chores.push(.KeepTheme { mode }) }
         .SystemTheme { dark } => { a.system_dark = dark; let mode = a.theme_mode; a.wear(mode) }
-        .Refresh => a.store.refresh(a.page.wants(a.store))
+        .Refresh => {
+            a.visit_epoch += 1
+            a.store.refresh(a.page_wants(), a.visit_epoch, a.now_ms)
+        }
         .Copy { text } => { a.copied = text.clone(); a.chores.push(.Copy { text }) }
         .Split { on } => { a.split = on; a.rows.clear() }
         .Raw { on } => a.raw = on
         .Sized { w, h } => { a.w = w; a.h = h; a.draft.body.settle(a.sheet(), false) }
+        .Window { w, h, focused } => a.window_changed(w, h, focused)
         .Tick => {}
-        .Poll => { if a.page.live() is .Some(q) { a.store.refresh([q]) } }
+        .Poll => { if a.page.live() is .Some(q) { a.store.poll(move q, a.now_ms) } }
         .CheckUpdate => if !a.update.is_busy() {
             a.update = .Checking { manual: true }
             a.restart_failed = false
@@ -334,14 +367,41 @@ pub fn App.find_files(a: App, most: u64) -> Vec<str> {
     }
 }
 
+priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
+    if w != a.w || h != a.h {
+        a.w = w
+        a.h = h
+        a.draft.body.settle(a.sheet(), false)
+    }
+    let was = a.window_focused
+    a.window_focused = focused
+    if focused {
+        if !a.has_focused {
+            a.has_focused = true
+            return
+        }
+        if !was {
+            let cooled = match a.last_focus_refetch_ms {
+                .None => true
+                .Some(last) => a.now_ms >= last + FOCUS_COOLDOWN_MS
+            }
+            if cooled {
+                a.last_focus_refetch_ms = .Some(a.now_ms)
+                a.visit_epoch += 1
+                a.ask()
+            }
+        }
+    }
+}
+
 /// Files an answer from a worker.
 pub fn App.land(mut a: App, move l: patch.Landed) {
     // An answer that replaces another may read differently. Other layouts stay.
-    if a.store.holds(l.key) {
+    if l.result is .Ok(_) && a.store.holds(l.key) {
         a.laid.clear()
         a.rows.clear()
     }
-    a.store.land(move l)
+    a.store.land(move l, a.now_ms)
     a.ask()
 }
 

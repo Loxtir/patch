@@ -291,7 +291,8 @@ pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
             out.push(.Thread { repo: repo.clone(), number })
             let .Some(t) = s.thread(repo, number) else { return out }
             let after = t.more.clone()
-            while !after.is_empty() {
+            let seen: Set<str> = Set.new()
+            while !after.is_empty() && seen.insert(after.clone()) {
                 let q = Query.Events { repo: repo.clone(), number, after: after.clone() }
                 let next = if s.look(q) is .Some(.Events { more, .. }) { more.clone() } else { "" }
                 out.push(q)

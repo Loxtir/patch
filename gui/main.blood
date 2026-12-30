@@ -74,6 +74,10 @@ pub fn main() -> u8 {
 }
 
 priv fn now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// How often the window sweeps unused cached entries while any exist.
+priv const GC_SWEEP_EVERY_S: i64 = 15
 
 priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let jobs = std.sync.Channel.new<patch.Query>(0)
@@ -151,7 +155,7 @@ pub fn window_spec(macos: bool, w: f32, h: f32, dark: bool) -> ui.app.WindowSpec
 priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.Channel<patch.Query>, landed: std.sync.Channel<patch.Landed>, wishes: std.sync.Channel<str>,
     wanted: std.sync.Channel<str>, art: std.sync.Channel<Art>, ask_update: std.sync.Channel<()>, news: std.sync.Channel<patch.UpdateStatus>,
     errands: std.sync.Channel<Errand>, reports: std.sync.Channel<Report>, themes: std.sync.Channel<bool>, watch_themes: std.sync.Channel<bool>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let a = App.new(flags.page.clone(), system_dark, now())
+    let a = App.new_at(flags.page.clone(), system_dark, now(), now_ms())
     a.wear(flags.theme)
     a.w = flags.w
     a.h = flags.h
@@ -171,20 +175,29 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.
     let going = true
     while going {
         a.now = now()
+        a.now_ms = now_ms()
         going = r.next(mut a,
             { s, mut sh =>
                 // Linux names the app after the window's first title.
                 sh.window_with(ui.app.MAIN, if named { s.title() } else { "Patch GUI" }, window_spec(std.os.macos(), flags.w, flags.h, s.dark))
-                sh.on_change { info => .Sized { w: info.w, h: info.h } }
-                // Answers come from other threads, so while any are due the window looks for them.
-                if s.store.flying > 0 || s.running > 0 || painting > 0 || s.update.is_busy() || !flags.shot.is_empty() { sh.every("net", std.time.millis(40), .Tick) }
+                sh.on_change { info => .Window { w: info.w, h: info.h, focused: info.focused } }
+                // Answers come from other threads, and retries wait on monotonic backoff.
+                if s.store.flying > 0 || s.store.next_retry_ms() is .Some(_) || s.running > 0 || painting > 0 || s.update.is_busy() || !flags.shot.is_empty() {
+                    sh.every("net", std.time.millis(40), .Tick)
+                }
+                // Evict inactive cached entries after gcTime without spinning when nothing awaits GC.
+                if s.store.next_gc_ms() is .Some(_) && flags.shot.is_empty() {
+                    sh.every("gc", std.time.seconds(GC_SWEEP_EVERY_S), .Tick)
+                }
                 // The system's theme changes while nothing else happens here.
                 if s.theme_mode == .Auto && flags.shot.is_empty() { sh.every("theme", std.time.seconds(THEME_EVERY_S), .Tick) }
                 if s.is_live() { sh.every("live", std.time.seconds(5), .Poll) }
             },
             { _, s, mut v => provide { Pictures.Loaded(s.pictures, wishes) } { draw(s, mut v) } },
-            { mut s, move act, mut c => s.step(move act, mut c) })
+            { mut s, move act, mut c => s.now = now(); s.now_ms = now_ms(); s.step(move act, mut c) })
         point(mut r)
+        a.now = now()
+        a.now_ms = now_ms()
         let changed = !named
         named = true
         while move (news.try_recv()) is .Ok(u) { a.hear(move u); changed = true }
@@ -195,6 +208,10 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.
         }
         while move (landed.try_recv()) is .Ok(x) { a.land(move x); changed = true }
         while move (reports.try_recv()) is .Ok(x) { a.report(move x); changed = true }
+        let before_tick = a.store.flying
+        a.store.tick(a.now_ms)
+        if a.store.flying != before_tick { changed = true }
+        a.store.sweep(a.now_ms)
         for e in move std.mem.take(mut a.errands) { let _ = errands.try_send(move e) }
         for q in move a.store.take_jobs() { let _ = jobs.try_send(move q) }
         while move (wishes.try_recv()) is .Ok(url) {
@@ -251,7 +268,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.
         }
         if changed { r.invalidate(ui.app.MAIN) }
         if !flags.shot.is_empty() {
-            quiet = if changed || a.store.flying > 0 || a.running > 0 || painting > 0 { 0 } else { quiet + 1 }
+            quiet = if changed || a.store.flying > 0 || a.store.next_retry_ms() is .Some(_) || a.running > 0 || painting > 0 { 0 } else { quiet + 1 }
             if quiet == 6 {
                 let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.screenshot(flags.shot) }
                 return 0

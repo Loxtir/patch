@@ -105,16 +105,16 @@ test "a page asks for more once it knows more" {
     let repo = patch.RepoId { owner: "a", name: "b" }
     let page = patch.Page.Code { repo: repo.clone(), rev: "", path: "" }
     let s = patch.Store.new()
-    s.want(page.wants(s))
+    s.sync(page.wants(s), 1, 0)
     let first = s.take_jobs().len()
     assert s.flying == first
-    s.want(page.wants(s))
+    s.sync(page.wants(s), 1, 0)
     assert s.take_jobs().len() == 0
     let e = patch.TreeEntry { name: "x", path: "x", kind: .File, size: 1 }
-    s.land(patch.Landed { key: patch.Query.Dir { repo: repo.clone(), rev: "", path: "" }.key(), result: .Ok(.Dir { entries: [e] }) })
-    s.want(page.wants(s))
+    s.land(patch.Landed { key: patch.Query.Dir { repo: repo.clone(), rev: "", path: "" }.key(), result: .Ok(.Dir { entries: [e] }) }, 10)
+    s.sync(page.wants(s), 1, 10)
     let more = s.take_jobs()
     assert more.len() == 1 && more[0] is .Latest { .. }
-    s.land(patch.Landed { key: patch.Query.Repo { repo: repo.clone() }.key(), result: .Err(.NotFound) })
+    s.land(patch.Landed { key: patch.Query.Repo { repo: repo.clone() }.key(), result: .Err(.NotFound) }, 20)
     assert s.error(.Repo { repo }) is .Some(.NotFound)
 }

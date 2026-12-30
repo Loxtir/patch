@@ -4,7 +4,8 @@ namespace patch_gui
 pub fn folder(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures } {
     beside_tree(a, l, repo, rev, path, mut v) { mut v =>
         files_box(a, l, repo, rev, path, mut v)
-        if a.laid.contains("page") {
+        let has_readme = a.store.dir(repo, rev, path) is .Some(entries) && patch.readme_of(entries) is .Some(_)
+        if has_readme && a.laid.contains("page") {
             let st = frame(mut v, l)
             v.col("readme", ui.Box { style: st }) { mut v =>
                 v.row("bar", ui.Box { h: .Fixed(48.0), pad: ui.Insets.xy(8.0, 0.0) }) { mut v => tab(mut v, l, "README", .Book, 0, true, readme_link(a)) }

@@ -84,7 +84,7 @@ pub fn Query.key(q: Query) -> str {
         .Contributors { repo } => "contributors ${repo.slug()}"
         .Refs { repo, find } => "refs ${repo.slug()} $find"
         .Dir { repo, rev, path } => "dir ${repo.slug()} $rev:$path"
-        .Latest { repo, rev, path, part, .. } => "latest$part ${repo.slug()} $rev:$path"
+        .Latest { repo, rev, path, names, part } => "latest$part ${repo.slug()} $rev:$path\n${std.text.join(names, "\n")}"
         .Paths { repo, rev } => "paths ${repo.slug()} $rev"
         .Readme { repo, rev, path } => "readme ${repo.slug()} $rev:$path"
         .Page { repo, rev, path } => "page ${repo.slug()} $rev:$path"
@@ -106,6 +106,17 @@ pub fn Query.key(q: Query) -> str {
         .Annotations { repo, job, .. } => "annotations ${repo.slug()} $job"
         .Log { repo, job } => "log ${repo.slug()} $job"
         .Picture { url } => "picture $url"
+    }
+}
+
+/// How long app-wide metadata (`Me` and `Repo`) stays fresh before revisiting or refocusing asks again.
+pub const APP_STALE_MS: u64 = 60_000
+
+/// How long an answer stays fresh before revisiting or refocusing asks again.
+pub fn Query.stale_time_ms(q: Query) -> u64 {
+    match q {
+        .Me | .Repo { .. } => APP_STALE_MS
+        _ => 0
     }
 }
 

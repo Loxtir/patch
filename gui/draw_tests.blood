@@ -30,7 +30,7 @@ fn bar(move app: patch_gui.App, macos: bool, w: f32) -> Vec<ui.Rect> {
 
 fn app(page: patch.Page) -> patch_gui.App {
     let a = patch_gui.App.new(page, true, 0)
-    a.store.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "octocat", avatar: "" } }) })
+    a.store.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "octocat", avatar: "" } }) }, 0)
     a
 }
 
