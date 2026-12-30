@@ -242,6 +242,25 @@ pub fn state_pill(mut v: ui.View<Do>, l: Look, s: patch.TicketState, is_pull: bo
     }
 }
 
+/// Lies over the whole window and under whatever floats, so that a click beside a menu closes it and
+/// reaches nothing else. It has to be drawn before anything that floats: later is higher. It doesn't
+/// block input: that would also stop the wheel, the window's shortcuts and screen readers.
+pub fn backdrop(mut v: ui.View<Do>) {
+    // Without a height of its own nothing makes room for it.
+    v.col("away", ui.Box { w: .Fill, h: .Fixed(0.0) }) { mut v =>
+        let (w, h) = (v.width(), v.height())
+        v.rect("all", ui.Box { w: .Fixed(w), h: .Fixed(h), style: raised(mut v, true) })
+        on_act(mut v, .Dismiss)
+        v.decorative()
+    }
+}
+
+/// The style of something in the page that stays in reach while the backdrop is there. Its place in
+/// the page is the same.
+pub fn raised(mut v: ui.View<Do>, on: bool) -> ui.StyleId {
+    if on { v.style(ui.Style { overlay: true, blocks_input: false }) } else { ui.StyleId.none() }
+}
+
 /// A thin line across.
 pub fn rule(mut v: ui.View<Do>, key: str, color: ui.Color) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(color) })

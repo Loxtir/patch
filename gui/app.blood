@@ -13,6 +13,8 @@ pub enum Do {
     Browse { url: str }
     Pop { menu: Menu }
     Shut
+    /// A click beside whatever floats over the page: it closes that and does nothing else.
+    Dismiss
     /// Open or close something that folds.
     Flip { key: str }
     Type { field: Field, text: str }
@@ -192,6 +194,20 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
     qs
 }
 
+/// Whether the files that match "Go to file" are listed under it. A narrow window only has the field
+/// on a repository's front page.
+pub fn App.is_finding(a: App) -> bool {
+    let has_field = match a.page {
+        .Code { path, .. } => path.is_empty() || a.is_wide()
+        .File { .. } => a.is_wide()
+        _ => false
+    }
+    has_field && !a.file_words.trim().is_empty()
+}
+
+/// Whether something is open that a click beside it closes.
+pub fn App.is_floating(a: App) -> bool { a.menu != .None || a.is_finding() }
+
 /// Asks for whatever the page still needs.
 pub fn App.ask(mut a: App) {
     a.store.sync(a.page_wants(), a.visit_epoch, a.now_ms)
@@ -285,6 +301,14 @@ pub fn App.act(mut a: App, move act: Do) {
             a.ask()
         }
         .Shut => { a.menu = .None; a.go_words = ""; a.file_words = ""; a.ask() }
+        .Dismiss => {
+            // What is typed under "Go to file" is all that keeps its results open.
+            if a.menu == .None { a.file_words = "" }
+            a.menu = .None
+            a.ref_words = ""
+            a.draft.find = ""
+            a.ask()
+        }
         .Flip { key } => {
             if a.open.contains(key) { let _ = a.open.remove(key) } else { let _ = a.open.insert(key) }
             // A fold in a document changes the document; one in a log, how many lines it shows.

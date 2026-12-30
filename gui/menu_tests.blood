@@ -1,0 +1,404 @@
+/// Opening menus and clicking beside them, in them and on what opened them.
+namespace patch_gui.menu_tests
+
+const NOW: i64 = 1_800_000_000
+
+layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+fn person(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+fn label(name: str) -> patch.Label { patch.Label { name: name.clone(), color: 0xd73a4a, about: "" } }
+fn front() -> patch.Page { .Code { repo: repo(), rev: "", path: "" } }
+fn file() -> patch.Page { .File { repo: repo(), rev: "", path: "src/x.rs" } }
+fn form() -> patch.Page { .NewIssue { repo: repo() } }
+
+fn commit() -> patch.Commit {
+    patch.Commit { sha: "abcdef0123", title: "Fix it", body: "", author: person("mona"), at: NOW - 60, check: .None, parents: [] }
+}
+
+fn answer(q: patch.Query) -> Option<patch.Answer> {
+    .Some(match q {
+        .Me => .Me { me: person("mona") }
+        .Repo { .. } => .Repo { info: patch.RepoInfo {
+            id: repo(), owner_avatar: "", about: "", homepage: "", is_private: false, is_archived: false, is_fork: false, is_template: false,
+            parent: "", stars: 0, forks: 0, watchers: 0, issues: 1, pulls: 0, license: "", branch: "main", topics: [], languages: [], releases: 0,
+            latest: .None, branches: 2, tags: 1, packages: 0, deployments: 0, conduct: "", security: "", contributing: "", starred: false, watching: false,
+        } }
+        .Dir { .. } => .Dir { entries: [patch.TreeEntry { name: "file$i", path: "file$i", kind: .File, size: 1 } for i in 0..40], newest: .Some(commit()), all: 9 }
+        .Refs { .. } => .Refs { branches: ["main", "dev"], tags: ["v1"] }
+        .Paths { .. } => .Paths { paths: ["src/", "src/x.rs", "y.rs"], is_cut: false }
+        .IssueMeta { .. } => .IssueMeta { meta: patch.IssueMeta { has_issues: true, can_triage: true, labels: [label("bug"), label("docs")], assignees: [person("hubot"), person("mona")] } }
+        _ => return .None
+    })
+}
+
+/// The whole app in a window that isn't there.
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, t: u64 }
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
+
+fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
+
+fn open_at(page: patch.Page, w: f32, h: f32) -> Desk {
+    let a = patch_gui.App.new(page, true, NOW)
+    a.w = w
+    a.h = h
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(4096, w, h), sh: ui.FakeShell {}, t: 1 }
+    d.w.prefer(.Instant)
+    d.load()
+    d
+}
+
+fn Desk.load(mut d: Desk) {
+    for _ in 0..4 { for q in d.a.store.take_jobs() { if answer(q) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } } }
+    d.show()
+}
+
+fn Desk.show(mut d: Desk) {
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+    d.sh.set_cursor(patch_gui.cursor_on(d.w))
+}
+
+fn Desk.put(mut d: Desk, ev: ui.Input, button: ui.Button) {
+    d.t += 1_000_000
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button, time_ns: d.t })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(d.a, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut d.w)
+                ui.dispatch_enqueue(mut d.w, step(mut d.a, move msg, move sink))
+                pump = drv.after_on(mut d.w)
+            }
+        }
+    }
+    d.load()
+}
+
+fn Desk.press(mut d: Desk, at: (f32, f32), button: ui.Button) {
+    let (x, y) = at
+    d.put(.Move { x, y }, button)
+    d.put(.Down { x, y }, button)
+    d.put(.Up { x, y }, button)
+}
+
+fn Desk.type_in(mut d: Desk, words: str) { for i in 0..words.len() { d.put(.Commit { text: words[i..i + 1].clone() }, .Left) } }
+
+/// The id at a path like `top/me/app_menu`, where `page` is the page that is shown.
+fn Desk.id(d: Desk, path: str) -> ui.Id {
+    let id = ui.key("root")
+    for n in path.split("/") { id = if n == "page" { id.child("page${d.a.visit}").child("in") } else { id.child(n) } }
+    id
+}
+
+fn Desk.find(d: Desk, path: str) -> Option<ui.Rect> { d.w.rect_of(d.id(path)) }
+
+/// Where something is. It has to be there.
+fn Desk.box(d: Desk, path: str) -> ui.Rect needs { std.r#test.Asserts } {
+    let at = d.find(path)
+    assert at is .Some(_)
+    at ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+fn Desk.middle(d: Desk, path: str) -> (f32, f32) needs { std.r#test.Asserts } {
+    let r = d.box(path)
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn Desk.click(mut d: Desk, path: str) needs { std.r#test.Asserts } { d.press(d.middle(path), .Left) }
+
+fn holds(r: ui.Rect, at: (f32, f32)) -> bool { at.0 >= r.x && at.0 < r.x + r.w && at.1 >= r.y && at.1 < r.y + r.h }
+
+const TOOLS: str = "page/front/cols/main/tools"
+const FILES: str = "page/front/cols/main/files"
+const SIDE: str = "page/new_issue/cols/side"
+
+/// A menu, the button that opens it, what it floats in, and a link that shows beside it.
+struct Case { menu: patch_gui.Menu, button: str, panel: str, link: str }
+
+fn cases() -> Vec<Case> {
+    [
+        Case { menu: .App, button: "top/me/open", panel: "top/me/app_menu", link: "$FILES/e2/name" },
+        Case { menu: .Theme, button: "top/Theme/open", panel: "top/Theme/theme_menu", link: "$FILES/e2/name" },
+        Case { menu: .Clone, button: "$TOOLS/clone/Code", panel: "$TOOLS/clone/menu", link: "$FILES/e2/name" },
+        Case { menu: .Refs, button: "$TOOLS/ref/Switch branches or tags", panel: "$TOOLS/ref/menu", link: "$FILES/latest/history" },
+    ]
+}
+
+/// Opens a menu with a click on its button.
+fn Desk.open(mut d: Desk, c: Case) needs { std.r#test.Asserts } {
+    d.click(c.button)
+    assert d.a.menu == c.menu && d.find(c.panel) is .Some(_)
+}
+
+/// Whether everything is as it was before a menu opened.
+fn Desk.is_closed(d: Desk, c: Case) -> bool { d.a.menu == .None && d.find(c.panel) is .None && d.find("away/all") is .None }
+
+test "a click beside a menu closes it" {
+    for c in cases() {
+        // On nothing, on the bar, and in the corners.
+        for at in [(700.0f32, 880.0f32), (400.0, 28.0), (0.5, 0.5), (1279.5, 899.5)] {
+            let d = open_at(front(), 1280.0, 900.0)
+            d.open(c)
+            assert !holds(d.box(c.panel), at)
+            d.press(at, .Left)
+            assert d.is_closed(c) && d.a.page == front() && d.a.chores.len() == 0
+        }
+    }
+}
+
+test "a click on a link beside a menu only closes the menu" {
+    for c in cases() {
+        for link in [c.link.clone(), "tabs/Issues/b"] {
+            let d = open_at(front(), 1280.0, 900.0)
+            d.open(c)
+            let at = d.middle(link)
+            assert !holds(d.box(c.panel), at)
+            // The middle button would open the link in the browser.
+            d.press(at, .Middle)
+            assert d.a.page == front() && d.a.chores.len() == 0
+            d.press(at, .Right)
+            assert d.a.page == front() && d.a.chores.len() == 0
+            if d.a.menu == .None { d.open(c) }
+            d.press(at, .Left)
+            assert d.is_closed(c) && d.a.page == front() && d.a.back.len() == 0 && d.a.chores.len() == 0
+            // With the menu gone, it is a link again.
+            d.press(at, .Left)
+            assert d.a.page != front() && d.a.back == [front()]
+        }
+    }
+}
+
+test "beside a menu the pointer is an arrow, also over links and text" {
+    for c in cases() {
+        let d = open_at(front(), 1280.0, 900.0)
+        let (x, y) = d.middle(c.link)
+        d.put(.Move { x, y }, .Left)
+        assert d.sh.cursor == .Pointer
+        d.open(c)
+        for at in [d.middle(c.link), d.middle("top/home"), (700.0, 880.0)] {
+            d.put(.Move { x: at.0, y: at.1 }, .Left)
+            assert d.sh.cursor == .Default
+        }
+    }
+    let d = open_at(form(), 1280.0, 900.0)
+    let (x, y) = d.middle("page/new_issue/cols/main/write/Description")
+    d.put(.Move { x, y }, .Left)
+    assert d.sh.cursor == .Text
+    d.a.act(.Pop { menu: .App })
+    d.show()
+    d.put(.Move { x, y }, .Left)
+    assert d.sh.cursor == .Default
+}
+
+test "a click between the controls of a menu leaves it open" {
+    let dead: Vec<(patch_gui.Menu, Vec<str>)> = [
+        (.App, ["who", "who/names/name", "who/names/version", "r", "r2", "prefetch/title"]), (.Theme, []),
+        (.Clone, ["HTTPS", "r"]), (.Refs, ["head", "r"]),
+    ]
+    for c in cases() {
+        let d = open_at(front(), 1280.0, 900.0)
+        d.a.update = .Failed { why: "Couldn't check for updates" }
+        d.open(c)
+        let r = d.box(c.panel)
+        // The padding, near each corner and in the middle of each side.
+        let spots: Vec<(f32, f32)> = [(r.x + 5.0, r.y + 5.0), (r.x + r.w - 5.0, r.y + 5.0), (r.x + 5.0, r.y + r.h - 5.0), (r.x + r.w - 5.0, r.y + r.h - 5.0), (r.x + r.w / 2.0, r.y + 3.0), (r.x + 3.0, r.y + r.h / 2.0)]
+        for x in dead { if x.0 == c.menu { for name in x.1 { let b = d.box("${c.panel}/$name"); spots.push((b.x + 2.0, b.y + 0.5)) } } }
+        if c.menu == .App { spots.push(d.middle("${c.panel}/status")) }
+        for at in spots {
+            assert holds(r, at)
+            for button in [ui.Button.Left, .Middle] { d.press(at, button) }
+            assert d.a.menu == c.menu && d.a.page == front() && d.a.chores.len() == 0
+        }
+    }
+}
+
+test "the button that opened a menu closes it, and opens it again" {
+    for c in cases() {
+        let d = open_at(front(), 1280.0, 900.0)
+        for _ in 0..2 {
+            d.open(c)
+            d.click(c.button)
+            assert d.is_closed(c)
+        }
+        // From one menu to another takes a click to close the first.
+        d.open(c)
+        for other in cases() {
+            if other.menu == c.menu || holds(d.box(c.panel), d.middle(other.button)) { continue }
+            d.click(other.button)
+            assert d.is_closed(c)
+            d.open(other)
+            d.a.act(.Dismiss)
+            d.show()
+            d.open(c)
+        }
+    }
+}
+
+test "the controls of the menus still work" {
+    let d = open_at(front(), 1280.0, 900.0)
+    d.click("top/me/open")
+    for mode in [patch_gui.PrefetchMode.None, .Render, .Hover] {
+        d.click("top/me/app_menu/prefetch/${mode.name()}")
+        assert d.a.prefetch_mode == mode && d.a.menu == .App
+    }
+    d.a.chores.clear()
+    d.click("top/me/app_menu/check")
+    assert d.a.menu == .App && d.a.chores.len() == 1 && d.a.chores[0] is .CheckUpdate
+    d.a.chores.clear()
+    d.a.hear(.Ready { version: "0.1.99" })
+    d.show()
+    d.click("top/me/app_menu/restart")
+    assert d.a.menu == .App && d.a.chores.len() == 1 && d.a.chores[0] is .Restart
+
+    let d = open_at(front(), 1280.0, 900.0)
+    d.click("top/Theme/open")
+    d.click("top/Theme/theme_menu/light")
+    assert d.a.theme_mode == .Light && d.a.menu == .None && d.find("away/all") is .None
+
+    let d = open_at(front(), 1280.0, 900.0)
+    d.click("$TOOLS/clone/Code")
+    let ssh = "git@github.com:a/b.git"
+    let row = d.id("$TOOLS/clone/menu/SSH").child(ssh).child("Copy")
+    let r = d.w.rect_of(row) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    d.press((r.x + r.w / 2.0, r.y + r.h / 2.0), .Left)
+    assert d.a.copied == ssh && d.a.menu == .Clone
+    d.a.chores.clear()
+    let zip = d.middle("$TOOLS/clone/menu/zip")
+    d.press(zip, .Left)
+    assert d.sh.cursor == .Pointer && d.a.chores.len() == 1 && d.a.chores[0] is .Browse { url } && url == "https://github.com/a/b/archive/HEAD.zip"
+}
+
+test "the list of branches can be searched, turned to tags, and chosen from" {
+    let d = open_at(front(), 1280.0, 900.0)
+    let menu = "$TOOLS/ref/menu"
+    d.click("$TOOLS/ref/Switch branches or tags")
+    d.click("$menu/head/q/f")
+    d.type_in("de")
+    assert d.a.ref_words == "de" && d.a.menu == .Refs
+    d.click("$menu/head/which/Tags")
+    assert d.a.tags && d.a.menu == .Refs
+    d.click("$menu/head/which/Branches")
+    assert !d.a.tags && d.a.menu == .Refs
+    d.click("$menu/head/q/f")
+    d.type_in("de")
+    // What was typed goes with the menu.
+    d.press((700.0, 880.0), .Left)
+    assert d.a.menu == .None && d.a.ref_words == ""
+    d.click("$TOOLS/ref/Switch branches or tags")
+    d.click("$menu/head/q/f")
+    d.type_in("de")
+    let list = d.box("$menu/list")
+    d.press((list.x + 100.0, list.y + 24.0), .Left)
+    assert d.a.page == .Code { repo: repo(), rev: "dev", path: "" } && d.a.menu == .None && d.find("away/all") is .None
+}
+
+test "closing a menu leaves what is typed elsewhere, and Escape clears it" {
+    let d = open_at(front(), 1280.0, 900.0)
+    for key in [false, true] {
+        d.a.go_words = "cli/cli"
+        d.a.act(.Pop { menu: .App })
+        d.show()
+        assert d.find("away/all") is .Some(r) && r == ui.Rect { x: 0.0, y: 0.0, w: 1280.0, h: 900.0 }
+        if key { d.put(.Key { key: .Escape, mods: ui.Mods {} }, .Left) } else { d.press((700.0, 880.0), .Left) }
+        assert d.a.menu == .None && d.a.go_words == (if key { "" } else { "cli/cli" })
+    }
+}
+
+test "nothing moves when a menu opens, and the page still scrolls beside it" {
+    let d = open_at(front(), 1280.0, 500.0)
+    let before = [d.box(p) for p in ["top", "tabs", "page", TOOLS, FILES]]
+    d.click("top/me/open")
+    assert [d.box(p) for p in ["top", "tabs", "page", TOOLS, FILES]] == before
+    d.put(.Wheel { x: 300.0, y: 400.0, dy: 60.0, dx: 0.0 }, .Left)
+    let down = d.w.scroll_of(ui.key("root").child("page${d.a.visit}"))
+    d.put(.Wheel { x: 300.0, y: 400.0, dy: -60.0, dx: 0.0 }, .Left)
+    let up = d.w.scroll_of(ui.key("root").child("page${d.a.visit}"))
+    assert down != up && d.a.menu == .App
+}
+
+test "the files that were found close too, and the field stays in reach" {
+    for page in [front(), file()] {
+        let d = open_at(page.clone(), 1280.0, 900.0)
+        let find = if page == front() { "$TOOLS/find" } else { "page/beside/tree/find" }
+        let field = "$find/files/f"
+        let still = d.box(field)
+        assert d.find("away/all") is .None
+        d.click(field)
+        d.type_in("x.")
+        assert d.a.file_words == "x." && d.find("$find/found") is .Some(_) && d.find("away/all") is .Some(_) && d.box(field) == still
+        // Back in the field, to go on typing.
+        d.click(field)
+        d.type_in("r")
+        assert d.a.file_words.len() == 3 && d.find("$find/found") is .Some(_)
+        // The padding of the list.
+        let r = d.box("$find/found")
+        d.press((r.x + 3.0, r.y + 3.0), .Left)
+        assert d.find("$find/found") is .Some(_)
+        d.a.go_words = "cli"
+        d.press(d.middle("tabs/Issues/b"), .Left)
+        assert d.a.file_words == "" && d.find("$find/found") is .None && d.find("away/all") is .None && d.a.page == page && d.a.go_words == "cli"
+        d.click(field)
+        d.type_in("y")
+        let r = d.box("$find/found")
+        d.press((r.x + 60.0, r.y + 24.0), .Left)
+        assert d.a.page == .File { repo: repo(), rev: "", path: "y.rs" } && d.find("away/all") is .None
+    }
+}
+
+test "words left in a field that a narrow window hides don't take a click" {
+    let d = open_at(file(), 1280.0, 900.0)
+    d.a.act(.Type { field: .File, text: "x" })
+    assert d.a.is_floating()
+    d.a.w = 900.0
+    assert !d.a.is_floating()
+    // Nothing shows for spaces either.
+    d.a.w = 1280.0
+    d.a.act(.Type { field: .File, text: "  " })
+    assert !d.a.is_floating()
+}
+
+test "the lists of a new issue work as before, and close with a click beside them" {
+    let d = open_at(form(), 1280.0, 900.0)
+    for x in [("Assignees", patch_gui.Menu.Assignees), ("Labels", patch_gui.Menu.Labels)] {
+        let list = "$SIDE/${x.0}/list"
+        let closed = d.box("$SIDE/${x.0}/open")
+        d.click("$SIDE/${x.0}/open")
+        assert d.a.menu == x.1 && d.box("$SIDE/${x.0}/open") == closed
+        d.click("$list/find/q/f")
+        d.type_in("o")
+        assert d.a.draft.find == "o" && d.a.menu == x.1
+        // Between the rows and the field.
+        let r = d.box(list)
+        d.press((r.x + 3.0, r.y + 3.0), .Left)
+        d.click("$list/r")
+        assert d.a.menu == x.1
+        let rows = d.box("$list/rows")
+        for on in [true, false, true] {
+            d.press((rows.x + 100.0, rows.y + 16.0), .Left)
+            assert (if x.1 == .Labels { d.a.draft.labels.len() } else { d.a.draft.assignees.len() }) == (if on { 1 } else { 0 }) && d.a.menu == x.1
+        }
+        // The button closes it, and so does a click beside it, which does nothing else.
+        d.click("$SIDE/${x.0}/open")
+        assert d.a.menu == .None
+        d.click("$SIDE/${x.0}/open")
+        d.click("$list/find/q/f")
+        d.type_in("o")
+        d.click("page/new_issue/cols/main/end/Cancel")
+        assert d.a.menu == .None && d.a.draft.find == "" && d.a.page == form() && d.find(list) is .None
+    }
+    assert d.a.draft.assignees == ["hubot"] && d.a.draft.labels.len() == 1
+    // Those already chosen can go while the list is open, and one list leads to the other.
+    d.click("$SIDE/Assignees/open")
+    d.click("$SIDE/Assignees/hubot/x")
+    assert d.a.draft.assignees.len() == 0 && d.a.menu == .Assignees
+    d.click("$SIDE/Assignees/none/self")
+    assert d.a.draft.assignees == ["mona"] && d.a.menu == .Assignees
+    d.click("$SIDE/Labels/open")
+    assert d.a.menu == .Labels
+    d.press(d.middle("tabs/Code/b"), .Left)
+    assert d.a.menu == .None && d.a.page == form()
+}

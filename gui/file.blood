@@ -140,7 +140,7 @@ priv fn tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui
     }
     let shown = if rev.is_empty() { if a.store.repo(repo) is .Some(i) { i.branch.clone() } else { "HEAD" } } else { rev.clone() }
     ref_button(a, l, repo, shown, mut v)
-    v.col("find", ui.Box { h: .Fixed(32.0) }) { mut v =>
+    v.col("find", ui.Box { h: .Fixed(32.0), style: raised(mut v, a.is_finding()) }) { mut v =>
         search_field(mut v, l, "files", "Go to file", a.file_words, 0.0, .File)
         found_files(a, l, 420.0, mut v)
     }

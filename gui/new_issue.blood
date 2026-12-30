@@ -307,7 +307,9 @@ priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>)
     let d = a.draft
     let me: Option<patch.Actor> = if a.store.look(.Me) is .Some(.Me { me }) { .Some(me.clone()) } else { .None }
     let low = std.text.ascii_lower_str(d.find.trim())
-    picker(mut v, l, "Assignees", false, .Assignees, !d.sending) { mut v =>
+    // The lists open in the page. While one is, both parts stay in reach: a click goes from one to the other.
+    let is_open = !d.sending && a.menu is .Assignees | .Labels
+    picker(mut v, l, "Assignees", false, .Assignees, !d.sending, is_open) { mut v =>
         if a.menu == .Assignees && !d.sending {
             pick_list(a, l, "Find someone…", mut v) { mut v =>
                 let n: u64 = 0
@@ -345,7 +347,7 @@ priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>)
             }
         }
     }
-    picker(mut v, l, "Labels", true, .Labels, !d.sending) { mut v =>
+    picker(mut v, l, "Labels", true, .Labels, !d.sending, is_open) { mut v =>
         if a.menu == .Labels && !d.sending {
             pick_list(a, l, "Find a label…", mut v) { mut v =>
                 let n: u64 = 0
@@ -377,9 +379,9 @@ priv fn known(meta: patch.IssueMeta, me: Option<patch.Actor>, login: str) -> pat
 }
 
 /// A part of the sidebar whose name opens a list to choose from.
-priv fn picker(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, menu: Menu, on: bool, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
+priv fn picker(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, menu: Menu, on: bool, is_open: bool, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
     if ruled { rule(mut v, "$name-r", l.soft) }
-    let g = v.open_col(name, ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 12.0) })
+    let g = v.open_col(name, ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 12.0), style: raised(mut v, is_open) })
     defer v.end(move g)
     let st = v.style(ui.Style { font: bold(12.0), color: .Some(l.muted), hover_color: if on { .Some(l.accent) } else { .None }, inherit_hover: on })
     v.row("open", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
@@ -393,7 +395,9 @@ priv fn picker(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, menu: Menu, 
 
 /// The list itself, with a box to search it. `rows` says how many it drew.
 priv fn pick_list(a: App, l: Look, hint: str, mut v: ui.View<Do>, rows: (mut ui.View<Do>) -> u64 from { rows }) needs { Pictures, Targets } {
-    v.col("list", ui.Box { style: frame(mut v, l) }) { mut v =>
+    // It takes the clicks between its rows, as a menu does.
+    let st = v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true, overlay: true })
+    v.col("list", ui.Box { style: st }) { mut v =>
         v.col("find", ui.Box { pad: ui.Insets.all(8.0) }) { mut v => search_field(mut v, l, "q", hint, a.draft.find, 0.0, .Pick) }
         rule(mut v, "r", l.border)
         v.scroll("rows", ui.Box { h: .Fixed(240.0), pad: ui.Insets.all(4.0) }) { mut v =>
