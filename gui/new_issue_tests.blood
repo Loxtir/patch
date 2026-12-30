@@ -629,3 +629,17 @@ test "submission waits until repository eligibility is known" {
     a.act(.Create)
     assert a.draft.sending && a.errands.len() == 1
 }
+
+test "the zoom keys work while the description is written, and write nothing" {
+    let d = open_form(1280.0)
+    let .Some(r) = d.w.rect_of(d.a.in_form("Description")) else { assert false; return }
+    d.press(r.x + 20.0, r.y + 20.0, .Left)
+    assert d.a.draft.body.focused
+    d.key(letter('='), ui.Mods { cmd: true })
+    d.key(letter('='), ui.Mods { cmd: true, shift: true })
+    assert d.a.scale.pct == 125
+    d.key(letter('-'), ui.Mods { cmd: true })
+    assert d.a.scale.pct == 110
+    d.key(letter('0'), ui.Mods { cmd: true })
+    assert d.a.scale.pct == 100 && d.a.draft.body.focused && d.a.draft.body.shown().is_empty()
+}

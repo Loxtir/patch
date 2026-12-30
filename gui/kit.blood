@@ -14,6 +14,8 @@ pub struct Picture {
     pub w: f32
     pub h: f32
     pub texts: Vec<SvgText> = []
+    /// The same before it was measured, to measure it again at another zoom.
+    pub words: Vec<SvgText> = []
     pub vb_x: f32 = 0.0
     pub vb_y: f32 = 0.0
     pub vb_w: f32 = 1.0

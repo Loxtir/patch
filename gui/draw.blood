@@ -12,6 +12,7 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.key(.Left, ui.Mods { opt: true }, .Back)
     v.key(.Right, ui.Mods { opt: true }, .Forward)
     v.key(.Escape, ui.Mods {}, .Shut)
+    zoom_shortcuts(std.os.macos(), mut v)
     if a.page is .NewIssue { .. } { v.key(.Enter, ui.Mods { cmd: true }, .Create) }
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         if a.is_floating() { backdrop(mut v) }
@@ -24,6 +25,9 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
         }
     }
 }
+
+/// Listens for the keys that zoom, whatever has the keyboard.
+pub fn zoom_shortcuts(macos: bool, mut v: ui.View<Do>) { for k in zoom_keys(macos) { v.key(k.0, k.1, k.2.clone()) } }
 
 priv fn page(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     // Without an account nothing can load, so that comes before anything else.
@@ -53,8 +57,18 @@ priv fn page(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
 
 /// How tall the top bar is, and where its first button starts. On macOS the bar is the window's
 /// title bar too: as tall as a unified toolbar, which centres the traffic lights in it, and clear
-/// of them on the left.
-pub fn top_bar_chrome(macos: bool) -> (f32, f32) { if macos { (52.0, 84.0) } else { (56.0, 16.0) } }
+/// of them on the left. Those keep their size and place on the screen, so a window that is zoomed
+/// out leaves as much of the screen for them, which is more of its own points.
+pub fn top_bar_chrome(macos: bool, scale: Scale) -> (f32, f32) {
+    if !macos { return (56.0, 16.0) }
+    let k = std.num.min(scale.factor(), 1.0)
+    (std.f32.ceil(52.0 / k), std.f32.ceil(84.0 / k))
+}
+
+/// With less room than this, the top bar leaves the search field to the dashboard, and then the two
+/// buttons that have a key or a menu of the page's own. Only a zoomed window is ever that narrow.
+pub const GOTO_ROOM: f32 = 520.0
+pub const PAGE_BUTTONS_ROOM: f32 = 420.0
 
 /// How wide the top bar's search field is when the bar has `room` from its first button to the
 /// window's edge. It gives way on narrow windows, so that the buttons after it stay inside.
@@ -62,7 +76,7 @@ pub fn goto_w(room: f32) -> f32 { std.num.clamp(room - 436.0, 120.0, 300.0) }
 
 /// Moves around, takes you somewhere by name, and holds what is about the app and not the page.
 pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let (h, left) = top_bar_chrome(macos)
+    let (h, left) = top_bar_chrome(macos, a.scale)
     let room = v.width() - left
     // The way to restart keeps its whole width, which the search field gives up.
     let restart = if room >= 800.0 && a.update is .Ready { version } { "Restart to use $version" } else { "" }
@@ -98,11 +112,13 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
             }
             if a.store.flying > 0 { line(mut v, "loading", "Loading…", regular(12.0), l.muted, .Hug) }
         }
-        search_field(mut v, l, "goto", "Search or jump to…", a.go_words, goto_w(room - restart_w), .GoTo)
-        round_button(mut v, l, "Refresh", .Sync, true, .Plain { act: .Refresh })
-        round_button(mut v, l, "Open on github.com", .LinkExternal, true, .Link { to: .Web { url: page_url(a) } })
+        if room >= GOTO_ROOM { search_field(mut v, l, "goto", "Search or jump to…", a.go_words, goto_w(room - restart_w), .GoTo) }
+        if room >= PAGE_BUTTONS_ROOM {
+            round_button(mut v, l, "Refresh", .Sync, true, .Plain { act: .Refresh })
+            round_button(mut v, l, "Open on github.com", .LinkExternal, true, .Link { to: .Web { url: page_url(a) } })
+        }
         theme_button(a, l, mut v)
-        account(a, l, mut v)
+        account(a, l, h, mut v)
     }
 }
 
@@ -141,7 +157,7 @@ priv fn theme_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Target
 }
 
 /// Whoever is signed in. It opens the app's own menu, also before anyone is.
-priv fn account(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn account(a: App, l: Look, bar_h: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     // A width of its own: a menu would stretch one that hugs, and push the rest of the bar aside.
     v.col("me", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .End }) { mut v =>
         let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
@@ -158,46 +174,75 @@ priv fn account(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets }
         }
         on_act(mut v, .Pop { menu: .App })
         v.describe_click_label("Account and settings")
-        if a.menu == .App { app_menu(a, l, mut v) }
+        // From under the button, in the middle of the bar, to a little above the window's edge.
+        if a.menu == .App { app_menu(a, l, v.height() - (bar_h + 32.0) / 2.0 - 8.0, mut v) }
     }
 }
 
-/// Who is signed in, which version this is, what is loaded ahead of time, and updates.
-priv fn app_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+/// Who is signed in, which version this is, the zoom, what is loaded ahead of time, and updates.
+/// What doesn't fit in `room` scrolls.
+priv fn app_menu(a: App, l: Look, room: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let st = menu_style(mut v, l)
-    v.col("app_menu", ui.Box { w: .Fixed(260.0), gap: 12.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
-        v.row("who", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            let name = "Patch"
-            if a.store.look(.Me) is .Some(.Me { me }) {
-                avatar(mut v, l, "pic", me, 32.0)
-                name = me.login.clone()
+    // The border is around what scrolls: a scroll would take its width off the inside.
+    v.col("app_menu", ui.Box { w: .Fixed(260.0), style: st }) { mut v =>
+        v.scroll("in", ui.Box { gap: 12.0, pad: ui.Insets.all(12.0), max_h: std.num.max(room, 80.0) }) { mut v =>
+            v.row("who", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let name = "Patch"
+                if a.store.look(.Me) is .Some(.Me { me }) {
+                    avatar(mut v, l, "pic", me, 32.0)
+                    name = me.login.clone()
+                }
+                v.col("names", ui.Box {}) { mut v =>
+                    line(mut v, "name", name, bold(14.0), l.fg, .Fill)
+                    line(mut v, "version", "Patch ${patch.VERSION}", regular(12.0), l.muted, .Fill)
+                }
             }
-            v.col("names", ui.Box {}) { mut v =>
-                line(mut v, "name", name, bold(14.0), l.fg, .Fill)
-                line(mut v, "version", "Patch ${patch.VERSION}", regular(12.0), l.muted, .Fill)
+            rule(mut v, "r", l.soft)
+            zoom_choice(a, l, mut v)
+            rule(mut v, "r2", l.soft)
+            prefetch_choice(a, l, mut v)
+            rule(mut v, "r3", l.soft)
+            match a.update {
+                .Idle => {}
+                .Checking { .. } => update_line(mut v, l, .Sync, l.muted, "Checking for updates…", l.muted, "")
+                .Installing { version } => update_line(mut v, l, .Download, l.muted, "Installing $version…", l.muted, "")
+                .UpToDate { .. } => update_line(mut v, l, .CheckCircleFill, l.success, "Up to date", l.fg, if a.update_checked > 0 { "Checked ${patch.when(a.update_checked, l.now)}" } else { "" })
+                .Dev { latest } => update_line(mut v, l, .Code, l.muted, "Development build", l.fg, if latest.is_empty() { "" } else { "Latest release: $latest" })
+                .Ready { version } => {
+                    if a.restart_failed { update_line(mut v, l, .Alert, l.warn, "Couldn't restart Patch", l.fg, "Quit and reopen to use $version") }
+                    button(mut v, l, "restart", .Some(.Download), "Restart to update to $version", .None, .SmallPrimary, .Plain { act: .Restart })
+                }
+                .Failed { why } => update_line(mut v, l, .Alert, l.warn, why, l.fg, "")
             }
-        }
-        rule(mut v, "r", l.soft)
-        prefetch_choice(a, l, mut v)
-        rule(mut v, "r2", l.soft)
-        match a.update {
-            .Idle => {}
-            .Checking { .. } => update_line(mut v, l, .Sync, l.muted, "Checking for updates…", l.muted, "")
-            .Installing { version } => update_line(mut v, l, .Download, l.muted, "Installing $version…", l.muted, "")
-            .UpToDate { .. } => update_line(mut v, l, .CheckCircleFill, l.success, "Up to date", l.fg, if a.update_checked > 0 { "Checked ${patch.when(a.update_checked, l.now)}" } else { "" })
-            .Dev { latest } => update_line(mut v, l, .Code, l.muted, "Development build", l.fg, if latest.is_empty() { "" } else { "Latest release: $latest" })
-            .Ready { version } => {
-                if a.restart_failed { update_line(mut v, l, .Alert, l.warn, "Couldn't restart Patch", l.fg, "Quit and reopen to use $version") }
-                button(mut v, l, "restart", .Some(.Download), "Restart to update to $version", .None, .SmallPrimary, .Plain { act: .Restart })
+            match a.update {
+                .Idle | .UpToDate { .. } | .Dev { .. } => button(mut v, l, "check", .Some(.Sync), "Check for updates", .None, .Plain, .Plain { act: .CheckUpdate })
+                .Failed { .. } => button(mut v, l, "check", .Some(.Sync), "Try again", .None, .Plain, .Plain { act: .CheckUpdate })
+                _ => {}
             }
-            .Failed { why } => update_line(mut v, l, .Alert, l.warn, why, l.fg, "")
-        }
-        match a.update {
-            .Idle | .UpToDate { .. } | .Dev { .. } => button(mut v, l, "check", .Some(.Sync), "Check for updates", .None, .Plain, .Plain { act: .CheckUpdate })
-            .Failed { .. } => button(mut v, l, "check", .Some(.Sync), "Try again", .None, .Plain, .Plain { act: .CheckUpdate })
-            _ => {}
         }
     }
+}
+
+/// How large everything is, between the ways to change it. It comes first, where it is still in the
+/// window at the largest zoom.
+priv fn zoom_choice(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.row("zoom", ui.Box { h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
+        line(mut v, "title", "Zoom", bold(12.0), l.muted, .Fill)
+        zoom_button(mut v, l, "Zoom out", .Dash, a.scale.can_step(-1), .ZoomOut)
+        let plain = a.scale.is_default()
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if plain { .None } else { .Some(l.hover) }, radius: 6.0 })
+        // As wide for every number, so that the buttons stay under the pointer.
+        v.row("reset", ui.Box { w: .Fixed(52.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { mut v => say(mut v, a.scale.label(), medium(12.0), l.fg) }
+        if !plain {
+            on_act(mut v, .ZoomReset)
+            v.describe_click_label("Reset zoom")
+        }
+        zoom_button(mut v, l, "Zoom in", .Plus, a.scale.can_step(1), .ZoomIn)
+    }
+}
+
+priv fn zoom_button(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, on: bool, move act: Do) needs { Pictures, Targets } {
+    if on { button(mut v, l, name, .Some(sign), "", .None, .Small, .Plain { act }) } else { button_face(mut v, l, name, .Some(sign), "", .None, .Small, false) }
 }
 
 /// Which links are loaded before they are clicked.
@@ -296,15 +341,19 @@ priv fn tabs(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pi
     rule(mut v, "edge", l.border)
 }
 
+/// In a narrower window tabs go without their icons, and then without their numbers.
+priv const TAB_ICONS_ROOM: f32 = 600.0
+priv const TAB_NUMBERS_ROOM: f32 = 520.0
+
 /// One tab, which is a link. The chosen one has GitHub's orange line under it.
 pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, n: u64, chosen: bool, move to: Link) needs { Pictures, Targets } {
     let line_ = v.style(ui.Style { bg: .Some(if chosen { l.tab_line } else { ui.Color.clear() }), radius: 1.0 })
     let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
     v.col(name, ui.Box { w: .Hug, h: .Fill, justify: .End }) { mut v =>
         v.row("b", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: hover }) { mut v =>
-            icon(mut v, sign, 16.0, if chosen { l.fg } else { l.muted })
+            if v.width() >= TAB_ICONS_ROOM { icon(mut v, sign, 16.0, if chosen { l.fg } else { l.muted }) }
             say(mut v, name, if chosen { bold(14.0) } else { regular(14.0) }, l.fg)
-            if n > 0 { counter(mut v, l, "n", if n >= 5000 { "${patch.short_count(n)}" } else { patch.commas(n) }) }
+            if n > 0 && v.width() >= TAB_NUMBERS_ROOM { counter(mut v, l, "n", if n >= 5000 { "${patch.short_count(n)}" } else { patch.commas(n) }) }
         }
         on_link(mut v, move to)
         v.spacer("gap", .Fixed(1.0), .Fixed(6.0))

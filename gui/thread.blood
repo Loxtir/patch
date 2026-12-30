@@ -9,7 +9,7 @@ pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.Threa
         // The title and tabs keep to the column on every tab, so they stay put from one to the next.
         v.col("top", ui.Box { w: .Fixed(a.full()), gap: 16.0 }) { mut v =>
             let .Some(t) = a.store.thread(repo, number) else { waiting(a, l, mut v, q, 10); return }
-            thread_title(l, a.full() - 200.0, repo, t, mut v)
+            thread_title(a, l, a.full() - 200.0, repo, t, mut v)
             if t.pull is .Some(p) { thread_tabs(a, l, repo, t, p, tab, mut v) } else { rule(mut v, "r", l.border) }
         }
         let .Some(t) = a.store.thread(repo, number) else { return }
@@ -45,13 +45,14 @@ pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.Threa
     }
 }
 
-priv fn thread_title(l: Look, room: f32, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn thread_title(a: App, l: Look, room: f32, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("title", ui.Box { gap: 16.0, align: .Start }) { mut v =>
         let font = ui.Font { line_height: 40.0, trim_line_height: false, ..bold(30.0) }
         let st = v.style(ui.Style { font, color: .Some(l.fg) })
         if !code_title(mut v, l, "t", "${t.title} #${t.number}", bold(30.0), l.fg, room, .None) { v.text_box("t", "${t.title} #${t.number}", .Fill, .Hug, st) } else { v.space() }
-        button(mut v, l, "reply", .Some(.LinkExternal), "Reply on GitHub", .None, .Plain, .Link { to: .Web { url: "https://github.com/${repo.slug()}/issues/${t.number}" } })
+        button(mut v, l, "reply", .Some(.LinkExternal), if a.is_narrow() { "Reply" } else { "Reply on GitHub" }, .None, .Plain, .Link { to: .Web { url: "https://github.com/${repo.slug()}/issues/${t.number}" } })
     }
+    let narrow = a.is_narrow()
     v.row("state", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         state_pill(mut v, l, t.state, t.pull is .Some(_))
         if t.pull is .Some(p) {
@@ -59,15 +60,21 @@ priv fn thread_title(l: Look, room: f32, repo: patch.RepoId, t: patch.Thread, mu
             say(mut v, who, bold(14.0), l.muted)
             let n = patch.plural(p.commits, "commit", "commits")
             say(mut v, if t.state == .Merged { "merged $n into" } else { "wants to merge $n into" }, regular(14.0), l.muted)
-            branch(mut v, l, "base", p.base, repo, "")
-            say(mut v, "from", regular(14.0), l.muted)
-            branch(mut v, l, "head", if p.head_owner == repo.owner || p.head_owner.is_empty() { p.head.clone() } else { "${p.head_owner}:${p.head}" }, repo, p.head)
-            if t.state == .Merged { say(mut v, patch.when(p.merged_at, l.now), regular(14.0), l.muted) }
+            if !narrow { merge_ends(l, repo, t, p, mut v) }
         } else {
             say(mut v, t.opening.by.login, bold(14.0), l.muted)
             say(mut v, "opened ${patch.when(t.opening.at, l.now)} · ${patch.plural(t.comments, "comment", "comments")}", regular(14.0), l.muted)
         }
     }
+    if narrow && t.pull is .Some(p) { v.row("ends", ui.Box { gap: 8.0, align: .Center }) { mut v => merge_ends(l, repo, t, p, mut v) } }
+}
+
+/// Which branch goes into which, and when it did.
+priv fn merge_ends(l: Look, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    branch(mut v, l, "base", p.base, repo, "")
+    say(mut v, "from", regular(14.0), l.muted)
+    branch(mut v, l, "head", if p.head_owner == repo.owner || p.head_owner.is_empty() { p.head.clone() } else { "${p.head_owner}:${p.head}" }, repo, p.head)
+    if t.state == .Merged { say(mut v, patch.when(p.merged_at, l.now), regular(14.0), l.muted) }
 }
 
 /// A branch's name on blue: a button that copies `copy`, or without one a link to the branch.
@@ -82,16 +89,17 @@ pub fn branch(mut v: ui.View<Do>, l: Look, key: str, name: str, repo: patch.Repo
 
 priv fn thread_tabs(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, at: patch.ThreadTab, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let checks: u64 = if a.store.look(.PullChecks { repo: repo.clone(), number: t.number }) is .Some(.Checks { checks: c }) { c.len() } else { 0 }
+    let narrow = a.is_narrow()
     v.col("tabs", ui.Box {}) { mut v =>
         v.row("b", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Start }) { mut v =>
             for x in [
                 ("Conversation", Icon.CommentDiscussion, t.comments, patch.ThreadTab.Talk), ("Commits", Icon.GitCommit, p.commits, patch.ThreadTab.Commits),
-                ("Checks", Icon.Checklist, checks, patch.ThreadTab.Checks), ("Files changed", Icon.FileDiff, p.files, patch.ThreadTab.Files),
+                ("Checks", Icon.Checklist, checks, patch.ThreadTab.Checks), (if narrow { "Files" } else { "Files changed" }, Icon.FileDiff, p.files, patch.ThreadTab.Files),
             ] {
                 tab(mut v, l, x.0, x.1, x.2, x.3 == at, .Page { page: .Thread { repo: repo.clone(), number: t.number, tab: x.3 } })
             }
             v.space()
-            v.col("st", ui.Box { w: .Hug, h: .Fixed(48.0), justify: .Center }) { mut v => stat(l, p.additions, p.deletions, true, mut v) }
+            if !narrow { v.col("st", ui.Box { w: .Hug, h: .Fixed(48.0), justify: .Center }) { mut v => stat(l, p.additions, p.deletions, true, mut v) } }
         }
         rule(mut v, "r", l.border)
     }

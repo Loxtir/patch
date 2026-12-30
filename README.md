@@ -40,6 +40,15 @@ scripts/build.sh 0.1.0 out                         # release builds, packed for 
 The desktop app follows the system's theme until another is chosen from the top bar. `--auto`, `--light` and `--dark`
 pick one for a single launch.
 
+Everything in the window can be drawn larger or smaller, from 75% to 160%, while the window keeps its size. The account's
+menu has the buttons under Zoom, Patch remembers the choice, and `--zoom 125` picks one for a single launch. The keys:
+
+| | macOS | Windows and Linux |
+| --- | --- | --- |
+| Zoom in | `⌘ +` or `⌃ +` (also without Shift, as `=`) | `Ctrl +` (also without Shift, as `=`) |
+| Zoom out | `⌘ -` or `⌃ -` | `Ctrl -` |
+| Back to 100% | `⌘ 0` or `⌃ 0` | `Ctrl 0` |
+
 Pages can load before you open them. The account's menu has the choice under Prefetch, and Patch remembers it:
 
 | Prefetch | What loads ahead of time |
