@@ -113,40 +113,79 @@ priv fn add_part(mut line: Vec<Part>, move p: Part) {
     if n > 0 && !p.emoji && !line[n - 1].emoji && line[n - 1].face == p.face { line[n - 1].text.push(p.text) } else { line.push(move p) }
 }
 
-/// Fills lines `w` wide with text in several scripts: `measure` says how wide a part is.
+/// Cuts a word into what stays on one line: an emoji, or what `line_units` keeps together, whatever
+/// fonts it is in. Punctuation stays with an emoji too.
+priv fn units_of(parts: Vec<Part>) -> Vec<Vec<Part>> {
+    let out: Vec<Vec<Part>> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let n = out.len()
+        if parts[i].emoji {
+            if n > 0 && !out[n - 1][out[n - 1].len() - 1].emoji && ends_open(out[n - 1][out[n - 1].len() - 1].text) { out[n - 1].push(parts[i].clone()) } else { out.push([parts[i].clone()]) }
+            i += 1
+            continue
+        }
+        let run: Vec<(str, u8)> = []
+        while i < parts.len() && !parts[i].emoji { run.push((parts[i].text.clone(), parts[i].face)); i += 1 }
+        let units = line_units(run)
+        for k in 0..units.len() {
+            let unit = [Part { text: x.0.clone(), emoji: false, face: x.1 } for x in units[k]]
+            if unit.len() == 0 { continue }
+            if k == 0 && n > 0 && !leading_closers(unit[0].text).is_empty() { for p in unit { out[n - 1].push(p.clone()) } } else { out.push(move unit) }
+        }
+    }
+    out
+}
+
+/// How much of a text that is too long for its line goes on it: whole letters, and none that leaves
+/// punctuation to start the next line. Punctuation goes on a line that has begun even where it doesn't
+/// fit, and so does the first letter of a new line.
+priv fn cut_at(p: Part, begun: bool, measure: Part -> f32 from { measure }, room: f32) -> u64 {
+    let s = p.text
+    let fits: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        at = std.text.next_grapheme(s, at)
+        if measure(Part { text: s[0..at].clone(), ..p.clone() }) > room { break }
+        if leading_closers(s[at..s.len()].clone()).is_empty() { fits = at }
+    }
+    if begun { return std.num.max(fits, leading_closers(s).len()) }
+    if fits > 0 { return fits }
+    let one = std.text.next_grapheme(s, 0)
+    one + leading_closers(s[one..s.len()].clone()).len()
+}
+
+/// Fills lines `w` wide with text in several scripts: `measure` says how wide a part is. Spaces stay
+/// as many as they are, but for those where a line ends.
 pub fn fill_lines(s: str, parts: str -> Vec<Part> from { parts }, measure: Part -> f32 from { measure }, face: u8, w: f32) -> Vec<Vec<Part>> {
     let out: Vec<Vec<Part>> = []
     for para in s.replace("\r", "").split("\n") {
         let line: Vec<Part> = []
         let used: f32 = 0.0
-        for word in para.split(" ") {
-            if word.is_empty() { continue }
-            // An emoji is a unit by itself, and so is what `line_units` keeps together.
-            let units: Vec<Vec<Part>> = []
-            for p in parts(word) {
-                if p.emoji { units.push([p.clone()]) } else { for u in line_units([(p.text.clone(), p.face)]) { units.push([Part { text: x.0.clone(), emoji: false, face: x.1 } for x in u]) } }
-            }
+        let spaces = ""
+        let words = para.split(" ")
+        for i in 0..words.len() {
+            if i > 0 { spaces.push(" ") }
+            if words[i].is_empty() { continue }
+            let units = units_of(parts(words[i]))
             for k in 0..units.len() {
                 let n: f32 = 0.0
                 for p in units[k] { n += measure(p) }
-                // A space is in the font of the words on both sides, or else in the text's own.
-                let ends = if line.len() > 0 { line[line.len() - 1].face } else { face }
-                let gap = Part { text: " ", emoji: false, face: if ends == units[k][0].face { ends } else { face } }
-                let gap_w = if k == 0 && line.len() > 0 { measure(gap) } else { 0.0 }
-                let sticks = k > 0 && !leading_closers(units[k][0].text).is_empty()
-                if used + gap_w + n > w && line.len() > 0 && !sticks { out.push(move std.mem.take(mut line)); used = 0.0; gap_w = 0.0 }
-                if gap_w > 0.0 { add_part(mut line, move gap); used += gap_w }
+                let is_over = used + n > w
+                if k == 0 && !spaces.is_empty() {
+                    // Spaces are in the font of the words on both sides, or else in the text's own.
+                    let ends = if line.len() > 0 { line[line.len() - 1].face } else { face }
+                    let gap = Part { text: std.mem.take(mut spaces), emoji: false, face: if ends == units[k][0].face { ends } else { face } }
+                    let gap_w = measure(gap)
+                    is_over = used + gap_w + n > w
+                    if !is_over { add_part(mut line, move gap); used += gap_w }
+                }
+                if is_over && line.len() > 0 { out.push(move std.mem.take(mut line)); used = 0.0 }
                 for p in units[k] {
                     let rest = p.clone()
-                    // Thai, for one, has no spaces: cut it where it fits, between whole letters.
-                    while used + measure(rest) > w && rest.text.len() > 0 && !rest.emoji {
-                        let fits: u64 = 0
-                        while fits < rest.text.len() {
-                            let next = std.text.next_grapheme(rest.text, fits)
-                            if used + measure(Part { text: rest.text[0..next].clone(), ..rest.clone() }) > w { break }
-                            fits = next
-                        }
-                        if fits == 0 && line.len() == 0 { fits = std.text.next_grapheme(rest.text, 0) }
+                    // Thai, for one, has no spaces: cut it where it fits.
+                    while used + measure(rest) > w && !rest.emoji {
+                        let fits = cut_at(rest, line.len() > 0, measure, w - used)
                         if fits >= rest.text.len() { break }
                         if fits > 0 { add_part(mut line, Part { text: rest.text[0..fits].clone(), ..rest.clone() }) }
                         out.push(move std.mem.take(mut line))
@@ -186,11 +225,15 @@ pub fn prose_in(mut v: ui.View<Do>, key: str, s: str, font: ui.Font, color: ui.C
     v.col(key, ui.Box { w: .Fixed(w) }) { mut v =>
         let line = ""
         let used: f32 = 0.0
+        // Spaces that the text starts with stay, and those where a line ends don't.
+        let starts = true
+        let is_first = true
         for word in s.split(" ") {
+            if starts && !is_first && word.is_empty() { continue }
             let n: f32 = 0.0
             for p in emoji_parts(" $word") { n += if p.1 { side } else { v.measure_text(p.0, font) } }
-            if used + n > w && !line.is_empty() { prose_line(mut v, line, font, color); line = ""; used = 0.0 }
-            line = if line.is_empty() { word.clone() } else { "$line $word" }
+            if used + n > w && !line.is_empty() { prose_line(mut v, line, font, color); line = ""; used = 0.0; starts = true; is_first = false; if word.is_empty() { continue } }
+            if starts { line = word.clone(); starts = false } else { line = "$line $word" }
             used += n
         }
         prose_line(mut v, line, font, color)

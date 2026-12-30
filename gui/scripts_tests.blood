@@ -17,14 +17,14 @@ const CJK: str = "20-7e 3001-303f 3041-30ff 4e00-9fff ac00-d7a3 ff01-ff60"
 fn listing() -> str {
     let out = ""
     for x in [("Noto Sans CJK SC", 2u64), ("Noto Sans CJK TC", 3), ("Noto Sans CJK JP", 0), ("Noto Sans CJK KR", 1)] {
-        out.push("${x.0}\t80\t\t0\t${x.1}\t/f/r.ttc\t$CJK\n${x.0}\t200\t\t0\t${x.1}\t/f/b.ttc\t$CJK\n")
+        out.push("${x.0}\t80\t\t0\t${x.1}\t/f/r.ttc\tFalse\tTrue\t$CJK\n${x.0}\t200\t\t0\t${x.1}\t/f/b.ttc\tFalse\tTrue\t$CJK\n")
     }
-    out.push("Noto Sans Mono CJK SC\t80\t100\t0\t7\t/f/r.ttc\t$CJK\n")
-    out.push("Noto Serif CJK SC\t80\t\t0\t2\t/f/s.ttc\t$CJK\n")
-    out.push("Noto Sans Devanagari\t80\t\t0\t0\t/f/d.ttf\t20-7e 900-97f\nNoto Sans Devanagari\t180\t\t0\t0\t/f/ds.ttf\t20-7e 900-97f\n")
-    out.push("Lohit Devanagari\t80\t\t0\t0\t/f/l.ttf\t900-97f\n")
-    out.push("Noto Sans Thai\t[0 210]\t\t0\t0\t/f/t.ttf\te01-e3a e3f-e5b\n")
-    out.push("Noto Sans Arabic\t80\t\t0\t0\t/f/a.ttf\t600-6ff\nNoto Sans Hebrew\t80\t\t0\t0\t/f/h.ttf\t5d0-5ea\n")
+    out.push("Noto Sans Mono CJK SC\t80\t100\t0\t7\t/f/r.ttc\tFalse\tTrue\t$CJK\n")
+    out.push("Noto Serif CJK SC\t80\t\t0\t2\t/f/s.ttc\tFalse\tTrue\t$CJK\n")
+    out.push("Noto Sans Devanagari\t80\t\t0\t0\t/f/d.ttf\tFalse\tTrue\t20-7e 900-97f\nNoto Sans Devanagari\t180\t\t0\t0\t/f/ds.ttf\tFalse\tTrue\t20-7e 900-97f\n")
+    out.push("Lohit Devanagari\t80\t\t0\t0\t/f/l.ttf\tFalse\tTrue\t900-97f\n")
+    out.push("Noto Sans Thai\t[0 210]\t\t0\t0\t/f/t.ttf\tFalse\tTrue\te01-e3a e3f-e5b\n")
+    out.push("Noto Sans Arabic\t80\t\t0\t0\t/f/a.ttf\tFalse\tTrue\t600-6ff\nNoto Sans Hebrew\t80\t\t0\t0\t/f/h.ttf\tFalse\tTrue\t5d0-5ea\n")
     out
 }
 
@@ -88,12 +88,39 @@ test "emoji, Chinese and Latin are each their own" {
 }
 
 test "what Fontconfig prints is read, and broken lines aren't" {
-    let f = patch_gui.read_fonts("A Sans\t80\t100\t0\t3\t/a.ttc\t20-7e a0 4e00-9fff\nB\t[0 210]\t\t100\t0\t/b.ttf\t41\n\nbroken\nC\t80\t\t0\t0\t/c\tzz\nD\t80\t\t0\t0\t/d\t\n\t80\t\t0\t0\t/e\t41\nE\tnone\t\t0\t0\t/e\t41\n")
+    let f = patch_gui.read_fonts("A Sans\t80\t100\t0\t3\t/a.ttc\tFalse\tTrue\t20-7e a0 4e00-9fff\nB\t[0 210]\t\t100\t0\t/b.ttf\tFalse\tTrue\t41\n\nbroken\nC\t80\t\t0\t0\t/c\tFalse\tTrue\tzz\nD\t80\t\t0\t0\t/d\tFalse\tTrue\t\n\t80\t\t0\t0\t/e\tFalse\tTrue\t41\nE\tnone\t\t0\t0\t/e\tFalse\tTrue\t41\n")
     assert f.len() == 2
     assert f[0].family == "A Sans" && f[0].weight == (80, 80) && f[0].is_mono && f[0].is_upright && f[0].index == 3
     assert f[0].has == [(0x20u32, 0x7Eu32), (0xA0, 0xA0), (0x4E00, 0x9FFF)]
     assert f[1].weight == (0, 210) && !f[1].is_mono && !f[1].is_upright
     assert patch_gui.read_fonts("").len() == 0
+}
+
+/// One font as `fc-list` prints it, and whether it is read.
+fn is_read(family: str, weight: str, color: str, scalable: str, has: str) -> bool {
+    patch_gui.read_fonts("$family\t$weight\t\t0\t0\t/f.ttf\t$color\t$scalable\t$has\n").len() == 1
+}
+
+test "fonts that the window can't draw aren't read" {
+    assert is_read("A B", "80", "False", "True", "41") && is_read("A B", "80", "", "", "41")
+    // The window would open a name with a slash as a file.
+    for name in ["A/B", "/a.ttf", "A\0B", ""] { assert !is_read(name, "80", "False", "True", "41") }
+    assert !is_read("A B", "80", "True", "True", "41") && !is_read("A B", "80", "False", "False", "41")
+    // Cut off before its end.
+    assert patch_gui.read_fonts("A\t80\t\t0\t0\t/a\tFalse\tTrue\t41\nB\t80\t\t0\t0\t/b\tFalse\tTrue\t41-5").len() == 1
+}
+
+test "only Fontconfig's weights are weights" {
+    for w in ["0", "80", "91.2308", "1000", "[0 205]", "[80 80]"] { assert is_read("A", w, "False", "True", "41") }
+    for w in ["[4294967294 4294967295]", "4294967295", "1e300", "1e999", "nan", "inf", "-inf", "-1", "1001", "[nan 80]", "[80 inf]", "[200 80]", "[80]", "[]", ""] { assert !is_read("A", w, "False", "True", "41") }
+    // What once stopped the app from starting.
+    let s = patch_gui.Scripts.from(patch_gui.read_fonts("Noto Sans CJK SC\t[4294967294 4294967295]\t\t0\t0\t/f\tFalse\tTrue\t$CJK\n"))
+    assert s.faces.len() == 0
+}
+
+test "only whole lists of characters are read" {
+    for has in ["41", "20-7e a0 4e00-9fff", "0-10ffff", "41-41"] { assert is_read("A", "80", "False", "True", has) }
+    for has in ["111-0-ffffff", "111-0-ff", "7e-20", "110000", "0-110000", "41-", "-41", "41--42", "41 7e-", "zz", "1234567"] { assert !is_read("A", "80", "False", "True", has) }
 }
 
 test "fonts share slots, and each slot is a face that no one else has" {
@@ -134,7 +161,7 @@ test "without a font for it, text keeps its own face" {
     // Icons aren't letters.
     assert s.face(.HanSc, 0x4E2D, patch_gui.ICONS) == patch_gui.ICONS
     // A family that claims a script without its letters isn't used.
-    assert !patch_gui.Scripts.from(patch_gui.read_fonts("Noto Sans CJK SC\t80\t\t0\t0\t/f\t20-7e 4e2d\n")).knows(.HanSc)
+    assert !patch_gui.Scripts.from(patch_gui.read_fonts("Noto Sans CJK SC\t80\t\t0\t0\t/f\tFalse\tTrue\t20-7e 4e2d\n")).knows(.HanSc)
 }
 
 fn units(s: str) -> str { std.text.join([std.text.join([x.0.clone() for x in u], "") for u in patch_gui.line_units([(s.clone(), 17u8)])], "/") }
@@ -166,6 +193,33 @@ test "titles fill lines" {
     // Thai has no spaces, and is cut where the line is full.
     for l in lines("ภาษาไทยภาษาไทยภาษาไทย", 30.0) { assert patch.cells(l) <= 6 }
     assert std.text.join(lines("ภาษาไทยภาษาไทยภาษาไทย", 30.0), "") == "ภาษาไทยภาษาไทยภาษาไทย"
+}
+
+test "marks and punctuation stay on their line" {
+    if !is_linux() { return }
+    // か and a mark of its own make one letter.
+    assert units("か\u{3099}き\u{309A}く") == "か\u{3099}/き\u{309A}/く" && units("ｶﾞｷﾞ") == "ｶﾞ/ｷﾞ" && units("中\u{0301}文\u{FE00}字") == "中\u{0301}/文\u{FE00}/字"
+    assert units("中\u{200D}文") == "中\u{200D}/文" && units("中\u{2060}文") == "中\u{2060}文"
+    assert patch_gui.leading_closers("\u{3099}き") == "\u{3099}"
+    // Neither half of a pair is a font by itself.
+    let s = fonts()
+    assert patch_gui.face_spans("か\u{3099}", ui.FACE_REGULAR, patch_gui.Lean.of("か"), { a, b, c => s.face(a, b, c) }).len() == 1
+    for w in [1.0f32, 5.0, 10.0, 12.0, 15.0, 20.0, 25.0, 40.0] {
+        for text in ["中文)", "中文).", "か\u{3099}き\u{3099}", "見「ひ」)、中(文)", "ภาษาไทย)", "ภาษา中)ไทย"] {
+            let got = lines(text, w)
+            assert std.text.join(got, "") == text
+            for l in got { assert !l.is_empty() && patch_gui.leading_closers(l).is_empty() }
+        }
+    }
+    assert lines("中文)", 10.0) == ["中", "文)"] && lines("中文)", 20.0) == ["中", "文)"] && lines("中文)", 25.0) == ["中文)"]
+}
+
+test "spaces stay as many as they are" {
+    if !is_linux() { return }
+    assert lines("a    中", 100.0) == ["a    中"] && lines("    中  文   b", 100.0) == ["    中  文   b"]
+    assert lines("- 中\n    文  b", 100.0) == ["- 中", "    文  b"]
+    // Where a line ends there are none, and what doesn't fit with its space goes on the next one.
+    assert lines("中    文", 20.0) == ["中", "文"] && lines("中 文", 24.0) == ["中", "文"] && lines("中 文", 25.0) == ["中 文"]
 }
 
 test "code keeps its columns" {
@@ -225,6 +279,15 @@ test "a comma stays with the word before it, though a link ends there" {
     provide { ui.WindowHost } {
         for l in lay("<p>यह एक <a href=\"https://x.y\">लिंक है</a>, और <b>中文</b>) ok</p>", [60.0 + k.to_f32() for k in 0..150u64]) {
             for m in l.marks { if m is .Words { x, text, .. } && x < 1.0 { assert !text.starts_with(",") && !text.starts_with(")") } }
+        }
+    }
+}
+
+test "marks and punctuation of documents stay on their line" {
+    if !is_linux() { return }
+    provide { ui.WindowHost } {
+        for l in lay("<p>か\u{3099}き\u{3099}く中文)。 ภาษาไทย). <b>中文</b>)</p>", [5.0 + k.to_f32() * 3.0 for k in 0..60u64]) {
+            for m in l.marks { if m is .Words { x, text, .. } && x < 0.5 { assert patch_gui.leading_closers(text).is_empty() } }
         }
     }
 }
@@ -289,4 +352,32 @@ test "a badge in Chinese is drawn in more than one font, on one line" {
     let plain = art.texts.clone()
     patch_gui.cut_scripts(mut plain, patch_gui.Scripts.none())
     assert plain.len() == 1 && plain[0].text == "v2 中文版" && plain[0].face == 0
+}
+
+test "a window takes every face that was found, and measures with it" {
+    if !is_linux() { return }
+    provide { std.sys.Host, ui.WindowHost } {
+        let s = patch_gui.find_scripts()
+        // Without fonts for Chinese, or a graphics driver, there is nothing to see.
+        if !s.knows(.HanSc) { return }
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let state: u64 = 0
+        let _ = r.next(mut state, { _, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, 800.0, 600.0, true, patch_gui.Scale.default())) }, { _, _, mut _v => {} }, { mut _s, move _act, mut _c => {} })
+        if !r.is_open(ui.app.MAIN) { return }
+        let bad = ""
+        let widths: Vec<f32> = []
+        let _ = r.with_window(ui.app.MAIN) { mut w =>
+            for f in s.faces { if !w.font(f.slot, f.spec, f.weight) { bad.push("${f.family} ") } }
+            for x in [(patch_gui.Script.HanSc, "中文"), (.Japanese, "かな"), (.Korean, "한국"), (.Devanagari, "हिन्दी"), (.Thai, "ไทย"), (.Arabic, "عربي")] {
+                if !s.knows(x.0) { continue }
+                for face in [ui.FACE_REGULAR, ui.FACE_BOLD, ui.FACE_MONO] { widths.push(w.measure_text(x.1, 16.0, s.face(x.0, patch_gui.char_at(x.1, 0).0, face), "")) }
+            }
+        }
+        assert bad == "" && widths.len() >= 3
+        for n in widths { assert n > 8.0 && n < 100.0 }
+        // Two Chinese characters are two squares.
+        assert std.f32.abs(widths[0] - 32.0) < 1.0
+    }
 }

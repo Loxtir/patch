@@ -355,6 +355,12 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
                     while spaces < s.len() && s.byte(spaces) == ' ' { spaces += 1 }
                     let end = spaces
                     while end < s.len() && s.byte(end) != ' ' { end += 1 }
+                    // Punctuation right after other scripts never starts a line, even one without room for it.
+                    let clings = false
+                    if at == 0 && spaces == 0 && i > 0 && line.words.len() > 0 && all[i - 1] is .Text { text: before, .. } {
+                        let first = leading_closers(s)
+                        if !first.is_empty() && (has_script(before) || has_script(first)) { clings = true; end = first.len() }
+                    }
                     let word = s[spaces..end].clone()
                     let gap: f32 = if spaces > at && (line.words.len() > 0 || opened) { r.width(sh, "0 0", font) - r.width(sh, "00", font) } else { 0.0 }
                     let after: f32 = if end == s.len() { tail } else { 0.0 }
@@ -366,7 +372,7 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
                             let all_w: f32 = 0.0
                             for j in 0..faces.len() { wide.push(r.width(sh, units[k][j].0, faces[j])); all_w += wide[j] }
                             if k > 0 { gap = 0.0 } else if gap > 0.0 && faces.len() > 0 && line.ends_in(faces[0].face) { gap = r.width(sh, "0 0", faces[0]) - r.width(sh, "00", faces[0]) }
-                            if line.w + gap + all_w + pad + (if k + 1 == units.len() { after } else { 0.0 }) > w && line.words.len() > 0 {
+                            if line.w + gap + all_w + pad + (if k + 1 == units.len() { after } else { 0.0 }) > w && line.words.len() > 0 && !clings {
                                 y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh)
                                 line.w = pad
                                 gap = 0.0
@@ -376,7 +382,8 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
                                 let rest_w = wide[j]
                                 // Thai, for one, has no spaces: cut where it fits, between whole letters.
                                 while line.w + gap + rest_w + pad > w {
-                                    let n = fit(rest, w - pad - line.w - gap, faces[j], mut r, sh)
+                                    // What a line can't start with stays on this one, though it is too much.
+                                    let n = std.num.max(fit(rest, w - pad - line.w - gap, faces[j], mut r, sh), leading_closers(rest).len())
                                     if n >= rest.len() { break }
                                     let head = rest[0..n].clone()
                                     add_word(mut line, head, gap, r.width(sh, head, faces[j]), faces[j], marks, link)
@@ -395,7 +402,7 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
                         continue
                     }
                     let ww = r.width(sh, word, font)
-                    if line.w + gap + ww + pad + after > w && line.words.len() > 0 {
+                    if line.w + gap + ww + pad + after > w && line.words.len() > 0 && !clings {
                         y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh)
                         line.w = pad
                         gap = 0.0

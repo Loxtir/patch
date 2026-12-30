@@ -226,7 +226,7 @@ pub fn face_spans(s: str, face: u8, lean: Lean, pick: (Script, u32, u8) -> u8 fr
             let next = if span.1 == .Latin { face } else if kind_of(c) == .Danda {
                 let own = pick(span.1, c, face)
                 if own == face { pick(.Devanagari, c, face) } else { own }
-            } else if i > 0 && (c == ' ' || kind_of(c) == .Mark) { now } else { pick(span.1, c, face) }
+            } else if i > 0 && (c == ' ' || is_mark(c)) { now } else { pick(span.1, c, face) }
             if next != now && i > from { add_span(mut out, t[from..i].clone(), now); from = i }
             now = next
             i += n
@@ -244,6 +244,9 @@ priv fn add_span(mut out: Vec<(str, u8)>, s: str, face: u8) {
 }
 
 // Where lines break.
+
+/// Marks that are drawn on the character before them. Kana has some of its own: ゙ ゚ ﾞ ﾟ
+priv fn is_mark(c: u32) -> bool { kind_of(c) == .Mark && c != 0x200B || c >= 0x302A && c <= 0x302F || c == 0x3099 || c == 0x309A || c == 0xFF9E || c == 0xFF9F }
 
 /// Characters that a line doesn't start with.
 priv fn is_closer(c: u32) -> bool {
@@ -276,10 +279,14 @@ priv fn is_opener(c: u32) -> bool {
 /// Whether a line can break between two characters without a space. Between Chinese or Japanese
 /// characters it can; Korean has spaces.
 priv fn can_break(a: u32, b: u32) -> bool {
-    // Tibetan's mark between syllables, and the space that has no width.
-    if a == 0x0F0B || a == 0x200B { return true }
+    // The space that has no width.
+    if a == 0x200B { return true }
+    if is_mark(b) || is_closer(b) || is_opener(a) { return false }
+    // Two that say so, and spaces that hold on to both sides.
+    for c in [a, b] { if c == 0x2060 || c == 0xFEFF || c == 0xA0 || c == 0x202F { return false } }
+    // Tibetan's mark between syllables.
+    if a == 0x0F0B { return true }
     let k = kind_of(b)
-    if k == .Mark || is_closer(b) || is_opener(a) { return false }
     let j = kind_of(a)
     j is .Han | .Kana | .Shared || k is .Han | .Kana | .Shared
 }
@@ -291,16 +298,20 @@ pub fn line_units(parts: Vec<(str, u8)>) -> Vec<Vec<(str, u8)>> {
     for p in parts {
         let from: u64 = 0
         let i: u64 = 0
+        // Where the next whole letter starts. Inside one no line ends.
+        let edge: u64 = 0
         while i < p.0.len() {
             let (c, n) = char_at(p.0, i)
-            if last != 0 && can_break(last, c) {
+            let whole = i == edge
+            if whole { edge = std.text.next_grapheme(p.0, i) }
+            if whole && last != 0 && can_break(last, c) {
                 let at = out.len() - 1
                 if i > from { out[at].push((p.0[from..i].clone(), p.1)) }
                 from = i
                 out.push([])
             }
             // A mark leaves the character it is on in charge.
-            if c == 0x200B || kind_of(c) != .Mark { last = c }
+            if !is_mark(c) { last = c }
             i += n
         }
         let at = out.len() - 1
@@ -309,15 +320,23 @@ pub fn line_units(parts: Vec<(str, u8)>) -> Vec<Vec<(str, u8)>> {
     out
 }
 
-/// The punctuation that a text starts with and that belongs on the line of whatever is before it.
+/// The punctuation and marks that a text starts with and that belong on the line of whatever is before it.
 pub fn leading_closers(s: str) -> str {
     let i: u64 = 0
     while i < s.len() {
         let (c, n) = char_at(s, i)
-        if !is_closer(c) { break }
+        if !is_closer(c) && !is_mark(c) { break }
         i += n
     }
     s[0..i].clone()
+}
+
+/// Whether a text ends with a bracket that opens.
+pub fn ends_open(s: str) -> bool {
+    let i: u64 = 0
+    let last: u32 = 0
+    while i < s.len() { let (c, n) = char_at(s, i); last = c; i += n }
+    is_opener(last)
 }
 
 /// A part of a line of code in its columns. Chinese, Japanese and Korean characters each keep the
@@ -364,19 +383,29 @@ pub struct FoundFont {
 }
 
 /// Has to be what `read_fonts` reads. Of a family's names the first is the one in English.
-priv const FC_FORMAT: str = "%{family[0]}\\t%{weight}\\t%{spacing}\\t%{slant}\\t%{index}\\t%{file}\\t%{charset}\\n"
+priv const FC_FORMAT: str = "%{family[0]}\\t%{weight}\\t%{spacing}\\t%{slant}\\t%{index}\\t%{file}\\t%{color}\\t%{scalable}\\t%{charset}\\n"
+
+/// The most of it that is read: ten times what 600 fonts need.
+priv const FC_BYTES: u64 = 8 * 1024 * 1024
+
+/// The longest family or path that the window takes, and one more.
+priv const SPEC_CAP: u64 = 1024
 
 /// What Fontconfig may take. It is some 30 ms, but the first time ever it reads every font.
 priv const FC_NS: u64 = 2_000_000_000
 
-/// Reads what `fc-list` prints. A line that isn't as it should be is left out.
+/// Reads what `fc-list` prints. A line that isn't as it should be is left out, and so is one without
+/// its end, where the output was cut. Fonts that the window can't draw are left out too: it draws
+/// outlines in one colour, and takes a name with a slash for a file.
 pub fn read_fonts(src: str) -> Vec<FoundFont> {
     let out: Vec<FoundFont> = []
-    for row in src.split("\n") {
-        let f = row.split("\t")
-        if f.len() != 7 || f[0].is_empty() || f[6].is_empty() { continue }
+    let rows = src.split("\n")
+    for i in 1..rows.len() {
+        let f = rows[i - 1].split("\t")
+        if f.len() != 9 || f[0].is_empty() || f[0].len() >= SPEC_CAP || f[0].contains("/") || f[0].contains("\0") { continue }
+        if f[6] == "True" || f[7] == "False" { continue }
         let .Some(weight) = weight_of(f[1]) else { continue }
-        let has = charset_of(f[6])
+        let has = charset_of(f[8])
         if has.len() == 0 { continue }
         let low = std.text.ascii_lower_str(f[0])
         out.push(FoundFont {
@@ -390,17 +419,23 @@ pub fn read_fonts(src: str) -> Vec<FoundFont> {
 /// `80`, or `[0 205]` for a variable font.
 priv fn weight_of(s: str) -> Option<(u32, u32)> {
     if !s.starts_with("[") {
-        let n = std.num.parse_f64(s) catch { _ => return .None }
-        return .Some((n.to_u32(), n.to_u32()))
+        let .Some(n) = one_weight(s) else { return .None }
+        return .Some((n, n))
     }
     let ends = s.replace("[", "").replace("]", "").split(" ")
     if ends.len() != 2 { return .None }
-    let lo = std.num.parse_f64(ends[0]) catch { _ => return .None }
-    let hi = std.num.parse_f64(ends[1]) catch { _ => return .None }
-    .Some((lo.to_u32(), hi.to_u32()))
+    let .Some(lo) = one_weight(ends[0]) else { return .None }
+    let .Some(hi) = one_weight(ends[1]) else { return .None }
+    if lo <= hi { .Some((lo, hi)) } else { .None }
 }
 
-/// `20-7e a0 4e00-9fff`, in hexadecimal.
+/// Fontconfig's weights end at 215. Whatever is far from that, or no number, isn't one.
+priv fn one_weight(s: str) -> Option<u32> {
+    let n = std.num.parse_f64(s) catch { _ => return .None }
+    if n >= 0.0 && n <= 1000.0 { .Some(n.to_u32()) } else { .None }
+}
+
+/// `20-7e a0 4e00-9fff`, in hexadecimal. Nothing where any of it is wrong.
 priv fn charset_of(s: str) -> Vec<(u32, u32)> {
     let out: Vec<(u32, u32)> = []
     let b = std.bytes.of_str(s)
@@ -410,8 +445,9 @@ priv fn charset_of(s: str) -> Vec<(u32, u32)> {
     let is_run = false
     for i in 0..=b.len() {
         let c: u8 = if i < b.len() { b[i] } else { ' ' }
-        if c == '-' && digits > 0 { lo = n; n = 0; digits = 0; is_run = true; continue }
+        if c == '-' && digits > 0 && !is_run { lo = n; n = 0; digits = 0; is_run = true; continue }
         if c == ' ' {
+            if digits == 0 && is_run || is_run && lo > n || n > 0x10FFFF { return [] }
             if digits > 0 { out.push((if is_run { lo } else { n }, n)) }
             n = 0
             digits = 0
@@ -520,7 +556,7 @@ priv fn best_family(fonts: Vec<FoundFont>, w: Wish, mono: bool) -> str {
 }
 
 /// A font that is all weights in one opens by its file, and only the first in it.
-priv fn FoundFont.can_open(f: FoundFont) -> bool { f.weight.0 == f.weight.1 || f.index == 0 && f.file.starts_with("/") }
+priv fn FoundFont.can_open(f: FoundFont) -> bool { f.weight.0 == f.weight.1 || f.index == 0 && f.file.starts_with("/") && f.file.len() < SPEC_CAP }
 
 /// Gives the family's weight nearest to `want` a face, or finds the one it has. Answers its place and one more.
 priv fn Scripts.add(mut s: Scripts, fonts: Vec<FoundFont>, w: Wish, family: str, want: u32) -> u8 {
@@ -596,8 +632,9 @@ pub fn find_scripts() -> Scripts needs { std.sys.Process } {
     std.sys.arg(mut cmd, "-f")
     std.sys.arg(mut cmd, FC_FORMAT)
     cmd.timeout_ns = FC_NS
-    let out = std.sys.run_bytes(cmd, 0) catch { _ => return Scripts.none() }
-    if !(out.status is .Code(0)) { return Scripts.none() }
+    let out = std.sys.run_bytes(cmd, FC_BYTES) catch { _ => return Scripts.none() }
+    // With more fonts than that, the ones that were read still do.
+    if !out.truncated && !(out.status is .Code(0)) { return Scripts.none() }
     Scripts.from(read_fonts(std.text.from_utf8_lossy(out.stdout)))
 }
 
