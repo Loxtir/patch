@@ -57,7 +57,7 @@ priv fn top_bar(s: State, l: Look, w: u64, mut v: tui.View<Do>) {
         }
     }
     let me = if s.store.look(.Me) is .Some(.Me { me }) { "${me.login} " } else { "" }
-    let news = if s.update.is_empty() { "" } else { "Restart to use version ${s.update}   " }
+    let news = if s.update is .Ready { version } { "Restart to use version $version   " } else { "" }
     x.end_with(w, "$news${if s.store.flying > 0 { "Loading…  " } else { "" }}$me", l.muted)
     x.fill = l.raised
     put_line(mut v, x, w, .None, l)
@@ -91,6 +91,7 @@ priv fn tabs(s: State, l: Look, w: u64, mut v: tui.View<Do>) {
 priv fn section_of(s: State, repo: patch.RepoId) -> u64 {
     match s.page {
         .Tickets { pulls, .. } => if pulls { 2 } else { 1 }
+        .NewIssue { .. } => 1
         .Thread { number, .. } => if s.store.thread(repo, number) is .Some(t) && t.pull is .Some(_) { 2 } else { 1 }
         .Actions { .. } | .Run { .. } => 3
         _ => 0

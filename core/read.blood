@@ -8,7 +8,21 @@ priv fn read_actor(v: std.json.Value, path: str) -> Actor {
 
 priv fn either(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
 
-priv fn read_label(v: std.json.Value) -> Label { Label { name: text(v, "name"), color: color_of(text(v, "color")) } }
+priv fn read_label(v: std.json.Value) -> Label {
+    Label { name: text(v, "name"), color: color_of(text(v, "color")), about: text(v, "description") }
+}
+
+priv fn read_issue_meta(v: std.json.Value) -> IssueMeta {
+    IssueMeta {
+        has_issues: flag(v, "hasIssuesEnabled"),
+        can_triage: match text(v, "viewerPermission") {
+            "ADMIN" | "MAINTAIN" | "WRITE" => true
+            _ => false
+        },
+        labels: each(v, "labels.nodes") { l => read_label(l) },
+        assignees: each(v, "assignableUsers.nodes") { a => read_actor(a, "") },
+    }
+}
 
 priv fn read_card(v: std.json.Value) -> RepoCard {
     RepoCard {
@@ -404,11 +418,24 @@ priv fn read_check(v: std.json.Value) -> CheckRun {
     }
 }
 
+priv fn workflow_file(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '@' {
+            let tail = std.text.ascii_lower_str(path[(i + 1)..path.len()].clone())
+            if !tail.ends_with(".yml") && !tail.ends_with(".yaml") { return path[0..i].clone() }
+            return path.clone()
+        }
+    }
+    path.clone()
+}
+
 priv fn read_run(v: std.json.Value) -> Run {
     let pulls = each(v, "pull_requests") { p => count(p, "number") }
     Run {
         id: count(v, "id"), number: count(v, "run_number"), attempt: count(v, "run_attempt"), title: either(text(v, "display_title"), text(v, "name")),
-        workflow: text(v, "name"), workflow_id: count(v, "workflow_id"), file: base_name(text(v, "path")), event: text(v, "event"),
+        workflow: text(v, "name"), workflow_id: count(v, "workflow_id"), file: workflow_file(text(v, "path")), event: text(v, "event"),
         check: Check.read(text(v, "status"), text(v, "conclusion")), branch: text(v, "head_branch"), sha: text(v, "head_sha"),
         actor: read_actor(v, "actor"), created: epoch(text(v, "created_at")), started: epoch(text(v, "run_started_at")),
         updated: epoch(text(v, "updated_at")), pull: if pulls.len() > 0 { pulls[0] } else { 0 },

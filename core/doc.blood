@@ -59,6 +59,72 @@ pub fn Doc.from_html(src: str) -> Doc {
     Doc { blocks }
 }
 
+/// Where a document is: its repository, revision and folder. Its images are written from there.
+pub struct Place { pub repo: RepoId, pub rev: str, pub dir: str }
+
+/// A document that is a file of a repository. GitHub leaves the addresses of its images as they
+/// were written, so the ones inside the repository are made whole here.
+pub fn Doc.from_file(src: str, place: Place) -> Doc {
+    let p = Reader { src: src.clone(), place: .Some(place.clone()) }
+    let blocks = read_blocks(mut p, "", .Left, 0)
+    Doc { blocks }
+}
+
+/// An image's whole address. One inside the repository becomes its address in GitHub's API, which
+/// answers for private repositories too.
+pub fn Place.image(at: Place, src: str) -> str {
+    let slug = std.text.ascii_lower_str(at.repo.slug())
+    let low = std.text.ascii_lower_str(src)
+    let abs_raw = "https://github.com/$slug/raw/"
+    if low.starts_with(abs_raw) && !at.rev.is_empty() {
+        let tail = src[abs_raw.len()..src.len()].clone()
+        if tail.starts_with("${at.rev}/") {
+            let p = path_from("", tail[(at.rev.len() + 1)..tail.len()].clone())
+            if !p.is_empty() { return file_url(at.repo, at.rev, p) }
+        }
+    }
+    if src.is_empty() || src.starts_with("#") || has_scheme(src) { return src.clone() }
+    if src.starts_with("//") { return "https:$src" }
+    if low.starts_with("/$slug/raw/") {
+        // The revision can hold slashes, so the one being read is tried whole first.
+        let tail = src[(slug.len() + 6)..src.len()].clone()
+        if !at.rev.is_empty() && tail.starts_with("${at.rev}/") {
+            let p = path_from("", tail[(at.rev.len() + 1)..tail.len()].clone())
+            if !p.is_empty() { return file_url(at.repo, at.rev, p) }
+        }
+        return raw_file(at.repo, tail) ?? src.clone()
+    }
+    let path = path_from(at.dir, src)
+    if path.is_empty() { src.clone() } else { file_url(at.repo, at.rev, path) }
+}
+
+/// `REV/path`, as addresses on github.com end.
+priv fn raw_file(repo: RepoId, tail: str) -> Option<str> {
+    let cut = tail.find("/") catch { _ => return .None }
+    let rev = decoded(tail[0..cut].clone())
+    let path = path_from("", tail[(cut + 1)..tail.len()].clone())
+    if path.is_empty() { return .None }
+    .Some(file_url(repo, if rev == "HEAD" { "" } else { rev }, path))
+}
+
+/// The API's address for a raw file on github.com, whose own needs a browser's sign-in when the
+/// repository is private.
+pub fn raw_on_api(url: str) -> Option<str> {
+    if !url.starts_with("https://github.com/") { return .None }
+    let p = url[19..url.len()].clone().split("/")
+    if p.len() < 5 || p[2] != "raw" { return .None }
+    raw_file(RepoId { owner: p[0].clone(), name: p[1].clone() }, std.text.join(p.slice(3, p.len()), "/"))
+}
+
+/// The path GitHub writes on the element around a file it has rendered.
+pub fn path_in(html: str) -> Option<str> {
+    let p = Reader { src: html.clone() }
+    let first = next(mut p)
+    if first is .Words { .. } { first = next(mut p) }
+    let .Open { attrs, .. } = first else { return .None }
+    attr(attrs, "data-path")
+}
+
 /// Plain paragraphs, for text that isn't HTML.
 pub fn Doc.from_text(src: str) -> Doc {
     let text: Vec<Inline> = []
@@ -115,7 +181,7 @@ priv fn images_of(text: Vec<Inline>, mut out: Vec<str>) {
 
 // The reader. GitHub's HTML is balanced, so one pass with the names of the open elements is enough.
 
-priv struct Reader { src: str, at: u64 = 0 }
+priv struct Reader { src: str, at: u64 = 0, place: Option<Place> = Option.None }
 
 /// One tag or run of text. `attrs` is the tag's inside after its name.
 priv enum Token {
@@ -530,8 +596,10 @@ priv fn read_inline(mut p: Reader, mut f: Flow, marks0: u8, link0: str, until: s
                         let url = attr(attrs, "data-canonical-src") ?? ""
                         let src = attr(attrs, "src") ?? ""
                         if !src.is_empty() || !url.is_empty() {
+                            if !src.is_empty() { url = src }
+                            if p.place is .Some(place) { url = place.image(url) }
                             f.text.push(.Image {
-                                url: if src.is_empty() { url } else { src }, alt: attr(attrs, "alt") ?? "", link: l,
+                                url, alt: attr(attrs, "alt") ?? "", link: l,
                                 width: number(attrs, "width"), height: number(attrs, "height"),
                             })
                             f.spaced = false

@@ -25,6 +25,8 @@ pub enum Query {
     Releases { repo: RepoId, page: u64 }
     /// Issues or pull requests that match a search, 25 to a page.
     Tickets { repo: RepoId, pulls: bool, search: str, page: u64 }
+    /// What a new issue in the repository can have.
+    IssueMeta { repo: RepoId }
     Thread { repo: RepoId, number: u64 }
     /// More of a thread's events. `after` is where they start.
     Events { repo: RepoId, number: u64, after: str }
@@ -58,6 +60,7 @@ pub enum Answer {
     Commit { commit: Commit, files: Vec<FileDiff>, additions: u64, deletions: u64 }
     Releases { releases: Vec<Release>, more: bool }
     Tickets { tickets: Vec<Ticket>, total: u64, open: u64, closed: u64 }
+    IssueMeta { meta: IssueMeta }
     Thread { thread: Thread }
     Events { events: Vec<Event>, more: str }
     ReviewThreads { threads: Vec<ReviewThread> }
@@ -90,6 +93,7 @@ pub fn Query.key(q: Query) -> str {
         .Commit { repo, sha } => "commit ${repo.slug()} $sha"
         .Releases { repo, page } => "releases$page ${repo.slug()}"
         .Tickets { repo, pulls, search, page } => "tickets$page ${repo.slug()} $pulls $search"
+        .IssueMeta { repo } => "issue-meta ${repo.slug()}"
         .Thread { repo, number } => "thread ${repo.slug()} $number"
         .Events { repo, number, after } => "events ${repo.slug()} $number $after"
         .ReviewThreads { repo, number } => "review-threads ${repo.slug()} $number"
@@ -141,8 +145,52 @@ priv fn ask(r: Request) -> std.json.Value needs { GitHub } fails { ApiError } {
     std.json.Value.parse_bytes(body) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
 }
 
-priv fn ask_page(r: Request) -> Doc needs { GitHub } fails { ApiError } {
-    Doc.from_html(std.text.from_utf8_lossy(GitHub.send(r)?))
+/// `dir` is where the document was asked for. GitHub also takes a README from `docs` or `.github`
+/// for the folder above, and says so on the element around it.
+priv fn ask_page(r: Request, repo: RepoId, rev: str, dir: str) -> Doc needs { GitHub } fails { ApiError } {
+    let html = std.text.from_utf8_lossy(GitHub.send(r)?)
+    let from = if path_in(html) is .Some(path) { dir_name(path) } else { dir.clone() }
+    Doc.from_file(html, Place { repo: repo.clone(), rev: rev.clone(), dir: from })
+}
+
+/// Where a file is in GitHub's API. `accept` decides what comes back.
+priv fn contents(repo: RepoId, rev: str, path: str) -> str { "repos/${repo.slug()}/contents/${encoded(path)}${at_ref(rev)}" }
+
+priv const API: str = "https://api.github.com/"
+priv const RAW: str = "application/vnd.github.raw"
+
+/// The same as a whole address, for an image in a document.
+pub fn file_url(repo: RepoId, rev: str, path: str) -> str { "$API${contents(repo, rev, path)}" }
+
+/// What to ask for an image: a file of a repository as it is, or an address of GitHub's.
+pub fn picture_request(url: str) -> Option<Request> {
+    if is_contents_url(url) {
+        return .Some(.Rest { path: url[API.len()..url.len()].clone(), accept: RAW, head: false })
+    }
+    if is_github_picture(url) { .Some(rest(url)) } else { .None }
+}
+
+/// Only `https://api.github.com/repos/<owner>/<name>/contents/<path>[?ref=<rev>]` is sent with
+/// GitHub's sign-in and raw media type.
+priv fn is_contents_url(url: str) -> bool {
+    if !url.starts_with(API) { return false }
+    let tail = url[API.len()..url.len()].clone()
+    if tail.contains("#") { return false }
+    let q_at = tail.find("?") catch { _ => tail.len() }
+    let path = tail[0..q_at].clone()
+    if q_at < tail.len() {
+        let query = tail[(q_at + 1)..tail.len()].clone()
+        if !query.starts_with("ref=") || query.len() <= 4 || query.contains("&") || query.contains("?") { return false }
+    }
+    let segs = path.split("/")
+    if segs.len() < 5 || segs[0] != "repos" || segs[3] != "contents" { return false }
+    for i in 1..segs.len() {
+        let s = segs[i]
+        if s.is_empty() || s == "." || s == ".." { return false }
+        let low = std.text.ascii_lower_str(s)
+        if low.contains("%2f") || low.contains("%5c") || low == "%2e" || low == "%2e%2e" || low == ".%2e" || low == "%2e." { return false }
+    }
+    true
 }
 
 /// Asks GitHub and reads the answer.
@@ -222,11 +270,11 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
         }
         .Readme { repo, rev, path } => {
             let dir = if path.is_empty() { "" } else { "/${encoded(path)}" }
-            .Page { doc: ask_page(html_of("repos/${repo.slug()}/readme$dir${at_ref(rev)}"))? }
+            .Page { doc: ask_page(html_of("repos/${repo.slug()}/readme$dir${at_ref(rev)}"), repo, rev, path)? }
         }
-        .Page { repo, rev, path } => .Page { doc: ask_page(html_of("repos/${repo.slug()}/contents/${encoded(path)}${at_ref(rev)}"))? }
+        .Page { repo, rev, path } => .Page { doc: ask_page(html_of(contents(repo, rev, path)), repo, rev, dir_name(path))? }
         .Blob { repo, rev, path } => {
-            let body = GitHub.send(.Rest { path: "repos/${repo.slug()}/contents/${encoded(path)}${at_ref(rev)}", accept: "application/vnd.github.raw", head: false })?
+            let body = GitHub.send(.Rest { path: contents(repo, rev, path), accept: RAW, head: false })?
             .Blob { blob: read_blob(body, path) }
         }
         .Commits { repo, rev, path, page } => {
@@ -261,6 +309,11 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
                 tickets: each(v, "data.found.nodes") { t => read_ticket(t) }, total: count(v, "data.found.issueCount"),
                 open: count(v, "data.open.issueCount"), closed: count(v, "data.closed.issueCount"),
             }
+        }
+        .IssueMeta { repo } => {
+            let v = ask(graph(repo, ISSUE_META))?
+            let .Some(r) = at(v, "data.repository") else { fail .NotFound }
+            .IssueMeta { meta: read_issue_meta(r) }
         }
         .Thread { repo, number } => {
             let v = ask(graph(repo, thread_query(number, "")))?
@@ -348,8 +401,11 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             .Log { lines: read_log(std.text.from_utf8_lossy(body)) }
         }
         .Picture { url } => {
-            if !is_github_picture(url) { fail .NotFound }
-            .Picture { bytes: GitHub.send(rest(url))? }
+            let .Some(r) = picture_request(url) else { fail .NotFound }
+            let bytes = GitHub.send(r) catch { e =>
+                if raw_on_api(url) is .Some(other) && picture_request(other) is .Some(again) { GitHub.send(again)? } else { fail e }
+            }
+            .Picture { bytes }
         }
     }
 }
@@ -358,10 +414,15 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
 /// else's images through its own proxy.
 pub fn is_github_picture(url: str) -> bool {
     if !url.starts_with("https://") { return false }
-    let host = url[8..url.len()].clone()
+    let rest = url[8..url.len()].clone()
     let end: u64 = 0
-    while end < host.len() && host.byte(end) != '/' { end += 1 }
-    let name = host[0..end].clone()
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == '/' || b == '?' || b == '#' { break }
+        if b == '@' || b == ':' || b == '\\' { return false }
+        end += 1
+    }
+    let name = std.text.ascii_lower_str(rest[0..end].clone())
     name == "github.com" || name.ends_with(".githubusercontent.com") || name == "github.githubassets.com" || name == "opengraph.githubassets.com"
 }
 
@@ -422,6 +483,7 @@ priv const CARD: str = "fragment R on Repository{owner{login} name description p
 priv const MY_REPOS: str = "{viewer{repositories(first:60,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){nodes{...R}}}}"
 priv const FIND_REPOS: str = "query($$q:String!){search(query:$$q,type:REPOSITORY,first:30){nodes{...R}}}"
 priv const REPO: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){name owner{login avatarUrl(size:80)} description homepageUrl isPrivate isArchived isFork isTemplate stargazerCount forkCount parent{nameWithOwner} watchers{totalCount} issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} licenseInfo{name spdxId} defaultBranchRef{name} repositoryTopics(first:20){nodes{topic{name}}} languages(first:20,orderBy:{field:SIZE,direction:DESC}){totalSize edges{size node{name color}}} releases{totalCount} latestRelease{name tagName publishedAt} branches:refs(refPrefix:\"refs/heads/\"){totalCount} tags:refs(refPrefix:\"refs/tags/\"){totalCount} packages{totalCount} deployments{totalCount} codeOfConduct{name} securityPolicyUrl contributingGuidelines{url} viewerHasStarred viewerSubscription}}"
+priv const ISSUE_META: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled viewerPermission labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color description}} assignableUsers(first:100){nodes{login avatarUrl(size:80)}}}}"
 priv const REFS: str = "query($$o:String!,$$n:String!,$$q:String!){repository(owner:$$o,name:$$n){branches:refs(refPrefix:\"refs/heads/\",query:$$q,first:100,orderBy:{field:ALPHABETICAL,direction:ASC}){nodes{name}} tags:refs(refPrefix:\"refs/tags/\",query:$$q,first:100,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name}}}}"
 priv const DIR: str = "query($$o:String!,$$n:String!,$$e:String!){repository(owner:$$o,name:$$n){object(expression:$$e){...on Tree{entries{name path type mode object{...on Blob{byteSize}}}}}}}"
 

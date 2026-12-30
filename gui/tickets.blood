@@ -5,8 +5,8 @@ pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, pa
     v.col("tickets", ui.Box { w: .Fixed(a.full()), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         v.row("find", ui.Box { gap: 8.0 }) { mut v =>
             search_field(mut v, l, "q", if pulls { "Search pull requests" } else { "Search issues" }, a.search_words, 0.0, .Search)
-            button(mut v, l, "new", .None, if pulls { "New pull request" } else { "New issue" }, .None, .Primary,
-                .Browse { url: "https://github.com/${repo.slug()}/${if pulls { "compare" } else { "issues/new/choose" }}" })
+            let to: Link = if pulls { .Web { url: "https://github.com/${repo.slug()}/compare" } } else { .Page { page: .NewIssue { repo: repo.clone() } } }
+            button(mut v, l, "new", .None, if pulls { "New pull request" } else { "New issue" }, .None, .Primary, .Link { to })
         }
         let q = patch.Query.Tickets { repo: repo.clone(), pulls, search: search.clone(), page }
         let answer = a.store.look(q)
@@ -18,8 +18,8 @@ pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, pa
                 let has_open = false
                 for w in words { if w == "is:open" || w == "state:open" { has_open = true } }
                 let (open, closed): (str, str) = if answer is .Some(.Tickets { open: o, closed: c, .. }) { (patch.commas(o), patch.commas(c)) } else { ("", "") }
-                state_link(mut v, l, "Open", open, has_open, .Go { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:open"), page: 1 } })
-                state_link(mut v, l, "Closed", closed, has_closed, .Go { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:closed"), page: 1 } })
+                state_link(mut v, l, "Open", open, has_open, .Page { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:open"), page: 1 } })
+                state_link(mut v, l, "Closed", closed, has_closed, .Page { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:closed"), page: 1 } })
             }
             let .Some(found) = answer else {
                 rule(mut v, "r", l.border)
@@ -40,18 +40,18 @@ pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, pa
                 ticket_row(l, repo, i, list[i], mut v)
             }
         }
-        if answer is .Some(.Tickets { total, .. }) { pager(mut v, l, page, total > page * 25, "Previous", "Next", { n => .Go { page: .Tickets { repo: repo.clone(), pulls, search: search.clone(), page: n } } }) }
+        if answer is .Some(.Tickets { total, .. }) { pager(mut v, l, page, total > page * 25, "Previous", "Next", { n => .Page { page: .Tickets { repo: repo.clone(), pulls, search: search.clone(), page: n } } }) }
     }
 }
 
-priv fn state_link(mut v: ui.View<Do>, l: Look, word: str, n: str, on: bool, move act: Do) needs { Pictures } {
+priv fn state_link(mut v: ui.View<Do>, l: Look, word: str, n: str, on: bool, move to: Link) needs { Pictures } {
     v.row(word, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
         let font = if on { bold(14.0) } else { regular(14.0) }
         let st = v.style(ui.Style { font, color: .Some(if on { l.fg } else { l.muted }), hover_color: .Some(l.fg), inherit_hover: true })
         v.text("w", word, st)
         if !n.is_empty() { counter(mut v, l, "n", n) }
     }
-    v.on_click(move act)
+    on_link(mut v, move to)
 }
 
 priv fn ticket_row(l: Look, repo: patch.RepoId, i: u64, t: patch.Ticket, mut v: ui.View<Do>) needs { Pictures } {
@@ -77,22 +77,21 @@ priv fn ticket_row(l: Look, repo: patch.RepoId, i: u64, t: patch.Ticket, mut v: 
 priv fn title_line(l: Look, t: patch.Ticket, to: patch.Page, mut v: ui.View<Do>) needs { Pictures } {
     let font = ui.Font { line_height: 22.0, trim_line_height: false, ..bold(16.0) }
     let ink = v.style(ui.Style { font, color: .Some(l.fg), hover_color: .Some(l.accent) })
-    let act = Do.Go { page: to.clone() }
     let wide = v.measure_text(t.title, bold(16.0))
     let chips: f32 = 0.0
     for x in t.labels { chips += v.measure_text(x.name, medium(12.0)) + 20.0 }
     if t.labels.len() == 0 || wide + chips > 760.0 {
-        if !code_title(mut v, l, "title", t.title, bold(16.0), l.accent, 760.0, .Some(act.clone())) {
+        if !code_title(mut v, l, "title", t.title, bold(16.0), l.accent, 760.0, .Some(.Page { page: to.clone() })) {
             v.text_box("title", t.title, .Fill, .Hug, ink)
-            v.on_click(move act)
+            on_link(mut v, .Page { page: to.clone() })
         }
         if t.labels.len() > 0 { v.row("labels", ui.Box { gap: 4.0 }) { mut v => for x in t.labels { chip(mut v, l, x.name, x) } } }
         return
     }
     v.row("line", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        if !code_title(mut v, l, "title", t.title, bold(16.0), l.accent, 760.0, .Some(act.clone())) {
+        if !code_title(mut v, l, "title", t.title, bold(16.0), l.accent, 760.0, .Some(.Page { page: to.clone() })) {
             v.text_box("title", t.title, .Hug, .Hug, ink)
-            v.on_click(move act)
+            on_link(mut v, .Page { page: to.clone() })
         }
         for x in t.labels { chip(mut v, l, x.name, x) }
     }

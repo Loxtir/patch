@@ -31,16 +31,30 @@ pub enum Do {
     Tick
     /// Something on the page is still running: ask how it stands now.
     Poll
+    CheckUpdate
+    /// Open the version that was just installed, in place of this one.
+    Restart
+    /// Write in a new issue's description.
+    Write { stroke: Stroke }
+    /// Show a new issue's description as GitHub will.
+    Preview { on: bool }
+    /// Put a label on a new issue, or take it off.
+    Label { name: str }
+    /// The same with someone to assign.
+    Assign { login: str }
+    Create
+    /// Leave a new issue and forget what was written.
+    Discard
 }
 
 @derive(Copy, Eq)
-pub enum Menu { None, Refs, Clone, State }
+pub enum Menu { None, Refs, Clone, State, App, Assignees, Labels }
 
 @derive(Copy, Eq)
-pub enum Field { GoTo, Ref, File, Search }
+pub enum Field { GoTo, Ref, File, Search, Title, Pick }
 
 /// Something only the main loop can do.
-pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, KeepTheme { dark: bool } }
+pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, KeepTheme { dark: bool }, CheckUpdate, Restart, Paste }
 
 /// Where each line of a long text starts, in rows, when lines wrap at `cols` columns. One more
 /// entry than there are lines: the last is the total.
@@ -87,14 +101,24 @@ pub struct App {
     pub laid: Map<str, Laid>
     pub rows: Map<str, Rows>
     pub pictures: Map<str, Picture>
-    /// The version that opens next time, once an update is installed.
-    pub update: str
+    pub update: patch.UpdateStatus
+    /// When the last look for a new version ended, in seconds since 1970. 0 before that.
+    pub update_checked: i64
+    pub restart_failed: bool
     pub adv: f32
     pub chores: Vec<Chore>
     /// Counts the pages visited, so each has its own scroll position.
     pub visit: u64
     /// What was just copied, to say so on its button.
     pub copied: str
+    /// The issue being written. It stays while the person looks at other pages.
+    pub draft: Draft
+    pub errands: Vec<Errand>
+    /// How many errands are out, and the number of the last one.
+    pub running: u64
+    pub errand: u64
+    /// The part of a new issue that gets the keyboard next, or nothing.
+    pub focus: str
 }
 
 /// Long texts are drawn this far beyond the window, and again after this much scrolling.
@@ -104,8 +128,10 @@ pub fn App.new(page: patch.Page, dark: bool, now: i64) -> App {
     let a = App {
         store: patch.Store.new(), page: page.clone(), back: [], forward: [], dark, now, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
-        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: "", adv: 7.2, chores: [], visit: 0, copied: "",
+        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, adv: 7.2, chores: [], visit: 0, copied: "",
+        draft: Draft {}, errands: [], running: 0, errand: 0, focus: "",
     }
+    a.start_draft()
     a.ask()
     a
 }
@@ -144,7 +170,7 @@ pub fn App.go(mut a: App, move page: patch.Page) {
 }
 
 /// Between the tabs of one pull request, the views of one file: nothing else changes.
-priv fn App.arrive(mut a: App) {
+pub fn App.arrive(mut a: App) {
     a.menu = .None
     a.visit += 1
     a.scroll = 0.0
@@ -158,7 +184,14 @@ priv fn App.arrive(mut a: App) {
     a.search_words = words_of(a.page)
     a.laid.clear()
     a.rows.clear()
+    a.start_draft()
     a.ask()
+}
+
+/// Does something, and gives the keyboard to what it asks for.
+pub fn App.step(mut a: App, move act: Do, mut c: ui.Cmds<Do>) {
+    a.act(move act)
+    if !a.focus.is_empty() { c.focus(a.in_form(std.mem.take(mut a.focus))) }
 }
 
 pub fn App.act(mut a: App, move act: Do) {
@@ -190,8 +223,10 @@ pub fn App.act(mut a: App, move act: Do) {
         }
         .Browse { url } => a.chores.push(.Browse { url })
         .Pop { menu } => {
+            if a.draft.sending && menu is .Assignees | .Labels { return }
             a.menu = if a.menu == menu { .None } else { menu }
             a.ref_words = ""
+            a.draft.find = ""
             a.ask()
         }
         .Shut => { a.menu = .None; a.go_words = ""; a.file_words = "" }
@@ -211,6 +246,8 @@ pub fn App.act(mut a: App, move act: Do) {
                 if a.page is .Code { repo, rev, .. } | .File { repo, rev, .. } { a.store.want([.Paths { repo: repo.clone(), rev: rev.clone() }]) }
             }
             .Search => a.search_words = text
+            .Title => if !a.draft.sending { a.draft.title = text }
+            .Pick => a.draft.find = text
         }
         .Submit { field } => a.submit(field)
         .Tags { on } => { a.tags = on; a.ref_words = "" }
@@ -219,9 +256,24 @@ pub fn App.act(mut a: App, move act: Do) {
         .Copy { text } => { a.copied = text.clone(); a.chores.push(.Copy { text }) }
         .Split { on } => { a.split = on; a.rows.clear() }
         .Raw { on } => a.raw = on
-        .Sized { w, h } => { a.w = w; a.h = h }
+        .Sized { w, h } => { a.w = w; a.h = h; a.draft.body.settle(a.sheet(), false) }
         .Tick => {}
         .Poll => { if a.page.live() is .Some(q) { a.store.refresh([q]) } }
+        .CheckUpdate => if !a.update.is_busy() {
+            a.update = .Checking { manual: true }
+            a.restart_failed = false
+            a.chores.push(.CheckUpdate)
+        }
+        .Restart => if a.update is .Ready { .. } {
+            a.restart_failed = false
+            a.chores.push(.Restart)
+        }
+        .Write { stroke } => a.write(move stroke)
+        .Preview { on } => a.preview(on)
+        .Label { name } => if !a.draft.sending { toggle(mut a.draft.labels, name) }
+        .Assign { login } => if !a.draft.sending { toggle(mut a.draft.assignees, login) }
+        .Create => a.create()
+        .Discard => if !a.draft.sending { a.discard() }
     }
 }
 
@@ -245,7 +297,7 @@ priv fn App.submit(mut a: App, field: Field) {
                 a.go(.File { repo: repo.clone(), rev: rev.clone(), path: found[0].clone() })
             }
         }
-        .Ref => {}
+        .Ref | .Title | .Pick => {}
     }
 }
 
@@ -278,12 +330,18 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
     a.ask()
 }
 
+/// Takes what the worker that looks for updates says.
+pub fn App.hear(mut a: App, move u: patch.UpdateStatus) {
+    if u is .UpToDate { .. } | .Dev { .. } | .Ready { .. } { a.update_checked = a.now }
+    a.update = u
+}
+
 /// Whether something on the page is still running.
 pub fn App.is_live(a: App) -> bool { a.store.is_live(a.page) }
 
 /// Lays out again whatever shows pictures, as their sizes are known now.
-pub fn App.show(mut a: App, url: str, p: Picture) {
-    a.pictures.insert(url.clone(), p)
+pub fn App.show(mut a: App, url: str, move p: Picture) {
+    a.pictures.insert(url.clone(), move p)
     if !url.starts_with(EMOJI) { a.laid.retain { _, laid => !laid.has_images } }
 }
 

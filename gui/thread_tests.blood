@@ -1,0 +1,106 @@
+namespace patch_gui.thread_tests
+
+const NOW: i64 = 1_800_000_000
+
+/// No picture has loaded.
+layer NoPictures: patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+}
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+fn person(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+
+fn pull() -> patch.Thread {
+    patch.Thread {
+        number: 7, title: "Count twice", state: .Open, labels: [], assignees: [], milestone: "", milestone_done: 0, participants: [person("mona")], participant_count: 1, comments: 0,
+        opening: patch.Comment { by: person("mona"), role: "", at: NOW - 120, body: patch.Doc.empty(), reactions: [] }, linked: [], events: [], more: "",
+        pull: .Some(patch.Pull {
+            head: "twice", base: "main", head_owner: "a", additions: 1, deletions: 1, files: 1, commits: 1, check: .Passed,
+            merged_by: "", merged_at: 0, decision: "", mergeable: "MERGEABLE", reviewers: [],
+        }),
+    }
+}
+
+fn answer(q: patch.Query) -> Option<patch.Answer> {
+    match q {
+        .Thread { .. } => .Some(.Thread { thread: pull() })
+        .ReviewThreads { .. } => .Some(.ReviewThreads { threads: [] })
+        .PullCommits { .. } => .Some(.Commits { commits: [patch.Commit { sha: "abc1234", title: "Count twice", body: "", author: person("mona"), at: NOW - 120, check: .Passed, parents: [] }], more: false })
+        .PullChecks { .. } => .Some(.Checks { checks: [patch.CheckRun { name: "test", group: "CI", check: .Passed, about: "", started: 0, ended: 0, run: 1, job: 1, url: "" }] })
+        .PullFiles { .. } => {
+            let rows = patch.read_patch("@@ -1,3 +1,3 @@\n fn one() {\n-    let count = 1\n+    let count = 2\n }", "one.rs")
+            .Some(.Files { files: [patch.FileDiff { path: "one.rs", old_path: "", status: .Modified, additions: 1, deletions: 1, rows, note: "" }] })
+        }
+        _ => .None
+    }
+}
+
+/// A tab of the pull request, with everything it asks for when `is_loaded`.
+fn on_tab(tab: patch.ThreadTab, w: f32, is_loaded: bool) -> patch_gui.App {
+    let a = patch_gui.App.new(.Thread { repo: repo(), number: 7, tab }, true, NOW)
+    a.w = w
+    a.h = 900.0
+    while is_loaded {
+        let jobs = a.store.take_jobs()
+        if jobs.len() == 0 { break }
+        for q in jobs { if answer(q) is .Some(x) { a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } }
+    }
+    a
+}
+
+fn show(a: patch_gui.App) -> ui.Scene<patch_gui.Do> {
+    let s = ui.Scene.open<patch_gui.Do>(4096, a.w, a.h)
+    let shell = ui.FakeShell {}
+    s.prefer(.Instant)
+    let _ = s.step_with(a, mut shell, ui.OutlineText {}) { a, mut v => provide { NoPictures } { patch_gui.draw(a, mut v) } }
+    s
+}
+
+/// The page, as the main loop finds it.
+fn inner() -> ui.Id { ui.key("root").child("page0").child("in") }
+
+fn body() -> ui.Id { inner().child("thread") }
+
+fn head() -> ui.Id { body().child("top") }
+
+/// Whether something is `w` wide with its left edge at `x`.
+fn spans(s: ui.Scene<patch_gui.Do>, id: ui.Id, x: f32, w: f32) -> bool { s.rect_of(id) is .Some(r) && r.x == x && r.w == w }
+
+const TABS: [patch.ThreadTab; 4] = [.Talk, .Commits, .Checks, .Files]
+
+test "the title and tabs stay put from tab to tab" {
+    // Wide, where a diff is wider than the column; as wide as the column gets; and narrower.
+    let sizes: Vec<(f32, f32, f32)> = [(1800.0, 292.0, 1216.0), (1264.0, 24.0, 1216.0), (1200.0, 24.0, 1152.0), (900.0, 24.0, 852.0)]
+    for (w, x, column) in sizes {
+        let first: Option<(ui.Rect, ui.Rect)> = .None
+        for tab in TABS {
+            let s = show(on_tab(tab, w, true))
+            assert spans(s, head().child("title"), x, column)
+            assert spans(s, head().child("tabs"), x, column)
+            let .Some(title) = s.rect_of(head().child("title")) else { assert false; return }
+            let .Some(tabs) = s.rect_of(head().child("tabs")) else { assert false; return }
+            if first is .Some(f) { assert f.0 == title && f.1 == tabs } else { first = .Some((title, tabs)) }
+        }
+    }
+}
+
+test "the bones stand where the title will" {
+    for tab in TABS { assert spans(show(on_tab(tab, 1800.0, false)), head().child("bones"), 292.0, 1216.0) }
+}
+
+test "only a diff takes the whole width" {
+    assert spans(show(on_tab(.Talk, 1800.0, true)), body().child("cols"), 292.0, 1216.0)
+    assert spans(show(on_tab(.Commits, 1800.0, true)), body().child("list0"), 292.0, 1216.0)
+    assert spans(show(on_tab(.Checks, 1800.0, true)), body().child("g-CI"), 292.0, 1216.0)
+    assert spans(show(on_tab(.Files, 1800.0, true)), body().child("cols"), 24.0, 1752.0)
+    assert spans(show(on_tab(.Files, 1200.0, true)), body().child("cols"), 24.0, 1152.0)
+}
+
+test "the main loop finds the diff" {
+    for w in [1800.0f32, 900.0] {
+        let a = on_tab(.Files, w, true)
+        let s = show(a)
+        assert s.rect_of(a.long_id(inner())) is .Some(r) && r.w == a.diff_w() && r.x + r.w == w - 24.0
+    }
+}

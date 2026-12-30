@@ -1,0 +1,235 @@
+namespace patch_gui.draw_tests
+
+/// No picture has loaded.
+layer NoPictures(): patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+}
+
+struct Bar { app: patch_gui.App, macos: bool }
+
+fn draw_bar(b: Bar, mut v: ui.View<patch_gui.Do>) {
+    provide { NoPictures() } {
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => patch_gui.top_bar(b.app, b.app.look(), b.macos, mut v) }
+    }
+}
+
+/// The top bar of a window `w` wide, laid out: the bar itself, then everything in it.
+fn bar(move app: patch_gui.App, macos: bool, w: f32) -> Vec<ui.Rect> {
+    app.w = w
+    let scene = ui.Scene.new<patch_gui.Do>(w, 400.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(Bar { app, macos }, mut sh, ui.OutlineText {}, draw_bar)
+    let top = ui.key("root").child("top")
+    let out: Vec<ui.Rect> = []
+    if scene.rect_of(top) is .Some(r) { out.push(r) }
+    for name in ["Back", "Forward", "home", "goto", "Refresh", "Open on github.com", "Theme", "me"] {
+        if scene.rect_of(top.child(name)) is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+fn app(page: patch.Page) -> patch_gui.App {
+    let a = patch_gui.App.new(page, true, 0)
+    a.store.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "octocat", avatar: "" } }) })
+    a
+}
+
+fn dashboard() -> patch_gui.App { app(.Home { search: "" }) }
+
+/// Everything sits on the bar's middle, in order, apart, and inside its right padding.
+fn is_tidy(rects: Vec<ui.Rect>, w: f32) -> bool {
+    let middle = rects[0].h / 2.0
+    for i in 1..rects.len() {
+        let r = rects[i]
+        if std.f32.abs(r.y + r.h / 2.0 - middle) > 0.5 || r.w <= 0.0 { return false }
+        if i > 1 && r.x < rects[i - 1].x + rects[i - 1].w + 8.0 { return false }
+    }
+    let last = rects[rects.len() - 1]
+    last.x + last.w <= w - 16.0
+}
+
+test "on macOS the top bar is a toolbar tall and clear of the traffic lights" {
+    let r = bar(dashboard(), true, 1280.0)
+    assert r.len() == 9
+    assert r[0].y == 0.0 && r[0].h == 52.0
+    assert r[1].x == 84.0 && r[1].w == 32.0
+    assert r[1].y + r[1].h / 2.0 == 26.0
+    assert is_tidy(r, 1280.0)
+}
+
+test "elsewhere the top bar starts at the window's edge" {
+    let r = bar(dashboard(), false, 1280.0)
+    assert r.len() == 9
+    assert r[0].h == 56.0
+    assert r[1].x == 16.0
+    assert r[4].w == 300.0
+    assert is_tidy(r, 1280.0)
+}
+
+fn stages() -> Vec<patch.UpdateStatus> {
+    [.Idle, .Checking { manual: true }, .Checking { manual: false }, .Installing { version: "0.1.1234" }, .Ready { version: "0.1.1234" }, .UpToDate { latest: "0.1.2" }, .Failed { why: "Couldn't check for updates" }]
+}
+
+test "the top bar fits at every width the window can have" {
+    let long = patch.Page.Code { repo: patch.RepoId { owner: "a-rather-long-organisation-name", name: "and-a-repository-with-a-long-name-as-well" }, rev: "", path: "" }
+    for macos in [true, false] {
+        for w in [patch_gui.MIN_W, 700.0, 780.0, 816.0, 820.0, 883.0, 884.0, 960.0, 1100.0, 1280.0] {
+            assert is_tidy(bar(dashboard(), macos, w), w)
+            for u in stages() {
+                let busy = app(long)
+                busy.update = u.clone()
+                busy.store.flying = 1
+                assert is_tidy(bar(move busy, macos, w), w)
+                let calm = dashboard()
+                calm.update = u.clone()
+                assert is_tidy(bar(move calm, macos, w), w)
+                // Before anyone is signed in the last button is still there.
+                let r = bar(patch_gui.App.new(long, true, 0), macos, w)
+                assert r.len() == 9 && is_tidy(r, w)
+            }
+        }
+    }
+}
+
+fn ignore_bar(mut _b: Bar, move _m: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { c }
+
+test "the top bar stays tidy when resized from wide to narrow" {
+    let a = app(.Code { repo: patch.RepoId { owner: "octocat", name: "hello-world" }, rev: "", path: "" })
+    let scene = ui.Scene.new<patch_gui.Do>(1280.0, 400.0)
+    let sh = ui.FakeShell {}
+    let state = Bar { app: a, macos: true }
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_bar)
+    scene.input_with(mut state, ui.Input.Resize { width: patch_gui.MIN_W, height: 400.0 }, draw_bar, ignore_bar)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_bar)
+    let top = ui.key("root").child("top")
+    let out: Vec<ui.Rect> = []
+    if scene.rect_of(top) is .Some(r) { out.push(r) }
+    for name in ["Back", "Forward", "home", "goto", "Refresh", "Open on github.com", "Theme", "me"] {
+        if scene.rect_of(top.child(name)) is .Some(r) { out.push(r) }
+    }
+    assert out.len() == 9 && is_tidy(out, patch_gui.MIN_W)
+}
+
+test "only macOS gets a unified toolbar" {
+    for macos in [true, false] {
+        let spec = patch_gui.window_spec(macos, 1280.0, 860.0, true)
+        let want: ui.app.Toolbar = if macos { .Unified { sidebar_w: 0.0 } } else { .None }
+        assert spec.kind is .Standard { toolbar, min, .. } && toolbar == want && min == .Some(ui.Size { w: patch_gui.MIN_W, h: 400.0 })
+    }
+}
+
+/// The bar in a window that isn't there, taking clicks as the real one does.
+struct Desk { bar: Bar, scene: ui.Scene<patch_gui.Do>, sh: ui.FakeShell }
+
+fn press_bar(mut b: Bar, move m: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { b.app.act(move m); c }
+
+fn desk(move app: patch_gui.App, w: f32) -> Desk {
+    app.w = w
+    let d = Desk { bar: Bar { app, macos: false }, scene: ui.Scene.new<patch_gui.Do>(w, 400.0), sh: ui.FakeShell {} }
+    d.show()
+    d
+}
+
+fn Desk.show(mut d: Desk) {
+    d.scene.invalidate()
+    let _ = d.scene.step_with(d.bar, mut d.sh, ui.OutlineText {}, draw_bar)
+}
+
+/// Where something in the bar is.
+fn Desk.find(d: Desk, names: Vec<str>) -> Option<ui.Rect> {
+    let id = ui.key("root").child("top")
+    for n in names { id = id.child(n) }
+    d.scene.rect_of(id)
+}
+
+/// Clicks the middle of something. False when it isn't there.
+fn Desk.click(mut d: Desk, names: Vec<str>) -> bool {
+    let .Some(r) = d.find(names) else { return false }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { d.scene.input_with(mut d.bar, ev, draw_bar, press_bar); d.show() }
+    true
+}
+
+/// Whether something on the screen reads `words`.
+fn Desk.says(d: Desk, words: str) -> bool {
+    for i in 0..d.scene.slab.v.decl.len() {
+        let at = d.scene.slab.v.decl.text_at[i].to_u64()
+        let n = d.scene.slab.v.decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(d.scene.slab.v.decl.bytes.slice(at, at + n)) == words { return true }
+    }
+    false
+}
+
+/// Where everything on the bar is.
+fn Desk.bar_rects(d: Desk) -> Vec<ui.Rect> { [d.find([name.clone()]) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } for name in ["Back", "Forward", "home", "goto", "Refresh", "Open on github.com", "Theme", "me"]] }
+
+test "the account's button opens a menu that stays in the window" {
+    for w in [patch_gui.MIN_W, 1280.0] {
+        for signed_in in [true, false] {
+            let d = desk(if signed_in { dashboard() } else { patch_gui.App.new(.Home { search: "" }, true, 0) }, w)
+            assert d.find(["me", "app_menu"]) is .None
+            let before = d.bar_rects()
+            assert d.click(["me"]) && d.bar.app.menu == .App
+            // It floats: nothing on the bar makes room for it.
+            assert d.bar_rects() == before && before[7].w == 32.0 && before[7].h == 32.0
+            assert d.find(["me", "app_menu"]) is .Some(r) && r.w == 260.0 && r.x >= 0.0 && r.x + r.w == w - 16.0 && r.y >= 44.0
+            // Every control in it is inside it, however long the version.
+            for u in stages() {
+                d.bar.app.update = u.clone()
+                d.show()
+                let box = d.find(["me", "app_menu"]) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+                for name in ["check", "restart", "status"] {
+                    if d.find(["me", "app_menu", name.clone()]) is .Some(r) { assert r.x >= box.x + 12.0 && r.x + r.w <= box.x + box.w - 12.0 }
+                }
+            }
+        }
+    }
+}
+
+test "checking for updates says so at once and can't be asked for twice" {
+    let d = desk(dashboard(), 1280.0)
+    assert d.click(["me"]) && d.says("Check for updates") && !d.says("Checking for updates…")
+    assert d.click(["me", "app_menu", "check"]) && d.says("Checking for updates…") && !d.says("Check for updates")
+    assert d.bar.app.update == .Checking { manual: true }
+    assert d.bar.app.chores.len() == 1 && d.bar.app.chores[0] is .CheckUpdate
+    assert d.find(["me", "app_menu", "check"]) is .None && d.find(["me", "app_menu", "status"]) is .Some(_) && d.find(["update"]) is .Some(_)
+    assert d.click(["me", "app_menu", "status"])
+    d.bar.app.act(.CheckUpdate)
+    assert d.bar.app.chores.len() == 1
+    // The answer brings the button back.
+    d.bar.app.now = 5
+    d.bar.app.hear(.UpToDate { latest: "0.1.2" })
+    d.show()
+    assert d.bar.app.update_checked == 5 && d.find(["me", "app_menu", "check"]) is .Some(_) && d.find(["update"]) is .None
+}
+
+test "a version that is ready restarts from the bar and from the menu" {
+    let d = desk(dashboard(), 1280.0)
+    d.bar.app.act(.Restart)
+    assert d.bar.app.chores.len() == 0 && d.find(["me", "open", "news"]) is .None
+    d.bar.app.hear(.Ready { version: "0.1.99" })
+    d.show()
+    assert d.find(["me", "open", "news"]) is .Some(_)
+    assert d.says("Restart to use 0.1.99")
+    assert d.click(["update"]) && d.bar.app.chores.len() == 1 && d.bar.app.chores[0] is .Restart
+    assert d.click(["me"]) && d.click(["me", "app_menu", "restart"])
+    assert d.bar.app.chores.len() == 2 && d.bar.app.chores[1] is .Restart
+}
+
+test "a long name leaves the way to restart whole" {
+    let wide = desk(dashboard(), 1280.0)
+    let tight = desk(app(.Code { repo: patch.RepoId { owner: "a-rather-long-organisation-name", name: "and-a-repository-with-a-long-name-as-well" }, rev: "", path: "" }), 816.0)
+    wide.bar.app.hear(.Ready { version: "0.1.1234" })
+    wide.show()
+    tight.bar.app.hear(.Ready { version: "0.1.1234" })
+    tight.show()
+    assert wide.find(["update", "restart"]) is .Some(x) && tight.find(["update", "restart"]) is .Some(y) && x.w == y.w
+    assert tight.find(["update"]) is .Some(x) && tight.find(["goto"]) is .Some(y) && x.x + x.w + 8.0 <= y.x
+}
+
+test "a check that runs by itself leaves the bar alone" {
+    let d = desk(dashboard(), 1280.0)
+    d.bar.app.hear(.Checking { manual: false })
+    d.show()
+    assert d.find(["update"]) is .None
+}

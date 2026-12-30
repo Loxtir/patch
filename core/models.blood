@@ -20,7 +20,8 @@ pub struct Actor { pub login: str, pub avatar: str }
 
 pub fn Actor.nobody() -> Actor { Actor { login: "ghost", avatar: "" } }
 
-pub struct Label { pub name: str, pub color: u32 }
+/// `about` is empty where only the label's name and colour were asked for.
+pub struct Label { pub name: str, pub color: u32, pub about: str }
 pub struct Language { pub name: str, pub color: u32, pub size: u64 }
 
 pub struct RepoCard {
@@ -66,6 +67,25 @@ pub struct RepoInfo {
     pub contributing: str
     pub starred: bool
     pub watching: bool
+}
+
+/// What someone writing an issue can choose from.
+pub struct IssueMeta {
+    pub has_issues: bool
+    /// Whether the person may set labels and assignees. GitHub drops them from anyone else's issue.
+    pub can_triage: bool
+    pub labels: Vec<Label>
+    pub assignees: Vec<Actor>
+}
+
+/// An issue to create. `labels` are names and `assignees` are logins.
+@derive(Eq)
+pub struct IssueDraft {
+    pub repo: RepoId
+    pub title: str
+    pub body: str
+    pub labels: Vec<str>
+    pub assignees: Vec<str>
 }
 
 pub struct ReleaseBrief { pub name: str, pub tag: str, pub at: i64 }
@@ -280,6 +300,7 @@ pub struct Run {
     pub title: str
     pub workflow: str
     pub workflow_id: u64
+    /// Its workflow's file, from the root of the repository.
     pub file: str
     pub event: str
     pub check: Check
