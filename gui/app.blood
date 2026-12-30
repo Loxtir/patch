@@ -13,6 +13,8 @@ pub enum Do {
     Browse { url: str }
     Pop { menu: Menu }
     Shut
+    /// A click beside whatever floats over the page: it closes that and does nothing else.
+    Dismiss
     /// Open or close something that folds.
     Flip { key: str }
     Type { field: Field, text: str }
@@ -192,6 +194,44 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
     qs
 }
 
+/// Whether the page is replaced by the sign-in notice.
+priv fn App.is_signed_out(a: App) -> bool {
+    a.store.error(.Me) is .Some(e) && e is .NoCli | .SignedOut
+}
+
+/// Whether the files that match "Go to file" are listed under it. A narrow window only has the field
+/// on a repository's front page.
+pub fn App.is_finding(a: App) -> bool {
+    if a.is_signed_out() || a.file_words.trim().is_empty() { return false }
+    match a.page {
+        .Code { repo, path, .. } => if path.is_empty() { a.store.repo(repo) is .Some(_) } else { a.is_wide() }
+        .File { .. } => a.is_wide()
+        _ => false
+    }
+}
+
+/// Whether the open menu is actually drawn on the current page and window width.
+pub fn App.menu_visible(a: App) -> bool {
+    match a.menu {
+        .None | .State => false
+        .App | .Theme => true
+        .Clone => !a.is_signed_out() && a.page is .Code { repo, path: "", .. } && a.store.repo(repo) is .Some(_)
+        .Refs => {
+            if a.is_signed_out() { return false }
+            match a.page {
+                .Code { repo, path, .. } => if path.is_empty() { a.store.repo(repo) is .Some(_) } else { a.is_wide() }
+                .File { .. } => a.is_wide()
+                .Commits { .. } => true
+                _ => false
+            }
+        }
+        .Assignees | .Labels => !a.is_signed_out() && !a.draft.sending && a.page is .NewIssue { repo } && a.store.issue_meta(repo) is .Some(meta) && meta.can_triage
+    }
+}
+
+/// Whether something is open that a click beside it closes.
+pub fn App.is_floating(a: App) -> bool { a.menu_visible() || a.is_finding() }
+
 /// Asks for whatever the page still needs.
 pub fn App.ask(mut a: App) {
     a.store.sync(a.page_wants(), a.visit_epoch, a.now_ms)
@@ -285,6 +325,14 @@ pub fn App.act(mut a: App, move act: Do) {
             a.ask()
         }
         .Shut => { a.menu = .None; a.go_words = ""; a.file_words = ""; a.ask() }
+        .Dismiss => {
+            // What is typed under "Go to file" is all that keeps its results open.
+            if !a.menu_visible() { a.file_words = "" }
+            a.menu = .None
+            a.ref_words = ""
+            a.draft.find = ""
+            a.ask()
+        }
         .Flip { key } => {
             if a.open.contains(key) { let _ = a.open.remove(key) } else { let _ = a.open.insert(key) }
             // A fold in a document changes the document; one in a log, how many lines it shows.

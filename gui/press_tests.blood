@@ -263,9 +263,12 @@ test "on every screen, what goes somewhere is a link and the rest is not" {
     for p in pages {
         let v = show(p.0, p.1)
         let links: u64 = 0
+        let backdrops: u64 = 0
         for ix in 0..v.decl.len() {
             let .Some(at) = v.decl.msg[ix] else { continue }
             let goes = v.msgs[at.to_u64()] is .Go { .. } | .Browse { .. } | .Follow { .. }
+            // What a click beside a menu lands on isn't a link, whatever is under it.
+            if v.msgs[at.to_u64()] is .Dismiss { assert !is_link(v, ix); backdrops += 1; continue }
             // The README's tab only shuts what is open, and still is a link.
             if v.msgs[at.to_u64()] is .Shut { assert is_link(v, ix); continue }
             assert is_link(v, ix) == goes
@@ -273,6 +276,7 @@ test "on every screen, what goes somewhere is a link and the rest is not" {
         }
         // A few at least, so a page that didn't load doesn't pass.
         assert links >= p.2
+        assert backdrops == (if p.1 == .None { 0 } else { 1 })
     }
 }
 

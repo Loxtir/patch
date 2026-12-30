@@ -352,7 +352,7 @@ priv fn is_visible(w: ui.Scene<Do>, node: u64) -> bool {
 pub fn App.look_ahead(mut a: App, f: Targets.Frame, w: ui.Scene<Do>) {
     if a.store.is_prefetch_paused(a.now_ms) { a.prefetcher.pause(); return }
     a.prefetcher.resume(a.store, a.now_ms)
-    a.prefetcher.look(a.prefetch_mode, a.visit, f, w, a.menu != .None, a.scrolled, a.now_ms)
+    a.prefetcher.look(a.prefetch_mode, a.visit, f, w, a.is_floating(), a.scrolled, a.now_ms)
     for page in a.prefetcher.waiting.clone() {
         let is_hover = a.prefetcher.is_hover_waiting(page)
         let qs = page.prefetch_wants(a.store)

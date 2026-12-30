@@ -14,6 +14,7 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.key(.Escape, ui.Mods {}, .Shut)
     if a.page is .NewIssue { .. } { v.key(.Enter, ui.Mods { cmd: true }, .Create) }
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        if a.is_floating() { backdrop(mut v) }
         top_bar(a, l, std.os.macos(), mut v)
         if a.page.repo() is .Some(repo) { tabs(a, l, repo, mut v) } else { rule(mut v, "edge", l.border) }
         v.scroll("page${a.visit}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
