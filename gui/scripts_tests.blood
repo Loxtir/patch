@@ -1,0 +1,292 @@
+namespace patch_gui.scripts_tests
+
+/// Other systems find fonts by themselves, and nothing is cut there.
+fn is_linux() -> bool { std.os.target() is .Linux }
+
+/// The parts of a text, each with its script.
+fn cut(s: str) -> str { std.text.join(["${x.0}=${x.1}" for x in patch_gui.script_spans(s, patch_gui.Lean.of(s))], "/").replace("Script.", "") }
+
+fn alone(s: str) -> patch_gui.Script {
+    let spans = patch_gui.script_spans(s, patch_gui.Lean.of(s))
+    if spans.len() == 1 && spans[0].0 == s { spans[0].1 } else { .Latin }
+}
+
+const CJK: str = "20-7e 3001-303f 3041-30ff 4e00-9fff ac00-d7a3 ff01-ff60"
+
+/// What `fc-list` would print for some fonts, with one face each for regular and bold text, and code.
+fn listing() -> str {
+    let out = ""
+    for x in [("Noto Sans CJK SC", 2u64), ("Noto Sans CJK TC", 3), ("Noto Sans CJK JP", 0), ("Noto Sans CJK KR", 1)] {
+        out.push("${x.0}\t80\t\t0\t${x.1}\t/f/r.ttc\t$CJK\n${x.0}\t200\t\t0\t${x.1}\t/f/b.ttc\t$CJK\n")
+    }
+    out.push("Noto Sans Mono CJK SC\t80\t100\t0\t7\t/f/r.ttc\t$CJK\n")
+    out.push("Noto Serif CJK SC\t80\t\t0\t2\t/f/s.ttc\t$CJK\n")
+    out.push("Noto Sans Devanagari\t80\t\t0\t0\t/f/d.ttf\t20-7e 900-97f\nNoto Sans Devanagari\t180\t\t0\t0\t/f/ds.ttf\t20-7e 900-97f\n")
+    out.push("Lohit Devanagari\t80\t\t0\t0\t/f/l.ttf\t900-97f\n")
+    out.push("Noto Sans Thai\t[0 210]\t\t0\t0\t/f/t.ttf\te01-e3a e3f-e5b\n")
+    out.push("Noto Sans Arabic\t80\t\t0\t0\t/f/a.ttf\t600-6ff\nNoto Sans Hebrew\t80\t\t0\t0\t/f/h.ttf\t5d0-5ea\n")
+    out
+}
+
+fn fonts() -> patch_gui.Scripts { patch_gui.Scripts.from(patch_gui.read_fonts(listing())) }
+
+fn family(s: patch_gui.Scripts, slot: u8) -> str {
+    for f in s.faces { if f.slot == slot { return "${f.family} ${f.real}" } }
+    ""
+}
+
+test "every script is known by its letters" {
+    if !is_linux() { return }
+    for x in [
+        ("Hello, wörld – Привет, Ελλάδα", patch_gui.Script.Latin), ("这是简体", .HanSc), ("這個繁體", .HanTc), ("ひらがな", .Japanese), ("カタカナ", .Japanese), ("日本語です", .Japanese),
+        ("한국어", .Korean), ("हिन्दी", .Devanagari), ("বাংলা", .Bengali), ("ਪੰਜਾਬੀ", .Gurmukhi), ("ગુજરાતી", .Gujarati), ("தமிழ்", .Tamil), ("తెలుగు", .Telugu), ("ಕನ್ನಡ", .Kannada), ("മലയാളം", .Malayalam),
+        ("සිංහල", .Sinhala), ("ภาษาไทย", .Thai), ("བོད་སྐད་", .Tibetan), ("မြန်မာ", .Myanmar), ("ខ្មែរ", .Khmer), ("ქართული", .Georgian), ("Հայերեն", .Armenian), ("አማርኛ", .Ethiopic),
+        ("العربية", .Arabic), ("עברית", .Hebrew),
+    ] { assert alone(x.0) == x.1 }
+    // Nothing says which, so it is what most write.
+    assert alone("中文") == .HanSc && alone("。") == .HanSc && alone("，（！）") == .HanSc
+}
+
+test "text is cut where its script changes" {
+    if !is_linux() { return }
+    assert cut("English | 简体中文 | 繁體中文") == "English | =Latin/简体中文=HanSc/ | =Latin/繁體中文=HanTc"
+    assert cut("日本語のテスト") == "日本語のテスト=Japanese"
+    // Kana anywhere makes a text's Han characters Japanese, unless only China writes them so.
+    assert cut("東京 (とうきょう)") == "東京=Japanese/ (=Latin/とうきょう=Japanese/)=Latin"
+    assert cut("说明 (の)") == "说明=HanSc/ (=Latin/の=Japanese/)=Latin"
+    // Punctuation is in the font of what it follows.
+    assert cut("你好，世界！OK") == "你好，世界！=HanSc/OK=Latin"
+    // Right-to-left words stay together, or they would trade places.
+    assert cut("see שלום עולם now") == "see =Latin/שלום עולם=Hebrew/ now=Latin"
+    assert cut("नमस्ते दुनिया।") == "नमस्ते दुनिया।=Devanagari"
+}
+
+test "a full stop of India's scripts has a font by itself" {
+    if !is_linux() { return }
+    // As it is after a link or a bracket.
+    assert patch_gui.has_script("।") && cut("।") == "।=Devanagari" && cut("(ok)। x") == "(ok)=Latin/।=Devanagari/ x=Latin"
+    assert cut("বাংলা।") == "বাংলা।=Bengali"
+    assert patch_gui.leading_closers("। और") == "।"
+    let s = fonts()
+    assert family(s, s.face(.Devanagari, 0x0964, ui.FACE_REGULAR)) == "Noto Sans Devanagari 80"
+}
+
+test "text without other scripts isn't cut" {
+    for s in ["", "plain", "a — “b” ✓ café", "Привет"] {
+        assert !patch_gui.has_script(s)
+        let spans = patch_gui.face_spans(s, ui.FACE_BOLD, patch_gui.Lean.of(s), { _, _, _ => 99u8 })
+        assert spans.len() == 1 && spans[0].0 == s && spans[0].1 == ui.FACE_BOLD
+    }
+    if !is_linux() { assert !patch_gui.has_script("中文") }
+}
+
+test "emoji, Chinese and Latin are each their own" {
+    if !is_linux() { return }
+    let out = ""
+    for p in patch_gui.emoji_parts("🚀 发布 v2") { out.push(if p.1 { "[${p.0}]" } else { cut(p.0) }) }
+    assert out == "[🚀] =Latin/发布=HanSc/ v2=Latin"
+}
+
+test "what Fontconfig prints is read, and broken lines aren't" {
+    let f = patch_gui.read_fonts("A Sans\t80\t100\t0\t3\t/a.ttc\t20-7e a0 4e00-9fff\nB\t[0 210]\t\t100\t0\t/b.ttf\t41\n\nbroken\nC\t80\t\t0\t0\t/c\tzz\nD\t80\t\t0\t0\t/d\t\n\t80\t\t0\t0\t/e\t41\nE\tnone\t\t0\t0\t/e\t41\n")
+    assert f.len() == 2
+    assert f[0].family == "A Sans" && f[0].weight == (80, 80) && f[0].is_mono && f[0].is_upright && f[0].index == 3
+    assert f[0].has == [(0x20u32, 0x7Eu32), (0xA0, 0xA0), (0x4E00, 0x9FFF)]
+    assert f[1].weight == (0, 210) && !f[1].is_mono && !f[1].is_upright
+    assert patch_gui.read_fonts("").len() == 0
+}
+
+test "fonts share slots, and each slot is a face that no one else has" {
+    let s = fonts()
+    let seen: Set<str> = Set.new()
+    for f in s.faces {
+        assert f.slot >= 17 && f.slot > patch_gui.ICONS
+        assert !seen.contains("${f.family} ${f.real}") && !seen.contains("${f.slot}")
+        seen.insert("${f.family} ${f.real}")
+        seen.insert("${f.slot}")
+    }
+    // Medium text is nearest to regular, and semibold to bold.
+    let c: u32 = 0x4E2D
+    assert s.face(.HanSc, c, ui.FACE_MEDIUM) == s.face(.HanSc, c, ui.FACE_REGULAR) && s.face(.HanSc, c, ui.FACE_SEMIBOLD) == s.face(.HanSc, c, ui.FACE_BOLD)
+    assert family(s, s.face(.HanSc, c, ui.FACE_REGULAR)) == "Noto Sans CJK SC 80" && family(s, s.face(.HanSc, c, ui.FACE_BOLD)) == "Noto Sans CJK SC 200"
+    assert family(s, s.face(.Japanese, c, ui.FACE_REGULAR)) == "Noto Sans CJK JP 80" && family(s, s.face(.HanTc, c, ui.FACE_REGULAR)) == "Noto Sans CJK TC 80"
+    assert family(s, s.face(.HanSc, c, ui.FACE_MONO)) == "Noto Sans Mono CJK SC 80"
+    // Hindi has no font for code here.
+    assert family(s, s.face(.Devanagari, 0x0915, ui.FACE_MONO)) == "Noto Sans Devanagari 80"
+}
+
+test "a variable font opens by its file" {
+    let s = fonts()
+    let slot = s.face(.Thai, 0x0E01, ui.FACE_REGULAR)
+    let found = false
+    for f in s.faces { if f.slot == slot { found = true; assert f.spec == "/f/t.ttf" && f.weight == 0 } }
+    assert found
+}
+
+test "without a font for it, text keeps its own face" {
+    let none = patch_gui.Scripts.none()
+    assert none.faces.len() == 0 && none.face(.HanSc, 0x4E2D, ui.FACE_BOLD) == ui.FACE_BOLD && !none.knows(.HanSc)
+    let s = fonts()
+    assert s.knows(.HanSc) && !s.knows(.Khmer)
+    assert s.face(.Khmer, 0x1780, ui.FACE_REGULAR) == ui.FACE_REGULAR
+    // The font is there, but this character isn't in it, nor in any other for Chinese.
+    assert s.face(.HanSc, 0x20000, ui.FACE_REGULAR) == ui.FACE_REGULAR && s.face(.Thai, 0x0E3B, ui.FACE_MONO) == ui.FACE_MONO
+    // Icons aren't letters.
+    assert s.face(.HanSc, 0x4E2D, patch_gui.ICONS) == patch_gui.ICONS
+    // A family that claims a script without its letters isn't used.
+    assert !patch_gui.Scripts.from(patch_gui.read_fonts("Noto Sans CJK SC\t80\t\t0\t0\t/f\t20-7e 4e2d\n")).knows(.HanSc)
+}
+
+fn units(s: str) -> str { std.text.join([std.text.join([x.0.clone() for x in u], "") for u in patch_gui.line_units([(s.clone(), 17u8)])], "/") }
+
+test "lines break between Chinese characters, but not before their punctuation" {
+    if !is_linux() { return }
+    assert units("你好，世界。") == "你/好，/世/界。"
+    assert units("（中文）OK") == "（中/文）/OK"
+    assert units("「すごい」ってば") == "「す/ご/い」っ/て/ば"
+    assert units("한국어") == "한국어" && units("ภาษาไทย") == "ภาษาไทย"
+    assert patch_gui.leading_closers("。）和") == "。）" && patch_gui.leading_closers("和。") == ""
+}
+
+/// Parts in the test's fonts, with 10 for a wide character and 5 for others.
+fn lines(s: str, w: f32) -> Vec<str> {
+    let f = fonts()
+    let lean = patch_gui.Lean.of(s)
+    let out = patch_gui.fill_lines(s,
+        { word => [patch_gui.Part { text: x.0.clone(), emoji: false, face: x.1 } for x in patch_gui.face_spans(word, ui.FACE_REGULAR, lean, { a, b, c => f.face(a, b, c) })] },
+        { p => patch.cells(p.text).to_f32() * 5.0 }, ui.FACE_REGULAR, w)
+    [std.text.join([p.text.clone() for p in l], "") for l in out]
+}
+
+test "titles fill lines" {
+    if !is_linux() { return }
+    assert lines("修复 the bug 在这里。", 60.0) == ["修复 the bug", "在这里。"]
+    assert lines("一二三四五六", 40.0) == ["一二三四", "五六"]
+    assert lines("one\n二\n\n三", 100.0) == ["one", "二", "", "三"]
+    // Thai has no spaces, and is cut where the line is full.
+    for l in lines("ภาษาไทยภาษาไทยภาษาไทย", 30.0) { assert patch.cells(l) <= 6 }
+    assert std.text.join(lines("ภาษาไทยภาษาไทยภาษาไทย", 30.0), "") == "ภาษาไทยภาษาไทยภาษาไทย"
+}
+
+test "code keeps its columns" {
+    if !is_linux() { return }
+    let g = patch_gui.grid_parts([("a = '", ui.FACE_MONO), ("中文", 17), ("'", ui.FACE_MONO)], ui.FACE_MONO)
+    assert g.len() == 4
+    assert g[0].col == 0 && g[0].cells == 5 && !g[0].single && g[1].text == "中" && g[1].col == 5 && g[1].cells == 2 && g[1].single && g[2].col == 7 && g[3].col == 9
+}
+
+/// Lays a document out in a real window that nobody sees, once for each width. Nothing where no
+/// window can open.
+fn lay(html: str, widths: Vec<f32>) -> Vec<patch_gui.Laid> needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+    defer r.close()
+    r.set_idle_wait_ms(0)
+    let ruler = patch_gui.Ruler.new(fonts())
+    let _ = r.next(mut ruler, { _, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, 800.0, 600.0, true, patch_gui.Scale.default())) }, { _, _, mut _v => {} }, { mut _s, move _act, mut _c => {} })
+    if !r.is_open(ui.app.MAIN) { return [] }
+    let open: Set<str> = Set.new()
+    let pictures: Map<str, patch_gui.Picture> = Map.new()
+    let out: Vec<patch_gui.Laid> = []
+    let d = patch.Doc.from_html(html)
+    let _ = r.with_window(ui.app.MAIN) { mut win => for w in widths { out.push(patch_gui.lay(d, w, 16.0, mut ruler, win, patch_gui.Facts { open, pictures, key: "" })) } }
+    out
+}
+
+const ZH: str = "<p>在 macOS 和 Linux 上，<code>blood update</code> 会安装最新版本；如果本地尚未安装项目固定的编译器版本，<a href=\"https://x.y\">Blood 会自动下载</a>。<b>在 Windows 上，请重新运行安装程序。</b>它不发送任何使用数据，也不会自行检查更新。</p>"
+
+test "Chinese paragraphs wrap inside their width, every word in one font" {
+    if !is_linux() { return }
+    provide { ui.WindowHost } {
+        for l in lay(ZH, [120.0, 333.0, 700.0]) {
+            let w = l.w
+            let (all, right, y): (str, f32, f32) = ("", 0.0, -1000.0)
+            let (latin, han, rows) = (0u64, 0u64, 1u64)
+            for m in l.marks {
+                if m is .Link { x, w: lw, .. } { assert x >= 0.0 && x + lw <= w + 0.5 }
+                let .Words { x, y: at, w: ww, text, font, .. } = m else { continue }
+                // A run is painted with 4 to spare.
+                assert x >= 0.0 && x + ww - 4.0 <= w + 0.5
+                if at > y + 12.0 { rows += 1; right = 0.0; assert patch_gui.leading_closers(text) == "" }
+                y = at
+                // Runs follow one another and never lie on each other.
+                assert x >= right - 0.5
+                right = x + ww - 4.0
+                if font.face >= 17 { han += 1; assert patch_gui.has_script(text) } else { latin += 1; assert !patch_gui.has_script(text) }
+                all.push(text.replace(" ", ""))
+            }
+            assert latin > 3 && han > 3 && rows > 2
+            assert all == "在macOS和Linux上，bloodupdate会安装最新版本；如果本地尚未安装项目固定的编译器版本，Blood会自动下载。在Windows上，请重新运行安装程序。它不发送任何使用数据，也不会自行检查更新。"
+        }
+    }
+}
+
+test "a comma stays with the word before it, though a link ends there" {
+    if !is_linux() { return }
+    provide { ui.WindowHost } {
+        for l in lay("<p>यह एक <a href=\"https://x.y\">लिंक है</a>, और <b>中文</b>) ok</p>", [60.0 + k.to_f32() for k in 0..150u64]) {
+            for m in l.marks { if m is .Words { x, text, .. } && x < 1.0 { assert !text.starts_with(",") && !text.starts_with(")") } }
+        }
+    }
+}
+
+test "headings, lists, tables and code all have the fonts" {
+    if !is_linux() { return }
+    provide { ui.WindowHost } {
+        for l in lay("<h2>标题 x</h2><ul><li>列表</li></ul><table><tr><th>表头</th><td>単語の</td></tr></table><pre>a = '中文'</pre><p><code>代码</code></p>", [600.0]) {
+            let s = fonts()
+            let got = ""
+            for m in l.marks { if m is .Words { text, font, .. } && patch_gui.has_script(text) { got.push("$text ${family(s, font.face)};") } }
+            assert got == "标题 Noto Sans CJK SC 200;列表 Noto Sans CJK SC 80;表头 Noto Sans CJK SC 200;単語の Noto Sans CJK JP 80;中 Noto Sans Mono CJK SC 80;文 Noto Sans Mono CJK SC 80;代码 Noto Sans Mono CJK SC 80;"
+        }
+    }
+}
+
+/// Every other script is in the first face for it.
+layer OneFont(): patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, _face: u8) -> u8 { 17 }
+}
+
+/// Where the pieces of a line are, or none where it is one text.
+fn pieces(s: str) -> (bool, u64) {
+    let scene = ui.Scene.new<patch_gui.Do>(600.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { t, mut v =>
+        provide { OneFont(), patch_gui.NoTargets } { v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => patch_gui.line(mut v, "n", t, ui.Font { size_pt: 14.0, face: ui.FACE_REGULAR }, patch_gui.rgb(0), .Fill) } }
+    })
+    let at = ui.key("root").child("n")
+    let n: u64 = 0
+    while scene.rect_of(at.child("t$n")) is .Some(_) { n += 1 }
+    (scene.rect_of(at) is .Some(_), n)
+}
+
+test "lines of the interface are cut only when they have to be" {
+    assert pieces("fix: a bug") == (true, 0)
+    if is_linux() { assert pieces("fix: 修正错误 now") == (true, 3) } else { assert pieces("fix: 修正错误 now") == (true, 0) }
+}
+
+test "this system's fonts have the letters they are chosen for" {
+    if !is_linux() { return }
+    provide { std.sys.Host } {
+        let s = patch_gui.find_scripts()
+        // Nothing to look at without Fontconfig, or without fonts.
+        for x in [(patch_gui.Script.HanSc, 0x4E2Du32), (.Japanese, 0x3042), (.Korean, 0xAC00), (.Devanagari, 0x0915), (.Thai, 0x0E01), (.Arabic, 0x0628), (.Hebrew, 0x05D0)] {
+            for face in [ui.FACE_REGULAR, ui.FACE_MEDIUM, ui.FACE_SEMIBOLD, ui.FACE_BOLD, ui.FACE_MONO] { assert (s.face(x.0, x.1, face) >= 17) == s.knows(x.0) }
+        }
+        for f in s.faces { assert f.slot >= 17 && !f.spec.is_empty() && f.weight <= 3 }
+    }
+}
+
+test "a badge in Chinese is drawn in more than one font, on one line" {
+    if !is_linux() { return }
+    let .Some(art) = patch_gui.decode(std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"20\"><text x=\"50\" y=\"14\" text-anchor=\"middle\" font-size=\"11\" textLength=\"40\">v2 中文版</text></svg>")) else { assert false; return }
+    let t = art.texts.clone()
+    patch_gui.cut_scripts(mut t, fonts())
+    assert t.len() == 2 && t[0].text == "v2 " && t[0].face == 0 && t[1].text == "中文版" && t[1].face >= 17 && t[1].joins
+    // Together they are no longer than what they were made for.
+    patch_gui.line_up(mut t, [20.0, 60.0])
+    assert std.f32.abs(t[0].x - 30.0) < 0.1 && std.f32.abs(t[1].x - 40.0) < 0.1 && std.f32.abs(t[1].w - 30.0) < 0.1
+    let plain = art.texts.clone()
+    patch_gui.cut_scripts(mut plain, patch_gui.Scripts.none())
+    assert plain.len() == 1 && plain[0].text == "v2 中文版" && plain[0].face == 0
+}

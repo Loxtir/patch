@@ -113,10 +113,12 @@ priv fn is_svg(b: [u8]) -> bool {
 }
 
 /// Answers from what has loaded, and notes what hasn't.
-pub layer Pictures.Loaded(have: view Map<str, Picture>, wishes: view std.sync.Channel<str>): Pictures {
+pub layer Pictures.Loaded(have: view Map<str, Picture>, wishes: view std.sync.Channel<str>, scripts: view Scripts): Pictures {
     fn find(url: str) -> Option<Picture> {
         if have.lookup(url) is .Some(p) { return if p.id.is_none() { .None } else { .Some(p) } }
         let _ = wishes.try_send(url.clone())
         .None
     }
+
+    fn face(script: Script, c: u32, face: u8) -> u8 { scripts.face(script, c, face) }
 }

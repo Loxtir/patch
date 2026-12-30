@@ -420,11 +420,10 @@ priv fn section(mut v: ui.View<Do>, l: Look, name: str, n: u64, move to: Link, b
     body(mut v)
 }
 
-priv fn fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str, move to: Link) needs { Pictures, Targets } {
+priv fn fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, label: str, move to: Link) needs { Pictures, Targets } {
     v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
         icon_in(mut v, sign, 16.0, l.muted, l.accent)
-        let st = v.style(ui.Style { font: regular(14.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true })
-        v.text("t", words, st)
+        words_in(mut v, "t", label, ui.Style { font: regular(14.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true })
     }
     on_link(mut v, move to)
 }
@@ -446,7 +445,7 @@ priv fn topics(a: App, l: Look, all: Vec<str>, mut v: ui.View<Do>) needs { Pictu
     let rows: Vec<Vec<str>> = [[]]
     let used: f32 = 0.0
     for t in all {
-        let w = v.measure_text(t, medium(12.0)) + 20.0 + 4.0
+        let w = wide(mut v, t, medium(12.0)) + 20.0 + 4.0
         if used + w > room && rows[rows.len() - 1].len() > 0 { rows.push([]); used = 0.0 }
         let last = rows.len() - 1
         rows[last].push(t.clone())
@@ -458,8 +457,7 @@ priv fn topics(a: App, l: Look, all: Vec<str>, mut v: ui.View<Do>) needs { Pictu
             v.row_ix(i, ui.Box { gap: 4.0 }) { mut v =>
                 for t in rows[i] {
                     v.row(t, ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
-                        let ink = v.style(ui.Style { font: medium(12.0), color: .Some(l.accent), hover_color: .Some(rgb(0xFFFFFF)), inherit_hover: true })
-                        v.text("t", t, ink)
+                        words_in(mut v, "t", t, ui.Style { font: medium(12.0), color: .Some(l.accent), hover_color: .Some(rgb(0xFFFFFF)), inherit_hover: true })
                     }
                     on_link(mut v, .Both { act: .Go { page: .Home { search: "topic:$t" } }, url: "https://github.com/topics/${patch.encoded(t)}" })
                 }

@@ -210,7 +210,10 @@ test "Ctrl zooms on macOS too, but the Windows key doesn't elsewhere" {
     assert pressed(true, '0', ui.Mods { ctrl: true }) == 100
 }
 
-layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
+layer NoPictures: patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
 
 fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
 

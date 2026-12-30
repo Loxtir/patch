@@ -3,6 +3,7 @@ namespace patch_gui.draw_tests
 /// No picture has loaded.
 layer NoPictures(): patch_gui.Pictures {
     fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
 }
 
 struct Bar { app: patch_gui.App, macos: bool }

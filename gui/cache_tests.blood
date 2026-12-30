@@ -284,7 +284,10 @@ test "creating an issue in repo A while viewing repo B drops repo A cache withou
     assert a.store.repo(rb) is .Some(_)
 }
 
-layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
+layer NoPictures: patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
 
 test "removed folder README is not rendered once refreshed directory omits it" {
     let r = repo()

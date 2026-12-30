@@ -77,12 +77,15 @@ priv fn ticket_row(l: Look, repo: patch.RepoId, i: u64, t: patch.Ticket, mut v: 
 priv fn title_line(l: Look, t: patch.Ticket, to: patch.Page, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let font = ui.Font { line_height: 22.0, trim_line_height: false, ..bold(16.0) }
     let ink = v.style(ui.Style { font, color: .Some(l.fg), hover_color: .Some(l.accent) })
-    let wide = v.measure_text(t.title, bold(16.0))
+    let title_w = wide(mut v, t.title, bold(16.0))
     let chips: f32 = 0.0
-    for x in t.labels { chips += v.measure_text(x.name, medium(12.0)) + 20.0 }
-    if t.labels.len() == 0 || wide + chips > 760.0 {
+    for x in t.labels { chips += wide(mut v, x.name, medium(12.0)) + 20.0 }
+    if t.labels.len() == 0 || title_w + chips > 760.0 {
         if !code_title(mut v, l, "title", t.title, bold(16.0), l.accent, 760.0, .Some(.Page { page: to.clone() })) {
-            v.text_box("title", t.title, .Fill, .Hug, ink)
+            if has_script(t.title) {
+                // As wide as the row leaves it: the icon is before it, and the counts are after it.
+                wrapped(mut v, "title", t.title, ui.Style { font: bold(16.0), color: .Some(l.fg), hover_color: .Some(l.accent), inherit_hover: true }, std.num.min(760.0, v.width() - 250.0), 22.0)
+            } else { v.text_box("title", t.title, .Fill, .Hug, ink) }
             on_link(mut v, .Page { page: to.clone() })
         }
         if t.labels.len() > 0 { v.row("labels", ui.Box { gap: 4.0 }) { mut v => for x in t.labels { chip(mut v, l, x.name, x) } } }
@@ -90,7 +93,7 @@ priv fn title_line(l: Look, t: patch.Ticket, to: patch.Page, mut v: ui.View<Do>)
     }
     v.row("line", ui.Box { gap: 6.0, align: .Center }) { mut v =>
         if !code_title(mut v, l, "title", t.title, bold(16.0), l.accent, 760.0, .Some(.Page { page: to.clone() })) {
-            v.text_box("title", t.title, .Hug, .Hug, ink)
+            if has_script(t.title) { line_in(mut v, "title", t.title, ui.Style { font: bold(16.0), color: .Some(l.fg), hover_color: .Some(l.accent), inherit_hover: true }, .Hug) } else { v.text_box("title", t.title, .Hug, .Hug, ink) }
             on_link(mut v, .Page { page: to.clone() })
         }
         for x in t.labels { chip(mut v, l, x.name, x) }
