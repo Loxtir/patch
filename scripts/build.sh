@@ -85,6 +85,7 @@ case "$(uname -s)" in
   MINGW* | MSYS*)
     build "" "$work/windows" .exe
     cp THIRD-PARTY-NOTICES.md "$work/windows"
+    rm -f "$out/patch-windows-x64.zip"
     (cd "$work/windows" && 7z a -bso0 -tzip "$(cygpath -w "$out")\\patch-windows-x64.zip" ./*)
     ;;
   *) echo "build.sh: $(uname -s) isn't supported" >&2; exit 2 ;;

@@ -65,7 +65,7 @@ wait "$code"
 echo "--- update while it is open"
 echo "${version%.*}.$((${version##*.} + 1))" > "$web/releases/version.txt"
 : > "$web/log"
-file() { ls -i "$bin/$1$exe" 2> /dev/null || true; }
+file() { ls -Li "$bin/$1$exe" 2> /dev/null || true; }
 gui="$(file patch-gui)"
 PATCH_SITE="$at" "$bin/patch-gui$exe" cli/cli --headless-daemon &
 app=$!

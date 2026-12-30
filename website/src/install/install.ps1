@@ -38,6 +38,8 @@ param([switch]$Update, [switch]$Uninstall)
     $want = (Get-Content "$tmp\sums" | Where-Object { $_ -match "\s$([regex]::Escape($file))$" }) -replace '\s.*$', ''
     if (-not $want -or (Get-FileHash "$tmp\$file" -Algorithm SHA256).Hash -ne $want) { throw 'The download is damaged. Try again.' }
     Expand-Archive "$tmp\$file" "$tmp\new"
+    & "$tmp\new\patch-gui.exe" --version | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'This build does not run here.' }
 
     New-Item -ItemType Directory $dir -Force | Out-Null
     $name = 'patch-gui.exe'
@@ -47,7 +49,8 @@ param([switch]$Update, [switch]$Uninstall)
     if (Test-Path $at) { Rename-Item $at "$name.old-$([guid]::NewGuid())" }
     Move-Item "$tmp\new\$name" $at
     Get-ChildItem $dir -Filter "$name.old-*" | Remove-Item -Force -ErrorAction SilentlyContinue
-    Remove-Item (Join-Path $dir 'patch-tui.exe') -Force -ErrorAction SilentlyContinue
+    $legacy = Join-Path $dir 'patch-tui.exe'
+    if (Test-Path $legacy) { Rename-Item $legacy "patch-tui.exe.old-$([guid]::NewGuid())" -ErrorAction SilentlyContinue }
     Get-ChildItem $dir -Filter 'patch-tui.exe.old-*' | Remove-Item -Force -ErrorAction SilentlyContinue
 
     $shell = New-Object -ComObject WScript.Shell
