@@ -40,14 +40,17 @@ fn finish_all(mut a: patch_gui.App, dir_name: str, issues: u64) {
     }
 }
 
-test "window focus refetches only on false -> true transitions and respects staleTime and cooldown" {
+test "window focus ignores startup false -> true activation and refetches only on subsequent false -> true" {
     let a = patch_gui.App.new_at(.Code { repo: repo(), rev: "", path: "" }, true, NOW, 10_000)
     finish_all(mut a, "v1.rs", 1)
     assert a.store.flying == 0
 
-    // Initial WindowInfo establishes focus state without triggering a spurious refetch.
+    // Real runner startup sequence: unfocused WindowInfo followed by initial activation (false -> true).
+    a.act(.Window { w: 1280.0, h: 860.0, focused: false })
+    assert a.store.take_jobs().len() == 0 && a.visit_epoch == 1 && !a.has_focused
+    a.now_ms = 10_100
     a.act(.Window { w: 1280.0, h: 860.0, focused: true })
-    assert a.store.take_jobs().len() == 0 && a.visit_epoch == 1
+    assert a.store.take_jobs().len() == 0 && a.visit_epoch == 1 && a.has_focused
 
     // Resizing while already focused (true -> true) does not refetch.
     a.now_ms = 15_000
@@ -67,7 +70,7 @@ test "window focus refetches only on false -> true transitions and respects stal
     assert !refetched.contains(patch.Query.Me.key())
     assert !refetched.contains(patch.Query.Repo { repo: repo() }.key())
     assert refetched.contains(patch.Query.Dir { repo: repo(), rev: "", path: "" }.key())
-    for k in refetched { a.land(patch.Landed { key: k.clone(), result: .Ok(dir_answer("v2.rs")) }) }
+    for k in refetched { a.land(patch.Landed { key: k.clone(), result: .Ok(dir_answer("v1.rs")) }) }
     assert a.store.take_jobs().len() == 0
 
     // Rapid focus bounce within 1000ms cooldown does NOT refetch.
@@ -184,23 +187,127 @@ test "typing in file search keeps active page queries intact" {
     assert a.store.next_gc_ms() is .None
 }
 
-test "refocus after an idle sleep refreshes queries that became stale during sleep without duplicating in-flight ones" {
-    let a = patch_gui.App.new_at(.Code { repo: repo(), rev: "", path: "" }, true, NOW, 1_000)
-    finish_all(mut a, "v1.rs", 1)
-    a.act(.Window { w: 1280.0, h: 860.0, focused: true })
-    a.act(.Window { w: 1280.0, h: 860.0, focused: false })
+test "live Poll preserves retry backoff and pauses after permanent failure until Refresh" {
+    let page = patch.Page.Actions { repo: repo(), workflow: 0, page: 1 }
+    let live = patch.Query.Runs { repo: repo(), workflow: 0, page: 1 }
+    let a = patch_gui.App.new_at(page, true, NOW, 1_000)
+    let _ = a.store.take_jobs()
+    let run = patch.Run {
+        id: 1, number: 1, attempt: 1, title: "CI", workflow: "CI", workflow_id: 1, file: "ci.yml", event: "push",
+        check: .Running, branch: "main", sha: "abc", actor: patch.Actor { login: "mona", avatar: "" },
+        created: NOW, started: NOW, updated: NOW, pull: 0,
+    }
+    a.land(patch.Landed { key: live.key(), result: .Ok(.Runs { runs: [run], total: 1 }) })
+    assert a.is_live()
 
-    // Simulate Window focus arriving before the main loop refreshed now_ms (still at 1_000),
-    // then the main loop updating now_ms past 60s and calling on_refocus_after_sleep.
-    a.act(.Window { w: 1280.0, h: 860.0, focused: true })
-    let first_batch = keys(a.store.take_jobs())
-    assert !first_batch.contains(patch.Query.Me.key())
-    assert !first_batch.contains(patch.Query.Repo { repo: repo() }.key())
-    assert first_batch.contains(patch.Query.Dir { repo: repo(), rev: "", path: "" }.key())
+    a.now_ms = 6_000
+    a.act(.Poll)
+    assert keys(a.store.take_jobs()) == [live.key()]
 
-    a.now_ms = 65_000
-    a.on_refocus_after_sleep()
-    let second_batch = keys(a.store.take_jobs())
-    // Only Me & Repo (newly stale after sleep) are added; in-flight Dir etc. are deduplicated.
-    assert second_batch == [patch.Query.Me.key(), patch.Query.Repo { repo: repo() }.key()]
+    // Transient error -> retry scheduled at 7_000; another Poll must not cancel backoff.
+    a.land(patch.Landed { key: live.key(), result: .Err(.Offline) })
+    assert a.store.next_retry_ms() == .Some(7_000)
+    a.now_ms = 6_500
+    a.act(.Poll)
+    assert a.store.take_jobs().len() == 0 && a.store.next_retry_ms() == .Some(7_000)
+
+    // Retry fires and hits permanent RateLimited -> polling stops until manual Refresh.
+    a.now_ms = 7_000
+    a.store.tick(a.now_ms)
+    assert a.store.take_jobs().len() == 1
+    a.land(patch.Landed { key: live.key(), result: .Err(.RateLimited) })
+    a.now_ms = 12_000
+    a.act(.Poll)
+    assert a.store.take_jobs().len() == 0
+
+    // Manual Refresh clears the error and fetches again.
+    a.act(.Refresh)
+    assert keys(a.store.take_jobs()).contains(live.key())
+}
+
+test "switching Tags tab clears ref filter and re-asks unfiltered Refs" {
+    let r = repo()
+    let big_repo = patch.RepoInfo {
+        id: r.clone(), owner_avatar: "", about: "", homepage: "", is_private: false, is_archived: false, is_fork: false, is_template: false,
+        parent: "", stars: 0, forks: 0, watchers: 0, issues: 0, pulls: 0, license: "", branch: "main", topics: [], languages: [], releases: 0,
+        latest: .None, branches: 150, tags: 10, packages: 0, deployments: 0, conduct: "", security: "", contributing: "", starred: false, watching: false,
+    }
+    let a = patch_gui.App.new_at(.Code { repo: r.clone(), rev: "", path: "" }, true, NOW, 1_000)
+    let _ = a.store.take_jobs()
+    a.land(patch.Landed { key: patch.Query.Repo { repo: r.clone() }.key(), result: .Ok(.Repo { info: big_repo }) })
+    a.act(.Pop { menu: .Refs })
+    let _ = a.store.take_jobs()
+    a.land(patch.Landed { key: patch.Query.Refs { repo: r.clone(), find: "" }.key(), result: .Ok(.Refs { branches: ["main"], tags: ["v1"] }) })
+
+    // Filter refs, let the filtered result land, then let unfiltered Refs expire past gcTime.
+    a.now_ms = 2_000
+    a.act(.Type { field: .Ref, text: "release" })
+    assert keys(a.store.take_jobs()) == [patch.Query.Refs { repo: r.clone(), find: "release" }.key()]
+    a.land(patch.Landed { key: patch.Query.Refs { repo: r.clone(), find: "release" }.key(), result: .Ok(.Refs { branches: ["release-1"], tags: [] }) })
+
+    // Switching to Tags clears ref_words and calls ask(), re-fetching expired unfiltered Refs and marking filtered Refs unused.
+    a.now_ms = 2_000 + patch.GC_TIME_MS
+    a.act(.Tags { on: true })
+    assert a.ref_words == "" && a.tags
+    assert keys(a.store.take_jobs()) == [patch.Query.Refs { repo: r.clone(), find: "" }.key()]
+    assert a.store.next_gc_ms() == .Some(a.now_ms + patch.GC_TIME_MS)
+}
+
+test "creating an issue in repo A while viewing repo B drops repo A cache without orphaning it" {
+    let ra = patch.RepoId { owner: "a", name: "alpha" }
+    let rb = patch.RepoId { owner: "a", name: "beta" }
+    let a = patch_gui.App.new_at(.NewIssue { repo: ra.clone() }, true, NOW, 1_000)
+    let _ = a.store.take_jobs()
+    let info_a = patch.RepoInfo {
+        id: ra.clone(), owner_avatar: "", about: "", homepage: "", is_private: false, is_archived: false, is_fork: false, is_template: false,
+        parent: "", stars: 0, forks: 0, watchers: 0, issues: 1, pulls: 0, license: "", branch: "main", topics: [], languages: [], releases: 0,
+        latest: .None, branches: 1, tags: 0, packages: 0, deployments: 0, conduct: "", security: "", contributing: "", starred: false, watching: false,
+    }
+    let info_b = patch.RepoInfo { id: rb.clone(), ..info_a.clone() }
+    a.land(patch.Landed { key: patch.Query.Repo { repo: ra.clone() }.key(), result: .Ok(.Repo { info: info_a }) })
+    a.land(patch.Landed { key: patch.Query.IssueMeta { repo: ra.clone() }.key(), result: .Ok(.IssueMeta { meta: patch.IssueMeta { has_issues: true, can_triage: true, labels: [], assignees: [] } }) })
+    a.draft.title = "Issue in alpha"
+    a.act(.Create)
+    assert a.errands.len() == 1
+    let id = a.errands[0].id
+    a.errands.clear()
+
+    // Navigate to repo B while issue creation is in flight.
+    a.now_ms = 2_000
+    a.act(.Go { page: .Code { repo: rb.clone(), rev: "", path: "" } })
+    let _ = a.store.take_jobs()
+    a.land(patch.Landed { key: patch.Query.Repo { repo: rb.clone() }.key(), result: .Ok(.Repo { info: info_b }) })
+
+    // Issue finishes creating in repo A: repo A's inactive Repo cache is dropped cleanly, not orphaned.
+    a.report(patch_gui.Report { id, outcome: .Created { repo: ra.clone(), result: .Ok(42) } })
+    assert a.store.repo(ra) is .None && !a.store.holds(patch.Query.Repo { repo: ra }.key())
+    assert a.store.repo(rb) is .Some(_)
+}
+
+layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
+
+test "removed folder README is not rendered once refreshed directory omits it" {
+    let r = repo()
+    let page = patch.Page.Code { repo: r.clone(), rev: "", path: "docs" }
+    let a = patch_gui.App.new_at(page, true, NOW, 1_000)
+    let _ = a.store.take_jobs()
+    let with_readme: Vec<patch.TreeEntry> = [patch.TreeEntry { name: "README.md", path: "docs/README.md", kind: .File, size: 10 }]
+    let without_readme: Vec<patch.TreeEntry> = [patch.TreeEntry { name: "guide.txt", path: "docs/guide.txt", kind: .File, size: 10 }]
+    a.land(patch.Landed { key: patch.Query.Dir { repo: r.clone(), rev: "", path: "docs" }.key(), result: .Ok(.Dir { entries: with_readme }) })
+    a.laid.insert("page", patch_gui.Laid { w: 200.0, h: 40.0, marks: [], has_images: false })
+
+    // With README present in directory entries, folder view draws the README box.
+    let v1 = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
+    v1.begin()
+    provide { NoPictures } { patch_gui.folder(a, a.look(), r.clone(), "", "docs", mut v1) }
+    v1.finish_build()
+    assert v1.decl.find(ui.key("beside").child("main").child("readme")) is .Some(_)
+
+    // Once refreshed directory no longer contains README, folder view omits it even if stale laid "page" existed.
+    a.store.land(patch.Landed { key: patch.Query.Dir { repo: r.clone(), rev: "", path: "docs" }.key(), result: .Ok(.Dir { entries: without_readme }) }, 2_000)
+    let v2 = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
+    v2.begin()
+    provide { NoPictures } { patch_gui.folder(a, a.look(), r, "", "docs", mut v2) }
+    v2.finish_build()
+    assert v2.decl.find(ui.key("beside").child("main").child("readme")) is .None
 }

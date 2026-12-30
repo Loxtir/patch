@@ -158,10 +158,10 @@ test "SWR navigation is loop-free and revalidates follow-up queries once per vis
     s.sync(page.wants(s), 2, 5_000)
     let refresh_jobs = s.take_jobs()
     assert refresh_jobs.len() == 4
-    // Landing all refreshed responses and re-syncing at epoch 2 triggers ZERO additional fetches.
+    // Unchanged file list ("a.rs") does NOT enqueue another Latest or loop.
     for q in refresh_jobs {
         let ans: patch.Answer = match q {
-            .Dir { .. } => dir_answer("b.rs")
+            .Dir { .. } => dir_answer("a.rs")
             .Readme { .. } => .Page { doc: patch.Doc.empty() }
             .Latest { .. } => .Latest { newest: .None, all: 2, each: [.None] }
             _ => .People { people: [], total: 1 }
@@ -170,6 +170,26 @@ test "SWR navigation is loop-free and revalidates follow-up queries once per vis
         s.sync(page.wants(s), 2, 5_050)
         assert s.take_jobs().len() == 0
     }
+
+    // Visit 3 (revisit 10s later): Dir changes from "a.rs" -> "b.rs", so Latest key changes and fetches once for "b.rs".
+    s.sync(page.wants(s), 3, 10_000)
+    let v3_jobs = s.take_jobs()
+    assert v3_jobs.len() == 4
+    for q in v3_jobs {
+        let ans: patch.Answer = match q {
+            .Dir { .. } => dir_answer("b.rs")
+            .Readme { .. } => .Page { doc: patch.Doc.empty() }
+            .Latest { .. } => .Latest { newest: .None, all: 2, each: [.None] }
+            _ => .People { people: [], total: 1 }
+        }
+        s.land(patch.Landed { key: q.key(), result: .Ok(ans) }, 10_050)
+        s.sync(page.wants(s), 3, 10_050)
+    }
+    let new_latest = s.take_jobs()
+    assert new_latest.len() == 1 && new_latest[0] is .Latest { names, .. } && names == ["b.rs"]
+    s.land(patch.Landed { key: new_latest[0].key(), result: .Ok(.Latest { newest: .None, all: 3, each: [.None] }) }, 10_100)
+    s.sync(page.wants(s), 3, 10_100)
+    assert s.take_jobs().len() == 0
     assert s.dir(r, "", "") is .Some(entries) && entries[0].name == "b.rs"
 }
 
@@ -303,6 +323,10 @@ test "permanent errors never retry" {
         patch.read_error("gh: You have triggered an abuse detection mechanism"),
         patch.read_error("gh: Bad credentials (HTTP 401)"),
         patch.read_error("gh: Not Found (HTTP 404)"),
+        patch.read_error("HTTP 422: timeout field invalid"),
+        patch.read_error("gh: Forbidden: query timeout policy (HTTP 403)"),
+        patch.read_error("gh: Validation Failed: timeout must be positive"),
+        patch.read_error("gh: part thereof was rejected"),
     ]
     for e in permanent {
         assert !e.is_transient()
@@ -321,11 +345,19 @@ test "permanent errors never retry" {
         "read tcp: connection reset by peer",
         "write tcp: broken pipe",
         "unexpected EOF",
+        "EOF",
+        "read: EOF",
+        "dial tcp 127.0.0.1:443: connect: connection refused",
+        "context deadline exceeded",
         "net/http: TLS handshake timeout",
     ]
     for msg in transient_msgs {
         assert patch.read_error(msg).is_transient()
     }
+    assert patch.read_error("EOF") is .Offline
+    assert patch.read_error("connect: connection refused") is .Offline
+    assert patch.read_error("context deadline exceeded") is .Offline
+    assert patch.read_error("HTTP 422: timeout field invalid") is .Refused { .. }
 }
 
 test "explicit refresh ignores staleTime, cancels pending retry, and keeps cached answers" {
@@ -373,7 +405,7 @@ test "drop_issues cancels pending retries and invalidates Repo even within stale
     assert s.repo(r) is .Some(info) && info.issues == 6
 }
 
-test "ROOM memory cap never evicts active or loading entries" {
+test "ROOM memory cap never evicts active or loading entries and bounds error-only entries" {
     let s = patch.Store.new()
     let keep = patch.Query.Me
     s.sync([keep.clone()], 1, 0)
@@ -390,4 +422,143 @@ test "ROOM memory cap never evicts active or loading entries" {
     assert s.look(keep.clone()) is .Some(.Me { .. })
     // Earliest inactive entries were evicted under ROOM.
     assert s.look(.FindRepos { text: "q0" }) is .None
+
+    // Error-only entries are also bounded by ROOM.
+    for i in 0..260 {
+        let q = patch.Query.FindRepos { text: "err$i" }
+        s.sync([keep.clone(), q.clone()], i + 300, (i + 300) * 10)
+        let _ = s.take_jobs()
+        s.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }, (i + 300) * 10)
+    }
+    assert s.look(keep.clone()) is .Some(.Me { .. })
+    assert s.error(.FindRepos { text: "err0" }) is .None
+}
+
+test "Store.poll preserves retry backoff and pauses after permanent or exhausted errors until refreshed" {
+    let s = patch.Store.new()
+    let q = patch.Query.PullChecks { repo: repo(), number: 7 }
+    let key = q.key()
+
+    s.sync([q.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: key.clone(), result: .Ok(.Checks { checks: [] }) }, 1_050)
+
+    // Normal poll starts a background check.
+    s.poll(q.clone(), 6_000)
+    assert keys(s.take_jobs()) == [key.clone()] && s.flying == 1
+
+    // Polling while already in-flight does not duplicate.
+    s.poll(q.clone(), 6_100)
+    assert s.take_jobs().len() == 0
+
+    // Transient failure schedules retry #1 at +1s; polling during backoff must NOT cancel or reset it.
+    s.land(patch.Landed { key: key.clone(), result: .Err(.Offline) }, 6_100)
+    assert s.next_retry_ms() == .Some(7_100)
+    s.poll(q.clone(), 6_500)
+    assert s.take_jobs().len() == 0 && s.next_retry_ms() == .Some(7_100)
+
+    // Exhaust all 3 retries (1s, 2s, 4s).
+    let t: u64 = 6_100
+    for delay in [1_000u64, 2_000, 4_000] {
+        t += delay
+        s.tick(t)
+        assert s.take_jobs().len() == 1
+        s.land(patch.Landed { key: key.clone(), result: .Err(.Offline) }, t)
+    }
+    assert s.next_retry_ms() is .None
+
+    // Once retries are exhausted (terminal error recorded), automatic polling pauses.
+    s.poll(q.clone(), t + 5_000)
+    assert s.take_jobs().len() == 0
+
+    // Explicit refresh clears the terminal error and re-enables polling after success.
+    s.refresh([q.clone()], 2, t + 6_000)
+    assert keys(s.take_jobs()) == [key.clone()]
+    s.land(patch.Landed { key: key.clone(), result: .Ok(.Checks { checks: [] }) }, t + 6_100)
+    s.poll(q.clone(), t + 11_100)
+    assert keys(s.take_jobs()) == [key.clone()]
+
+    // Permanent failure (RateLimited) immediately pauses polling even though cached data stays visible.
+    s.land(patch.Landed { key: key.clone(), result: .Err(.RateLimited) }, t + 11_200)
+    assert s.look(q.clone()) is .Some(.Checks { .. })
+    s.poll(q.clone(), t + 16_200)
+    assert s.take_jobs().len() == 0
+}
+
+test "drop_issues removes inactive Repo cache cleanly without orphaning it" {
+    let s = patch.Store.new()
+    let a = repo("alpha")
+    let b = repo("beta")
+    let qa = patch.Query.Repo { repo: a.clone() }
+    let qb = patch.Query.Repo { repo: b.clone() }
+
+    // Visit repo A and cache its Repo info.
+    s.sync([qa.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: qa.key(), result: .Ok(.Repo { info: repo_info(a, 2) }) }, 1_050)
+    assert s.repo(a) is .Some(_)
+
+    // Navigate to repo B so repo A is inactive.
+    s.sync([qb.clone()], 2, 2_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: qb.key(), result: .Ok(.Repo { info: repo_info(b, 9) }) }, 2_050)
+
+    // Creating an issue in repo A while viewing repo B drops A's Repo cache completely (not orphaned).
+    s.drop_issues(a)
+    assert s.repo(a) is .None && !s.holds(qa.key())
+    assert s.next_gc_ms() is .None
+    assert s.repo(b) is .Some(info) && info.issues == 9
+}
+
+test "Store.each_file bounds PullFiles by file_pages and deduplicates shifted paths" {
+    let s = patch.Store.new()
+    let r = repo()
+    let page = patch.Page.Thread { repo: r.clone(), number: 7, tab: .Files }
+    let actor = patch.Actor { login: "mona", avatar: "" }
+    let thread = patch.Thread {
+        number: 7, title: "PR", state: .Open, labels: [], assignees: [], milestone: "", milestone_done: 0,
+        participants: [], participant_count: 0, comments: 0,
+        opening: patch.Comment { by: actor.clone(), role: "", at: 0, body: patch.Doc.empty(), reactions: [] },
+        linked: [], events: [], more: "",
+        pull: .Some(patch.Pull {
+            head: "f", base: "main", head_owner: "a", additions: 1, deletions: 0, files: 105, commits: 1, check: .Passed,
+            merged_by: "", merged_at: 0, decision: "", mergeable: "MERGEABLE", reviewers: [],
+        }),
+    }
+    let f1 = patch.FileDiff { path: "a.rs", old_path: "", status: .Modified, additions: 1, deletions: 0, rows: [], note: "" }
+    let f2 = patch.FileDiff { path: "b.rs", old_path: "", status: .Modified, additions: 1, deletions: 0, rows: [], note: "" }
+    let f3 = patch.FileDiff { path: "stale.rs", old_path: "", status: .Modified, additions: 1, deletions: 0, rows: [], note: "" }
+
+    // Populate thread (2 pages) plus a duplicate across pages 1 & 2 and an obsolete page 3.
+    s.land(patch.Landed { key: patch.Query.Thread { repo: r.clone(), number: 7 }.key(), result: .Ok(.Thread { thread }) }, 10)
+    s.land(patch.Landed { key: patch.Query.PullFiles { repo: r.clone(), number: 7, page: 1 }.key(), result: .Ok(.Files { files: [f1.clone(), f2.clone()] }) }, 10)
+    s.land(patch.Landed { key: patch.Query.PullFiles { repo: r.clone(), number: 7, page: 2 }.key(), result: .Ok(.Files { files: [f2.clone()] }) }, 10)
+    s.land(patch.Landed { key: patch.Query.PullFiles { repo: r.clone(), number: 7, page: 3 }.key(), result: .Ok(.Files { files: [f3] }) }, 10)
+
+    let seen: Vec<str> = []
+    s.each_file(page) { f => seen.push(f.path.clone()) }
+    assert seen == ["a.rs", "b.rs"]
+}
+
+test "repeating Events cursors cannot hang Page.wants or Store.each_event" {
+    let s = patch.Store.new()
+    let r = repo()
+    let actor = patch.Actor { login: "mona", avatar: "" }
+    let thread = patch.Thread {
+        number: 9, title: "Loop", state: .Open, labels: [], assignees: [], milestone: "", milestone_done: 0,
+        participants: [], participant_count: 0, comments: 0,
+        opening: patch.Comment { by: actor.clone(), role: "", at: 0, body: patch.Doc.empty(), reactions: [] },
+        linked: [], events: [], more: "c1", pull: .None,
+    }
+    s.land(patch.Landed { key: patch.Query.Thread { repo: r.clone(), number: 9 }.key(), result: .Ok(.Thread { thread }) }, 10)
+    s.land(patch.Landed { key: patch.Query.Events { repo: r.clone(), number: 9, after: "c1" }.key(), result: .Ok(.Events { events: [.Note { by: actor, at: 0, text: [], sign: .Reopened }], more: "c1" }) }, 10)
+
+    let qs = patch.Page.Thread { repo: r.clone(), number: 9, tab: .Talk }.wants(s)
+    let event_qs: u64 = 0
+    for q in qs { if q is .Events { .. } { event_qs += 1 } }
+    assert event_qs == 1
+
+    let count: u64 = 0
+    s.each_event(r, 9) { _, _ => count += 1 }
+    assert count == 1
 }

@@ -104,7 +104,7 @@ priv fn found_files(a: App, l: Look, w: f32, mut v: ui.View<Do>) needs { Picture
             .Code { repo, rev, .. } | .File { repo, rev, .. } => a.store.is_loading(.Paths { repo: repo.clone(), rev: rev.clone() })
             _ => false
         }
-        if found.len() == 0 { say(mut v, if loading_files || a.store.flying > 0 { "Loading files…" } else { "No matching files" }, regular(14.0), l.muted) }
+        if found.len() == 0 { say(mut v, if loading_files { "Loading files…" } else { "No matching files" }, regular(14.0), l.muted) }
         let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
         for i in 0..found.len() {
             let page: patch.Page = match a.page {

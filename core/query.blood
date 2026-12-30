@@ -84,7 +84,7 @@ pub fn Query.key(q: Query) -> str {
         .Contributors { repo } => "contributors ${repo.slug()}"
         .Refs { repo, find } => "refs ${repo.slug()} $find"
         .Dir { repo, rev, path } => "dir ${repo.slug()} $rev:$path"
-        .Latest { repo, rev, path, part, .. } => "latest$part ${repo.slug()} $rev:$path"
+        .Latest { repo, rev, path, names, part } => "latest$part ${repo.slug()} $rev:$path\n${std.text.join(names, "\n")}"
         .Paths { repo, rev } => "paths ${repo.slug()} $rev"
         .Readme { repo, rev, path } => "readme ${repo.slug()} $rev:$path"
         .Page { repo, rev, path } => "page ${repo.slug()} $rev:$path"

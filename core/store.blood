@@ -52,6 +52,7 @@ priv struct Asked {
     loading: bool
     used: u64
     stale: bool = false
+    invalidated: bool = false
     fetched_at_ms: u64 = 0
     validated_epoch: u64 = 0
     unused_since: Option<u64> = .None
@@ -116,7 +117,7 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
             s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, ..base })
             continue
         }
-        if old is .Some(a) {
+        if old is .Some(a) && !a.invalidated {
             let stale_ms = q.stale_time_ms()
             if s.answers.contains(key) && stale_ms > 0 && now_ms < a.fetched_at_ms + stale_ms {
                 s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, ..a })
@@ -129,7 +130,7 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
         }
         let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
         let _ = s.errors.remove(key)
-        s.asked.insert(key.clone(), Asked { loading: true, used: s.turn, stale: false, fetched_at_ms, validated_epoch: epoch, unused_since: .None, retries: 0 })
+        s.asked.insert(key.clone(), Asked { loading: true, used: s.turn, stale: false, invalidated: false, fetched_at_ms, validated_epoch: epoch, unused_since: .None, retries: 0 })
         s.inflight.insert(key, q.clone())
         s.flying += 1
         s.jobs.push(move q)
@@ -155,11 +156,29 @@ pub fn Store.refresh(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64)
         }
         let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
         let _ = s.errors.remove(key)
-        s.asked.insert(key.clone(), Asked { loading: true, used: s.turn, stale: false, fetched_at_ms, validated_epoch: epoch, unused_since: .None, retries: 0 })
+        s.asked.insert(key.clone(), Asked { loading: true, used: s.turn, stale: false, invalidated: false, fetched_at_ms, validated_epoch: epoch, unused_since: .None, retries: 0 })
         s.inflight.insert(key, q.clone())
         s.flying += 1
         s.jobs.push(move q)
     }
+}
+
+/// Polls a live query without disturbing in-flight requests, pending retry backoffs, or
+/// recorded terminal errors (which clear on the next visit, refocus, or explicit refresh).
+pub fn Store.poll(mut s: Store, move q: Query, now_ms: u64) {
+    let _ = now_ms
+    let key = q.key()
+    if s.retrying.contains(key) || s.errors.contains(key) { return }
+    let old = s.asked.lookup(key)
+    if old is .Some(a) && a.loading { return }
+    s.turn += 1
+    let _ = s.active.insert(key.clone())
+    let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
+    let validated_epoch = if old is .Some(a) { a.validated_epoch } else { 0 }
+    s.asked.insert(key.clone(), Asked { loading: true, used: s.turn, stale: false, invalidated: false, fetched_at_ms, validated_epoch, unused_since: .None, retries: 0 })
+    s.inflight.insert(key, q.clone())
+    s.flying += 1
+    s.jobs.push(move q)
 }
 
 /// The questions to hand to the workers.
@@ -176,8 +195,14 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
     let query = s.inflight.remove(key)
     if old is .Some(a) && a.stale {
         // Invalidated while in-flight: discard so the next `sync` asks again.
-        let _ = s.asked.remove(key)
         let _ = s.retrying.remove(key)
+        if s.answers.contains(key) && s.active.contains(key) {
+            s.asked.insert(key, Asked { loading: false, used: a.used, stale: false, invalidated: true, fetched_at_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0 })
+        } else {
+            let _ = s.answers.remove(key)
+            let _ = s.errors.remove(key)
+            let _ = s.asked.remove(key)
+        }
         return
     }
     let is_active = s.active.contains(key)
@@ -190,20 +215,21 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
         .Ok(answer) => {
             let _ = s.retrying.remove(key)
             let _ = s.errors.remove(key)
-            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, fetched_at_ms: now_ms, validated_epoch, unused_since, retries: 0 })
+            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, validated_epoch, unused_since, retries: 0 })
             s.answers.insert(key, move answer)
             s.make_room()
         }
         .Err(why) => {
             if why.is_transient() && prev_retries < MAX_RETRIES && is_active && query is .Some(q) {
                 let delay_ms = RETRY_BASE_MS << prev_retries
-                s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, fetched_at_ms: prev_fetched, validated_epoch, unused_since: .None, retries: prev_retries + 1 })
+                s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, validated_epoch, unused_since: .None, retries: prev_retries + 1 })
                 s.retrying.insert(key, PendingRetry { query: move q, due_ms: now_ms + delay_ms })
                 return
             }
             let _ = s.retrying.remove(key)
-            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, fetched_at_ms: prev_fetched, validated_epoch, unused_since, retries: 0 })
+            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, validated_epoch, unused_since, retries: 0 })
             s.errors.insert(key, move why)
+            s.make_room()
         }
     }
 }
@@ -284,7 +310,8 @@ pub fn Store.next_gc_ms(s: Store) -> Option<u64> {
 }
 
 /// After an issue was made in `repo`: its lists of issues are out of date, and so is its count of
-/// open ones. The next `sync` asks for them again. The repository's old answer stays until then.
+/// open ones. The next `sync` asks for them again. While active, the repository's old answer stays
+/// on screen until refreshed; inactive repository answers are removed so they cannot be orphaned.
 pub fn Store.drop_issues(mut s: Store, repo: RepoId) {
     let slug = repo.slug()
     let about = Query.Repo { repo: repo.clone() }.key()
@@ -296,16 +323,26 @@ pub fn Store.drop_issues(mut s: Store, repo: RepoId) {
     }
     for o in old {
         let _ = s.retrying.remove(o.0)
-        if o.0 != about {
-            let _ = s.answers.remove(o.0)
-            let _ = s.errors.remove(o.0)
+        if o.0 == about {
+            if o.1.loading {
+                s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, ..o.1 })
+            } else if s.active.contains(o.0) && s.answers.contains(o.0) {
+                s.asked.insert(o.0.clone(), Asked { loading: false, used: o.1.used, stale: false, invalidated: true, fetched_at_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0 })
+            } else {
+                let _ = s.answers.remove(o.0)
+                let _ = s.errors.remove(o.0)
+                let _ = s.asked.remove(o.0)
+            }
+            continue
         }
+        let _ = s.answers.remove(o.0)
+        let _ = s.errors.remove(o.0)
         if o.1.loading { s.asked.insert(o.0.clone(), Asked { stale: true, ..o.1 }) } else { let _ = s.asked.remove(o.0) }
     }
 }
 
 priv fn Store.make_room(mut s: Store) {
-    if s.answers.len() <= ROOM { return }
+    if s.asked.len() <= ROOM { return }
     let old: Vec<(u64, str)> = []
     s.asked.for_each { key, a =>
         if !a.loading && !s.active.contains(key) && !s.retrying.contains(key) {
@@ -314,7 +351,7 @@ priv fn Store.make_room(mut s: Store) {
     }
     old.sort_by { a, b => a.0.cmp(b.0) }
     for o in old {
-        if s.answers.len() <= ROOM * 3 / 4 { break }
+        if s.asked.len() <= ROOM * 3 / 4 { break }
         let _ = s.answers.remove(o.1)
         let _ = s.errors.remove(o.1)
         let _ = s.asked.remove(o.1)
@@ -405,7 +442,8 @@ pub fn Store.each_event(s: Store, repo: RepoId, number: u64, f: (u64, Event) -> 
     let i: u64 = 0
     for e in t.events { f(i, e); i += 1 }
     let after = t.more.clone()
-    while !after.is_empty() {
+    let seen: Set<str> = Set.new()
+    while !after.is_empty() && seen.insert(after.clone()) {
         let .Some(answer) = s.look(.Events { repo: repo.clone(), number, after: after.clone() }) else { return }
         let .Events { events, more } = answer else { return }
         for e in events { f(i, e); i += 1 }
@@ -419,9 +457,18 @@ pub fn Store.each_file(s: Store, page: Page, f: FileDiff -> () from { f }) {
     match page {
         .Commit { repo, sha } => { if s.look(.Commit { repo: repo.clone(), sha: sha.clone() }) is .Some(.Commit { files, .. }) { for x in files { f(x) } } }
         .Thread { repo, number, .. } => {
-            for n in 1..=30 {
+            let .Some(t) = s.thread(repo, number) else { return }
+            let .Some(pull) = t.pull else { return }
+            let pages = file_pages(pull)
+            if pages == 0 { return }
+            let seen: Set<str> = Set.new()
+            for n in 1..=pages {
                 let .Some(answer) = s.look(.PullFiles { repo: repo.clone(), number, page: n }) else { return }
-                if answer is .Files { files } { for x in files { f(x) } }
+                if answer is .Files { files } {
+                    for x in files {
+                        if seen.insert(x.path.clone()) { f(x) }
+                    }
+                }
             }
         }
         _ => {}

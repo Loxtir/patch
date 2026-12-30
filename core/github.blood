@@ -164,14 +164,27 @@ priv fn has_data(body: [u8]) -> bool {
 }
 
 priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
 
-priv fn has_http_5xx(low: str) -> bool {
+priv fn has_http_class(low: str, prefix: str) -> bool {
+    let n = prefix.len()
     let from: u64 = 0
-    while (try low.find_from("http 5", from)).ok() is .Some(i) {
-        if i + 8 <= low.len() && is_digit(low.byte(i + 6)) && is_digit(low.byte(i + 7)) {
-            if i + 8 == low.len() || !is_digit(low.byte(i + 8)) { return true }
+    while (try low.find_from(prefix, from)).ok() is .Some(i) {
+        if i + n + 2 <= low.len() && is_digit(low.byte(i + n)) && is_digit(low.byte(i + n + 1)) {
+            if i + n + 2 == low.len() || !is_digit(low.byte(i + n + 2)) { return true }
         }
-        from = i + 6
+        from = i + n
+    }
+    false
+}
+
+priv fn has_eof_word(low: str) -> bool {
+    let from: u64 = 0
+    while (try low.find_from("eof", from)).ok() is .Some(i) {
+        let before_ok = i == 0 || !is_letter(low.byte(i - 1))
+        let after_ok = i + 3 == low.len() || !is_letter(low.byte(i + 3))
+        if before_ok && after_ok { return true }
+        from = i + 3
     }
     false
 }
@@ -184,16 +197,23 @@ pub fn read_error(stderr: str) -> ApiError {
     if low.contains("http 404") || low.contains("could not resolve to a") { return .NotFound }
     let line = first_line(stderr)
     let why = if line.starts_with("gh: ") { line[4..line.len()].clone() } else { line }
-    if has_http_5xx(low) || low.contains("bad gateway") || low.contains("service unavailable")
+    let refused = if why.is_empty() { "GitHub refused the request." } else { why.clone() }
+    // Explicit permanent 4xx errors win before free-text network/timeout heuristics.
+    if has_http_class(low, "http 4") || low.contains("validation failed") || low.contains("forbidden") {
+        return .Refused { why: refused }
+    }
+    if has_http_class(low, "http 5") || low.contains("bad gateway") || low.contains("service unavailable")
         || low.contains("gateway timeout") || low.contains("internal server error") {
         return .Temporary { why: if why.is_empty() { "GitHub returned a server error. Try again in a moment." } else { why } }
     }
     if low.contains("error connecting") || low.contains("dial tcp") || low.contains("no such host")
-        || low.contains("timeout") || low.contains("timed out")
-        || low.contains("connection reset") || low.contains("broken pipe") || low.contains("unexpected eof") {
+        || low.contains("connection refused") || low.contains("connection reset")
+        || low.contains("broken pipe") || low.contains("unexpected eof") || has_eof_word(low)
+        || low.contains("context deadline exceeded") || low.contains("tls handshake timeout")
+        || low.contains("timeout") || low.contains("timed out") {
         return .Offline
     }
-    if why.is_empty() { .Refused { why: "GitHub refused the request." } } else { .Refused { why } }
+    .Refused { why: refused }
 }
 
 /// Where `gh` is. An app opened from a dock or a start menu often has a shorter `PATH` than a

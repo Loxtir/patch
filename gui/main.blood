@@ -176,8 +176,6 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.
     while going {
         a.now = now()
         a.now_ms = now_ms()
-        let prev_ms = a.now_ms
-        let prev_focus = a.window_focused
         going = r.next(mut a,
             { s, mut sh =>
                 // Linux names the app after the window's first title.
@@ -196,17 +194,12 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.
                 if s.is_live() { sh.every("live", std.time.seconds(5), .Poll) }
             },
             { _, s, mut v => provide { Pictures.Loaded(s.pictures, wishes) } { draw(s, mut v) } },
-            { mut s, move act, mut c => s.step(move act, mut c) })
+            { mut s, move act, mut c => s.now = now(); s.now_ms = now_ms(); s.step(move act, mut c) })
         point(mut r)
         a.now = now()
         a.now_ms = now_ms()
         let changed = !named
         named = true
-        if a.now_ms > prev_ms + FOCUS_COOLDOWN_MS && prev_focus is .Some(false) && a.window_focused is .Some(true) {
-            let before = a.store.flying
-            a.on_refocus_after_sleep()
-            if a.store.flying != before { changed = true }
-        }
         while move (news.try_recv()) is .Ok(u) { a.hear(move u); changed = true }
         while move (themes.try_recv()) is .Ok(dark) {
             let was = a.dark

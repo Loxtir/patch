@@ -93,8 +93,10 @@ pub struct App {
     pub now_ms: u64
     /// Increments on view navigation, window refocus, and explicit refresh.
     pub visit_epoch: u64
-    /// Last known window focus state; `.None` until the first `WindowInfo` arrives.
-    pub window_focused: Option<bool>
+    /// Last known window focus state.
+    pub window_focused: bool
+    /// Whether the window has become focused at least once (so initial startup activation is not a refocus).
+    pub has_focused: bool
     /// Monotonic ms of the last focus-triggered refetch, to suppress OS focus-bounce storms.
     pub last_focus_refetch_ms: Option<u64>
     pub menu: Menu
@@ -151,7 +153,7 @@ pub fn App.new(page: patch.Page, system_dark: bool, now: i64) -> App { App.new_a
 pub fn App.new_at(page: patch.Page, system_dark: bool, now: i64, now_ms: u64) -> App {
     let a = App {
         store: patch.Store.new(), page: page.clone(), back: [], forward: [], theme_mode: .Auto, system_dark, dark: system_dark,
-        now, now_ms, visit_epoch: 1, window_focused: .None, last_focus_refetch_ms: .None, menu: .None, tags: false,
+        now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: "",
@@ -291,7 +293,7 @@ pub fn App.act(mut a: App, move act: Do) {
             .Pick => a.draft.find = text
         }
         .Submit { field } => a.submit(field)
-        .Tags { on } => { a.tags = on; a.ref_words = "" }
+        .Tags { on } => { a.tags = on; a.ref_words = ""; a.ask() }
         .SetTheme { mode } => { a.wear(mode); a.menu = .None; a.chores.push(.KeepTheme { mode }) }
         .SystemTheme { dark } => { a.system_dark = dark; let mode = a.theme_mode; a.wear(mode) }
         .Refresh => {
@@ -304,7 +306,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .Sized { w, h } => { a.w = w; a.h = h; a.draft.body.settle(a.sheet(), false) }
         .Window { w, h, focused } => a.window_changed(w, h, focused)
         .Tick => {}
-        .Poll => { if a.page.live() is .Some(q) { a.store.refresh([q], a.visit_epoch, a.now_ms) } }
+        .Poll => { if a.page.live() is .Some(q) { a.store.poll(move q, a.now_ms) } }
         .CheckUpdate => if !a.update.is_busy() {
             a.update = .Checking { manual: true }
             a.restart_failed = false
@@ -372,30 +374,23 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
         a.draft.body.settle(a.sheet(), false)
     }
     let was = a.window_focused
-    a.window_focused = .Some(focused)
-    if focused && was is .Some(false) {
-        let cooled = match a.last_focus_refetch_ms {
-            .None => true
-            .Some(last) => a.now_ms >= last + FOCUS_COOLDOWN_MS
+    a.window_focused = focused
+    if focused {
+        if !a.has_focused {
+            a.has_focused = true
+            return
         }
-        if cooled {
-            a.last_focus_refetch_ms = .Some(a.now_ms)
-            a.visit_epoch += 1
-            a.ask()
+        if !was {
+            let cooled = match a.last_focus_refetch_ms {
+                .None => true
+                .Some(last) => a.now_ms >= last + FOCUS_COOLDOWN_MS
+            }
+            if cooled {
+                a.last_focus_refetch_ms = .Some(a.now_ms)
+                a.visit_epoch += 1
+                a.ask()
+            }
         }
-    }
-}
-
-/// Re-evaluates a focus regain after the event loop slept, once `a.now_ms` has been refreshed.
-pub fn App.on_refocus_after_sleep(mut a: App) {
-    let cooled = match a.last_focus_refetch_ms {
-        .None => true
-        .Some(last) => a.now_ms >= last + FOCUS_COOLDOWN_MS
-    }
-    if cooled {
-        a.last_focus_refetch_ms = .Some(a.now_ms)
-        a.visit_epoch += 1
-        a.ask()
     }
 }
 
