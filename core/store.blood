@@ -225,13 +225,23 @@ pub fn Store.take_jobs(mut s: Store) -> Vec<Query> { std.mem.take(mut s.jobs) }
 /// Queues what the person may want next. What is on its way, waiting, fresh enough, or failed a
 /// moment ago is left out, and so is whatever doesn't fit.
 pub fn Store.prefetch(mut s: Store, move qs: Vec<Query>, now_ms: u64) {
-    if now_ms < s.prefetch_paused_until_ms { return }
+    if s.is_prefetch_paused(now_ms) { return }
     for q in move qs {
         if s.prefetch_queue.len() >= MAX_PREFETCH_QUEUE { return }
         let key = q.key()
         if !s.may_prefetch(q, key, now_ms) || s.prefetch_queue.any({ x => x.key() == key }) { continue }
         s.prefetch_queue.push(move q)
     }
+}
+
+/// How many requests prefetching these would come to, without what `prefetch` leaves out.
+pub fn Store.prefetch_cost(s: Store, qs: Vec<Query>, now_ms: u64) -> u64 {
+    let cost: u64 = 0
+    for q in qs {
+        let key = q.key()
+        if s.may_prefetch(q, key, now_ms) && !s.prefetch_queue.any({ x => x.key() == key }) { cost += q.prefetch_cost() }
+    }
+    cost
 }
 
 /// How many more questions the prefetch queue takes.
@@ -246,10 +256,10 @@ priv fn Store.may_prefetch(s: Store, q: Query, key: str, now_ms: u64) -> bool {
     !(s.answers.contains(key) && s.asked.lookup(key) is .Some(a) && !a.invalidated && now_ms < a.fetched_at_ms + fresh_ms)
 }
 
-/// The prefetches to hand to their workers: none while the view waits for anything.
+/// The prefetches to hand to their workers: none while the view waits for anything, a retry included.
 pub fn Store.take_prefetch_jobs(mut s: Store, now_ms: u64) -> Vec<Query> {
     let out: Vec<Query> = []
-    if s.flying > 0 || s.jobs.len() > 0 || now_ms < s.prefetch_paused_until_ms { return out }
+    if s.flying > 0 || s.jobs.len() > 0 || s.retrying.len() > 0 || s.is_prefetch_paused(now_ms) { return out }
     let taken: u64 = 0
     while s.prefetch_flying < MAX_PREFETCH_INFLIGHT && taken < s.prefetch_queue.len() {
         let q = s.prefetch_queue[taken].clone()
@@ -287,19 +297,22 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
             s.answers.insert(key, move answer)
             s.make_room()
         }
-        .Err(why) => {
+        .Err(_) => {
             s.prefetch_failed.insert(key, now_ms + PREFETCH_FAIL_MS)
-            s.pause_prefetch(why, now_ms)
         }
     }
 }
 
-/// Stops prefetching for a while when `why` would turn down every other request too.
-priv fn Store.pause_prefetch(mut s: Store, why: ApiError, now_ms: u64) {
+/// Stops prefetching for a while when `why` would turn down every other request too. `land` does this
+/// itself; it is for requests that the store knows nothing of.
+pub fn Store.note_global_error(mut s: Store, why: ApiError, now_ms: u64) {
     if !(why is .RateLimited | .SignedOut | .NoCli) { return }
     s.prefetch_paused_until_ms = now_ms + PREFETCH_BACKOFF_MS
     s.prefetch_queue.clear()
 }
+
+/// Whether prefetching has stopped for a while.
+pub fn Store.is_prefetch_paused(s: Store, now_ms: u64) -> bool { now_ms < s.prefetch_paused_until_ms }
 
 /// Files a completed worker response at monotonic `now_ms`. A prefetch comes here too: it is quiet
 /// unless the view took it over in the meantime.
@@ -307,6 +320,8 @@ priv fn Store.pause_prefetch(mut s: Store, why: ApiError, now_ms: u64) {
 /// Transient errors for active, non-stale queries schedule an exponential backoff retry (1s, 2s, 4s)
 /// instead of exposing an error immediately; after `MAX_RETRIES` retries fail, the error is recorded.
 pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
+    // Also when nobody wants the answer any more.
+    if l.result is .Err(why) { s.note_global_error(why, now_ms) }
     if s.prefetch_inflight.contains(l.key) { s.land_prefetch(move l, now_ms); return }
     let Landed { key, result } = move l
     let old = s.asked.lookup(key)
@@ -339,7 +354,6 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
             s.make_room()
         }
         .Err(why) => {
-            s.pause_prefetch(why, now_ms)
             if why.is_transient() && prev_retries < MAX_RETRIES && is_active && query is .Some(q) {
                 let delay_ms = RETRY_BASE_MS << prev_retries
                 s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, validated_epoch, unused_since: .None, retries: prev_retries + 1 })
@@ -602,9 +616,11 @@ pub fn Store.each_file(s: Store, page: Page, f: FileDiff -> () from { f }) {
     }
 }
 
-/// Whether something on the page is still running, so its answer goes stale.
+/// Whether something on the page is still running, so its answer goes stale. An answer that the page
+/// doesn't show, like one that was prefetched for another tab, isn't followed.
 pub fn Store.is_live(s: Store, p: Page) -> bool {
     let .Some(q) = p.live() else { return false }
+    if !s.active.contains(q.key()) { return false }
     let .Some(answer) = s.look(q) else { return false }
     match answer {
         .Run { detail } => detail.run.check.is_live()

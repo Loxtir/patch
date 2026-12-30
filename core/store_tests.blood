@@ -823,4 +823,64 @@ test "a stale prefetch that hits the limit still stops the others" {
     s.land(patch.Landed { key: about.key(), result: .Err(.RateLimited) }, 10)
     s.prefetch([thread_q(1)], 20)
     assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE && s.prefetch_flying == 0
+
+    // The same once the view took it over, and then a new issue made it stale.
+    for why in [patch.ApiError.RateLimited, .SignedOut, .NoCli] {
+        let s = patch.Store.new()
+        s.prefetch([about.clone(), thread_q(1), thread_q(2), thread_q(3)], 0)
+        assert s.take_prefetch_jobs(0).len() == 2
+        s.sync([about.clone()], 1, 0)
+        s.drop_issues(repo())
+        s.land(patch.Landed { key: about.key(), result: .Err(why.clone()) }, 10)
+        assert s.is_prefetch_paused(10 + patch.PREFETCH_BACKOFF_MS - 1) && !s.is_prefetch_paused(10 + patch.PREFETCH_BACKOFF_MS)
+        assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE && s.take_prefetch_jobs(20).len() == 0
+        assert s.error(about.clone()) is .None && s.flying == 0
+    }
+}
+
+test "prefetches wait for the view's retries too" {
+    let s = patch.Store.new()
+    let q = patch.Query.MyRepos
+    s.sync([q.clone()], 1, 0)
+    let _ = s.take_jobs()
+    s.prefetch([thread_q(1)], 0)
+    let t: u64 = 0
+    for delay in [1_000u64, 2_000, 4_000] {
+        s.land(patch.Landed { key: q.key(), result: .Err(.Offline) }, t)
+        assert s.flying == 0 && s.take_prefetch_jobs(t).len() == 0 && s.take_prefetch_jobs(t + delay - 1).len() == 0
+        t += delay
+        s.tick(t)
+        assert s.take_jobs().len() == 1 && s.take_prefetch_jobs(t).len() == 0
+    }
+    s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, t)
+    assert keys(s.take_prefetch_jobs(t)) == [thread_q(1).key()]
+}
+
+test "checks that were only prefetched aren't followed live" {
+    let s = patch.Store.new()
+    let checks = patch.Query.PullChecks { repo: repo(), number: 7 }
+    let running: patch.Answer = .Checks { checks: [patch.CheckRun { name: "test", group: "CI", check: .Running, about: "", started: 0, ended: 0, run: 1, job: 1, url: "" }] }
+    let files = patch.Page.Thread { repo: repo(), number: 7, tab: .Files }
+    s.sync(files.wants(s), 1, 0)
+    for q in s.take_jobs() { s.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }, 0) }
+    s.prefetch([checks.clone()], 10)
+    assert s.take_prefetch_jobs(10).len() == 1
+    s.land(patch.Landed { key: checks.key(), result: .Ok(running) }, 20)
+    assert s.look(checks.clone()) is .Some(_) && !s.is_live(files)
+    // On a page that shows them they are.
+    s.sync([checks.clone()], 2, 30)
+    assert s.is_live(.Thread { repo: repo(), number: 7, tab: .Checks })
+}
+
+test "a prefetch costs its requests, without those that wouldn't go out" {
+    let s = patch.Store.new()
+    let r = repo()
+    assert patch.Query.Run { repo: r.clone(), id: 1 }.prefetch_cost() == 7 && patch.Query.PullCommits { repo: r.clone(), number: 1 }.prefetch_cost() == 3
+    assert thread_q(1).prefetch_cost() == 1
+    let qs = patch.Page.Run { repo: r.clone(), id: 1, job: 0 }.prefetch_wants(s)
+    assert s.prefetch_cost(qs, 0) == 8
+    s.prefetch([.Repo { repo: r.clone() }], 0)
+    assert s.prefetch_cost(qs, 0) == 7
+    s.prefetch(qs.clone(), 0)
+    assert s.prefetch_cost(qs, 0) == 0
 }

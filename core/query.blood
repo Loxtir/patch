@@ -120,6 +120,16 @@ pub fn Query.stale_time_ms(q: Query) -> u64 {
     }
 }
 
+/// The most requests that asking a question ahead of time comes to.
+pub fn Query.prefetch_cost(q: Query) -> u64 {
+    match q {
+        // The run, up to 5 pages of its jobs, and what it made.
+        .Run { .. } => 7
+        .PullCommits { .. } => 3
+        _ => 1
+    }
+}
+
 priv const MARKDOWN: str = "application/vnd.github.html"
 priv const TICKETS_PER_PAGE: u64 = 25
 /// How many names one `Latest` asks about.

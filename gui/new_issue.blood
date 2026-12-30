@@ -132,6 +132,8 @@ pub fn App.create(mut a: App) {
 pub fn App.report(mut a: App, move r: Report) {
     if a.running > 0 { a.running -= 1 }
     let Report { id, outcome } = move r
+    // Also when the answer comes too late to show.
+    if outcome is .Created { result: .Err(e), .. } | .Drawn { result: .Err(e) } { a.store.note_global_error(e, a.now_ms) }
     match move outcome {
         .Drawn { result } => {
             if id != a.draft.draw_id { return }

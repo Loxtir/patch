@@ -301,7 +301,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .Submit { field } => a.submit(field)
         .Tags { on } => { a.tags = on; a.ref_words = ""; a.ask() }
         .SetTheme { mode } => { a.wear(mode); a.menu = .None; a.chores.push(.KeepTheme { mode }) }
-        .SetPrefetch { mode } => {
+        .SetPrefetch { mode } => if mode != a.prefetch_mode {
             // The menu stays open, to show the choice.
             a.prefetch_mode = mode
             a.prefetcher = Prefetcher.new()
