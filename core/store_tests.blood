@@ -562,3 +562,325 @@ test "repeating Events cursors cannot hang Page.wants or Store.each_event" {
     s.each_event(r, 9) { _, _ => count += 1 }
     assert count == 1
 }
+
+fn thread_q(n: u64) -> patch.Query { .Thread { repo: repo(), number: n } }
+
+fn repos_answer() -> patch.Answer { .Repos { repos: [] } }
+
+test "a prefetch skips what is active, out, retrying, queued or fresh enough" {
+    let s = patch.Store.new()
+    let (on_screen, slow, again, old) = (patch.Query.MyRepos, thread_q(1), thread_q(2), thread_q(3))
+
+    // `old` was seen at 1_000 and left at 2_000; `slow` is still out, and `again` waits for a retry.
+    s.sync([old.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: old.key(), result: .Ok(repos_answer()) }, 1_000)
+    s.sync([on_screen.clone(), slow.clone(), again.clone()], 2, 2_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: on_screen.key(), result: .Ok(repos_answer()) }, 2_000)
+    s.land(patch.Landed { key: again.key(), result: .Err(.Offline) }, 2_000)
+    s.prefetch([on_screen.clone(), slow.clone(), again.clone(), old.clone()], 2_100)
+    assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE
+
+    // Left behind, `slow` is still on its way for the view that asked.
+    s.sync([on_screen.clone()], 3, 2_200)
+    let _ = s.take_jobs()
+    s.prefetch([slow.clone()], 2_300)
+    assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE
+
+    // 30s after it landed an answer that is always stale may be asked again; one queued may not.
+    s.prefetch([old.clone()], 1_000 + patch.PREFETCH_FRESH_MS - 1)
+    assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE
+    s.prefetch([old.clone(), old.clone()], 1_000 + patch.PREFETCH_FRESH_MS)
+    s.prefetch([old.clone()], 1_000 + patch.PREFETCH_FRESH_MS)
+    assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE - 1
+}
+
+test "a prefetch respects a staleTime that is longer than its own" {
+    let s = patch.Store.new()
+    let q = patch.Query.Repo { repo: repo() }
+    s.prefetch([q.clone()], 0)
+    assert keys(s.take_prefetch_jobs(0)) == [q.key()]
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Repo { info: repo_info(repo(), 1) }) }, 0)
+    s.prefetch([q.clone()], patch.APP_STALE_MS - 1)
+    assert s.take_prefetch_jobs(patch.APP_STALE_MS - 1).len() == 0
+    s.prefetch([q.clone()], patch.APP_STALE_MS)
+    assert keys(s.take_prefetch_jobs(patch.APP_STALE_MS)) == [q.key()]
+}
+
+test "prefetches wait for the view, two at a time, and the queue has an end" {
+    let s = patch.Store.new()
+    s.sync([patch.Query.MyRepos], 1, 0)
+    s.prefetch([thread_q(n) for n in 0..40], 0)
+    assert s.prefetch_room() == 0
+    // Queued for the workers, then out with them.
+    assert s.take_prefetch_jobs(0).len() == 0
+    let _ = s.take_jobs()
+    assert s.take_prefetch_jobs(0).len() == 0
+    s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(repos_answer()) }, 10)
+
+    assert keys(s.take_prefetch_jobs(10)) == keys([thread_q(0), thread_q(1)])
+    assert s.prefetch_flying == patch.MAX_PREFETCH_INFLIGHT && s.flying == 0 && !s.is_loading(thread_q(0))
+    assert s.take_prefetch_jobs(10).len() == 0
+    s.land(patch.Landed { key: thread_q(1).key(), result: .Ok(repos_answer()) }, 20)
+    assert keys(s.take_prefetch_jobs(20)) == [thread_q(2).key()]
+    // All 24 that fitted go out in the end, and none of the others.
+    let done: u64 = 1
+    let out: Vec<patch.Query> = [thread_q(0), thread_q(2)]
+    while out.len() > 0 {
+        for q in out { s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, 30); done += 1 }
+        out = s.take_prefetch_jobs(30)
+        assert out.len() <= patch.MAX_PREFETCH_INFLIGHT
+    }
+    assert done == patch.MAX_PREFETCH_QUEUE && s.prefetch_flying == 0
+}
+
+test "what was queued is checked again when its turn comes" {
+    let s = patch.Store.new()
+    s.prefetch([thread_q(1), thread_q(2)], 0)
+    // The view asked for the first in the meantime, so it is off the queue.
+    s.sync([thread_q(1)], 1, 0)
+    assert keys(s.take_jobs()) == [thread_q(1).key()] && s.prefetch_room() == patch.MAX_PREFETCH_QUEUE - 1
+    s.land(patch.Landed { key: thread_q(1).key(), result: .Ok(repos_answer()) }, 10)
+    assert keys(s.take_prefetch_jobs(10)) == [thread_q(2).key()]
+    s.prefetch([thread_q(3)], 10)
+    s.clear_prefetch_queue()
+    assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE
+    // What is out stays out.
+    assert s.prefetch_flying == 1 && s.is_prefetching(thread_q(2).key())
+}
+
+test "the view takes over a prefetch that is out, and nothing is asked twice" {
+    let s = patch.Store.new()
+    let q = thread_q(1)
+    s.prefetch([q.clone()], 0)
+    assert s.take_prefetch_jobs(0).len() == 1
+    s.sync([q.clone()], 5, 100)
+    assert s.take_jobs().len() == 0 && s.flying == 1 && s.prefetch_flying == 0
+    assert s.is_loading(q.clone()) && !s.is_prefetching(q.key())
+    s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, 200)
+    assert s.flying == 0 && s.prefetch_flying == 0 && s.look(q.clone()) is .Some(_)
+    // It counts as this visit's answer: nothing asks again, and it isn't unused.
+    s.sync([q.clone()], 5, 210)
+    assert s.take_jobs().len() == 0 && s.next_gc_ms() is .None
+}
+
+test "a refresh and a poll take a prefetch over too" {
+    for is_poll in [true, false] {
+        let s = patch.Store.new()
+        let q = thread_q(1)
+        s.prefetch([q.clone()], 0)
+        let _ = s.take_prefetch_jobs(0)
+        if is_poll { s.poll(q.clone(), 10) } else { s.refresh([q.clone()], 2, 10) }
+        assert s.take_jobs().len() == 0 && s.flying == 1 && s.prefetch_flying == 0
+        s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, 20)
+        assert s.flying == 0 && s.look(q) is .Some(_)
+    }
+}
+
+test "a prefetch that was taken over fails like any other question" {
+    let s = patch.Store.new()
+    let q = thread_q(1)
+    s.prefetch([q.clone()], 0)
+    let _ = s.take_prefetch_jobs(0)
+    s.sync([q.clone()], 1, 10)
+    s.land(patch.Landed { key: q.key(), result: .Err(.Offline) }, 1_000)
+    assert s.next_retry_ms() == .Some(2_000)
+    s.tick(2_000)
+    assert keys(s.take_jobs()) == [q.key()] && s.flying == 1
+    s.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }, 2_100)
+    assert s.error(q) is .Some(.NotFound) && s.flying == 0
+}
+
+test "a failed prefetch is silent, isn't retried, and rests for 30s" {
+    for why in [patch.ApiError.NotFound, .Offline, .Refused { why: "no" }] {
+        let s = patch.Store.new()
+        let q = thread_q(1)
+        s.prefetch([q.clone(), thread_q(2)], 0)
+        assert s.take_prefetch_jobs(0).len() == 2
+        s.land(patch.Landed { key: q.key(), result: .Err(why.clone()) }, 100)
+        assert s.error(q.clone()) is .None && s.next_retry_ms() is .None && !s.is_loading(q.clone()) && s.prefetch_flying == 1
+        // Others go on; this one waits.
+        s.prefetch([q.clone(), thread_q(3)], 100 + patch.PREFETCH_FAIL_MS - 1)
+        assert keys(s.take_prefetch_jobs(100 + patch.PREFETCH_FAIL_MS - 1)) == [thread_q(3).key()]
+        s.land(patch.Landed { key: thread_q(3).key(), result: .Ok(repos_answer()) }, 100 + patch.PREFETCH_FAIL_MS - 1)
+        s.prefetch([q.clone()], 100 + patch.PREFETCH_FAIL_MS)
+        assert keys(s.take_prefetch_jobs(100 + patch.PREFETCH_FAIL_MS)) == [q.key()]
+        // Opening the page asks at once, whatever happened before.
+        let s = patch.Store.new()
+        s.prefetch([q.clone()], 0)
+        let _ = s.take_prefetch_jobs(0)
+        s.land(patch.Landed { key: q.key(), result: .Err(why.clone()) }, 100)
+        s.sync([q.clone()], 1, 101)
+        assert keys(s.take_jobs()) == [q.key()]
+    }
+}
+
+test "a failed prefetch leaves the answer from before" {
+    let s = patch.Store.new()
+    let q = thread_q(1)
+    s.sync([q.clone()], 1, 0)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, 0)
+    s.sync([], 2, 10)
+    s.prefetch([q.clone()], 40_000)
+    let _ = s.take_prefetch_jobs(40_000)
+    s.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }, 40_100)
+    assert s.look(q.clone()) is .Some(_) && s.error(q) is .None
+}
+
+test "a used up limit or a missing sign-in stops prefetching for a minute" {
+    for why in [patch.ApiError.RateLimited, .SignedOut, .NoCli] {
+        for is_view in [false, true] {
+            let s = patch.Store.new()
+            let q = thread_q(1)
+            if is_view { s.sync([q.clone()], 1, 0); let _ = s.take_jobs() }
+            s.prefetch([thread_q(n) for n in 1..9], 0)
+            let _ = s.take_prefetch_jobs(0)
+            s.land(patch.Landed { key: q.key(), result: .Err(why.clone()) }, 100)
+            assert (s.error(q.clone()) is .Some(_)) == is_view
+            assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE
+            s.prefetch([thread_q(20)], 100 + patch.PREFETCH_BACKOFF_MS - 1)
+            assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE && s.take_prefetch_jobs(100 + patch.PREFETCH_BACKOFF_MS - 1).len() == 0
+            // What the person asks for goes out as ever.
+            s.sync([thread_q(30)], 2, 200)
+            assert keys(s.take_jobs()) == [thread_q(30).key()]
+            s.land(patch.Landed { key: thread_q(30).key(), result: .Ok(repos_answer()) }, 300)
+            s.prefetch([thread_q(20)], 100 + patch.PREFETCH_BACKOFF_MS)
+            assert keys(s.take_prefetch_jobs(100 + patch.PREFETCH_BACKOFF_MS)) == [thread_q(20).key()]
+        }
+    }
+}
+
+/// Has a prefetch of `q` go out and land.
+fn prefetched(mut s: patch.Store, q: patch.Query, at: u64) {
+    s.prefetch([q.clone()], at)
+    let _ = s.take_prefetch_jobs(at)
+    s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, at)
+}
+
+test "a prefetched answer shows at once, is asked again by a visit, and goes after 5 minutes unused" {
+    let s = patch.Store.new()
+    prefetched(mut s, thread_q(1), 1_000)
+    prefetched(mut s, thread_q(2), 1_000)
+    assert s.next_gc_ms() == .Some(1_000 + patch.GC_TIME_MS)
+    s.sync([thread_q(1)], 1, 5_000)
+    assert s.look(thread_q(1)) is .Some(_) && keys(s.take_jobs()) == [thread_q(1).key()]
+    s.sweep(1_000 + patch.GC_TIME_MS - 1)
+    assert s.look(thread_q(2)) is .Some(_)
+    s.sweep(1_000 + patch.GC_TIME_MS)
+    assert s.look(thread_q(2)) is .None && s.look(thread_q(1)) is .Some(_) && s.next_gc_ms() is .None
+}
+
+test "prefetched answers don't grow past the cache's room, and spare what is on screen" {
+    let s = patch.Store.new()
+    s.sync([patch.Query.Me], 1, 0)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(me_answer("mona")) }, 0)
+    for n in 0..600 { prefetched(mut s, thread_q(n), n) }
+    let held: u64 = 0
+    for n in 0..600 { if s.look(thread_q(n)) is .Some(_) { held += 1 } }
+    assert held <= 240 && held > 100 && s.look(.Me) is .Some(_)
+}
+
+test "a new issue drops prefetches that its repository makes stale" {
+    let s = patch.Store.new()
+    let r = repo()
+    let list = patch.Query.Tickets { repo: r.clone(), pulls: false, search: patch.OPEN, page: 1 }
+    let about = patch.Query.Repo { repo: r.clone() }
+    let pulls = patch.Query.Tickets { repo: r.clone(), pulls: true, search: patch.OPEN, page: 1 }
+    let other = patch.Query.Tickets { repo: repo("c"), pulls: false, search: patch.OPEN, page: 1 }
+
+    // Still queued.
+    s.prefetch([list.clone(), about.clone(), pulls.clone(), other.clone()], 0)
+    s.drop_issues(r)
+    assert keys(s.take_prefetch_jobs(0)) == keys([pulls.clone(), other.clone()])
+
+    // Out already: what comes back is from before the issue.
+    let s = patch.Store.new()
+    s.prefetch([list.clone(), about.clone()], 0)
+    assert s.take_prefetch_jobs(0).len() == 2
+    s.drop_issues(r)
+    s.land(patch.Landed { key: list.key(), result: .Ok(tickets_answer(1)) }, 10)
+    assert s.look(list.clone()) is .None && s.prefetch_flying == 1 && s.next_gc_ms() is .None
+    // The view takes the other over, so it is asked again once the old answer is in.
+    s.sync([about.clone()], 1, 20)
+    assert s.take_jobs().len() == 0 && s.flying == 1
+    s.land(patch.Landed { key: about.key(), result: .Ok(.Repo { info: repo_info(r, 1) }) }, 30)
+    assert s.repo(r) is .None && s.flying == 0
+    s.sync([about.clone()], 1, 30)
+    assert keys(s.take_jobs()) == [about.key()]
+    s.land(patch.Landed { key: about.key(), result: .Ok(.Repo { info: repo_info(r, 2) }) }, 40)
+    assert s.repo(r) is .Some(info) && info.issues == 2
+}
+
+test "a stale prefetch that hits the limit still stops the others" {
+    let s = patch.Store.new()
+    let about = patch.Query.Repo { repo: repo() }
+    s.prefetch([about.clone()], 0)
+    let _ = s.take_prefetch_jobs(0)
+    s.drop_issues(repo())
+    s.land(patch.Landed { key: about.key(), result: .Err(.RateLimited) }, 10)
+    s.prefetch([thread_q(1)], 20)
+    assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE && s.prefetch_flying == 0
+
+    // The same once the view took it over, and then a new issue made it stale.
+    for why in [patch.ApiError.RateLimited, .SignedOut, .NoCli] {
+        let s = patch.Store.new()
+        s.prefetch([about.clone(), thread_q(1), thread_q(2), thread_q(3)], 0)
+        assert s.take_prefetch_jobs(0).len() == 2
+        s.sync([about.clone()], 1, 0)
+        s.drop_issues(repo())
+        s.land(patch.Landed { key: about.key(), result: .Err(why.clone()) }, 10)
+        assert s.is_prefetch_paused(10 + patch.PREFETCH_BACKOFF_MS - 1) && !s.is_prefetch_paused(10 + patch.PREFETCH_BACKOFF_MS)
+        assert s.prefetch_room() == patch.MAX_PREFETCH_QUEUE && s.take_prefetch_jobs(20).len() == 0
+        assert s.error(about.clone()) is .None && s.flying == 0
+    }
+}
+
+test "prefetches wait for the view's retries too" {
+    let s = patch.Store.new()
+    let q = patch.Query.MyRepos
+    s.sync([q.clone()], 1, 0)
+    let _ = s.take_jobs()
+    s.prefetch([thread_q(1)], 0)
+    let t: u64 = 0
+    for delay in [1_000u64, 2_000, 4_000] {
+        s.land(patch.Landed { key: q.key(), result: .Err(.Offline) }, t)
+        assert s.flying == 0 && s.take_prefetch_jobs(t).len() == 0 && s.take_prefetch_jobs(t + delay - 1).len() == 0
+        t += delay
+        s.tick(t)
+        assert s.take_jobs().len() == 1 && s.take_prefetch_jobs(t).len() == 0
+    }
+    s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, t)
+    assert keys(s.take_prefetch_jobs(t)) == [thread_q(1).key()]
+}
+
+test "checks that were only prefetched aren't followed live" {
+    let s = patch.Store.new()
+    let checks = patch.Query.PullChecks { repo: repo(), number: 7 }
+    let running: patch.Answer = .Checks { checks: [patch.CheckRun { name: "test", group: "CI", check: .Running, about: "", started: 0, ended: 0, run: 1, job: 1, url: "" }] }
+    let files = patch.Page.Thread { repo: repo(), number: 7, tab: .Files }
+    s.sync(files.wants(s), 1, 0)
+    for q in s.take_jobs() { s.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }, 0) }
+    s.prefetch([checks.clone()], 10)
+    assert s.take_prefetch_jobs(10).len() == 1
+    s.land(patch.Landed { key: checks.key(), result: .Ok(running) }, 20)
+    assert s.look(checks.clone()) is .Some(_) && !s.is_live(files)
+    // On a page that shows them they are.
+    s.sync([checks.clone()], 2, 30)
+    assert s.is_live(.Thread { repo: repo(), number: 7, tab: .Checks })
+}
+
+test "a prefetch costs its requests, without those that wouldn't go out" {
+    let s = patch.Store.new()
+    let r = repo()
+    assert patch.Query.Run { repo: r.clone(), id: 1 }.prefetch_cost() == 7 && patch.Query.PullCommits { repo: r.clone(), number: 1 }.prefetch_cost() == 3
+    assert thread_q(1).prefetch_cost() == 1
+    let qs = patch.Page.Run { repo: r.clone(), id: 1, job: 0 }.prefetch_wants(s)
+    assert s.prefetch_cost(qs, 0) == 8
+    s.prefetch([.Repo { repo: r.clone() }], 0)
+    assert s.prefetch_cost(qs, 0) == 7
+    s.prefetch(qs.clone(), 0)
+    assert s.prefetch_cost(qs, 0) == 0
+}

@@ -1,0 +1,624 @@
+namespace patch_gui.prefetch_tests
+
+const NOW: i64 = 1_800_000_000
+const NOWHERE: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+const MODES: [patch_gui.PrefetchMode; 4] = [.None, .Hover, .Viewport, .Render]
+
+test "a mode is read as it is kept, and hovering stands for anything else" {
+    for s in ["", " \n", "hover", "HOVER", "on hover", "all", "nonesuch"] { assert patch_gui.PrefetchMode.parse(s) == .Hover }
+    for s in ["none", " None\n", "NONE\r\n"] { assert patch_gui.PrefetchMode.parse(s) == .None }
+    for s in ["viewport", "\tViewport "] { assert patch_gui.PrefetchMode.parse(s) == .Viewport }
+    for s in ["render", "RENDER\n"] { assert patch_gui.PrefetchMode.parse(s) == .Render }
+    for m in MODES { assert patch_gui.PrefetchMode.parse(m.name()) == m }
+    assert [m.name() for m in MODES] == ["none", "hover", "viewport", "render"]
+    assert [m.title() for m in MODES] == ["No prefetch", "On hover / focus", "On screen-view", "On render"]
+    assert patch_gui.App.new(home(), true, NOW).prefetch_mode == .Hover
+}
+
+layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
+
+fn home() -> patch.Page { .Home { search: "" } }
+fn repo(i: u64) -> patch.RepoId { patch.RepoId { owner: "a", name: "r$i" } }
+fn code(i: u64) -> patch.Page { .Code { repo: repo(i), rev: "", path: "" } }
+
+fn repos(n: u64) -> patch.Answer {
+    .Repos { repos: [patch.RepoCard { id: repo(i), about: "", language: "", language_color: 0, stars: 0, forks: 0, is_private: false, is_fork: false, is_archived: false, pushed: NOW } for i in 0..n] }
+}
+
+/// The whole app in a window that isn't there, with the part of the main loop that looks ahead.
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, frame: patch_gui.Targets.Frame }
+
+fn update(mut a: patch_gui.App, move m: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.act(move m); c }
+
+/// The app at a list of 40 repositories, more than the window has room for.
+fn desk(mode: patch_gui.PrefetchMode, w: f32) -> Desk {
+    let a = patch_gui.App.new_at(home(), true, NOW, 1_000)
+    a.prefetch_mode = mode
+    a.w = w
+    a.h = 500.0
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(4096, w, 500.0), sh: ui.FakeShell {}, frame: patch_gui.Targets.Frame {} }
+    d.w.prefer(.Instant)
+    d.fill()
+    d
+}
+
+/// Answers whatever the page asks, and draws it.
+fn Desk.fill(mut d: Desk) {
+    for _ in 0..3 {
+        for q in d.a.store.take_jobs() {
+            let x: Result<patch.Answer, patch.ApiError> = match q {
+                .Me => .Ok(.Me { me: patch.Actor { login: "mona", avatar: "" } })
+                .MyRepos => .Ok(repos(40))
+                _ => .Err(.NotFound)
+            }
+            d.a.land(patch.Landed { key: q.key(), result: move x })
+        }
+    }
+    d.show()
+}
+
+fn Desk.show(mut d: Desk) {
+    let notes = std.sync.Channel.new<patch_gui.Targets.Note>(0)
+    let from = d.a.page.clone()
+    let visit = d.a.visit
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}) { a, mut v => provide { NoPictures, patch_gui.Targets.Noted(from, visit, notes) } { patch_gui.draw(a, mut v) } }
+    d.frame.read(notes)
+    std.sync.Channel.release(move notes)
+}
+
+/// One input. The draws that find its handler report to the same place as the window's own.
+fn Desk.put(mut d: Desk, ev: ui.Input) {
+    let notes = std.sync.Channel.new<patch_gui.Targets.Note>(0)
+    let from = d.a.page.clone()
+    let visit = d.a.visit
+    d.w.input_with(mut d.a, ev, { a, mut v => provide { NoPictures, patch_gui.Targets.Noted(from, visit, notes) } { patch_gui.draw(a, mut v) } }, update)
+    d.frame.read(notes)
+    std.sync.Channel.release(move notes)
+}
+
+fn Desk.rect(d: Desk, page: patch.Page) -> ui.Rect {
+    for t in d.frame.links { if t.page == page { return d.w.rect_of(t.id) ?? NOWHERE } }
+    NOWHERE
+}
+
+fn Desk.point(mut d: Desk, r: ui.Rect) { d.put(.Move { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) }
+
+/// Gives the keyboard to a link, as Tab does.
+fn Desk.tab_to(mut d: Desk, page: patch.Page) {
+    for t in d.frame.links { if t.page == page { let _ = d.w.eph.focus_to(t.id); return } }
+}
+
+fn pane(visit: u64) -> ui.Id { ui.key("root").child("page$visit") }
+
+fn Desk.scroll(mut d: Desk, by: f32) {
+    let _ = d.w.eph.scroll_by(pane(d.a.visit), by, 100_000.0, 0)
+    d.a.scrolled = d.w.scroll_of(pane(d.a.visit))
+}
+
+/// What the app would load now, `ms` later, if it had room for all of it.
+fn Desk.look(mut d: Desk, ms: u64) -> Vec<patch.Page> {
+    d.a.now_ms += ms
+    d.a.prefetcher.look(d.a.prefetch_mode, d.a.visit, d.frame, d.w, d.a.menu != .None, d.a.scrolled, d.a.now_ms)
+    let out = d.a.prefetcher.waiting.clone()
+    for page in out { d.a.prefetcher.finish(page, 0) }
+    out
+}
+
+/// The same with the store, `ms` later: the questions that go out.
+fn Desk.send(mut d: Desk, ms: u64) -> Vec<str> {
+    d.a.now_ms += ms
+    d.a.look_ahead(d.frame, d.w)
+    [q.key() for q in d.a.store.take_prefetch_jobs(d.a.now_ms)]
+}
+
+/// Answers prefetches until none is left, and returns them in order.
+fn Desk.drain(mut d: Desk) -> Vec<str> {
+    let all: Vec<str> = []
+    loop {
+        let out = d.send(0)
+        if out.len() == 0 { return all }
+        for key in out {
+            d.a.land(patch.Landed { key: key.clone(), result: .Ok(repos(0)) })
+            all.push(key.clone())
+        }
+    }
+}
+
+/// The repositories whose rows' links are in the pane, from what the window shows.
+fn Desk.on_screen(d: Desk) -> Vec<patch.Page> {
+    let port = d.w.rect_of(pane(d.a.visit)) ?? NOWHERE
+    let out: Vec<patch.Page> = []
+    for i in 0..40 {
+        let r = d.rect(code(i))
+        if r.h > 0.0 && r.y < port.y + port.h && r.y + r.h > port.y { out.push(code(i)) }
+    }
+    out
+}
+
+test "links report themselves under the control that is clicked, and links to this page don't" {
+    let d = desk(.Hover, 1280.0)
+    assert d.frame.visit == 0 && d.frame.links.len() == 40
+    for i in 0..40 { assert d.frame.links[i].page == code(i) && d.w.rect_of(d.frame.links[i].id) is .Some(_) }
+
+    // The tabs are links with things in them, and one leads to where the app is.
+    d.a.act(.Go { page: code(1) })
+    d.show()
+    let issues = patch.Page.Tickets { repo: repo(1), pulls: false, search: patch.OPEN, page: 1 }
+    let ids: Vec<ui.Id> = [t.id for t in d.frame.links if t.page == issues]
+    assert d.frame.visit == 1 && ids.contains(ui.key("root").child("tabs").child("Issues").child("b"))
+    for t in d.frame.links { assert t.page != code(1) }
+    assert d.frame.links[0].page == home()
+}
+
+test "a document's links count when they lead to another page of Patch" {
+    let d = desk(.Hover, 1280.0)
+    d.a.act(.Go { page: .Thread { repo: repo(1), number: 7, tab: .Talk } })
+    let notes = std.sync.Channel.new<patch_gui.Targets.Note>(0)
+    let v = ui.View.new<patch_gui.Do>(64, 600.0, 400.0)
+    v.begin()
+    let from = d.a.page.clone()
+    provide { patch_gui.Targets.Noted(from, 1, notes) } {
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for href in ["#3", "#usage", "#7", "https://example.com", "https://github.com/a/r2/pull/5/files", "https://github.com/settings"] {
+                v.rect(href, ui.Box { w: .Fixed(40.0), h: .Fixed(20.0) })
+                patch_gui.on_link(mut v, .Both { act: .Follow { href: href.clone() }, url: "https://github.com/x" })
+            }
+            v.rect("topic", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0) })
+            patch_gui.on_link(mut v, .Both { act: .Go { page: .Home { search: "topic:x" } }, url: "https://github.com/topics/x" })
+            v.rect("web", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0) })
+            patch_gui.on_link(mut v, .Web { url: "https://github.com/a/r2" })
+        }
+    }
+    v.finish_build()
+    let f = patch_gui.Targets.Frame {}
+    f.read(notes)
+    std.sync.Channel.release(move notes)
+    let want: Vec<patch.Page> = [.Thread { repo: repo(1), number: 3, tab: .Talk }, .Thread { repo: repo(2), number: 5, tab: .Files }, .Home { search: "topic:x" }]
+    assert [t.page.clone() for t in f.links] == want
+}
+
+test "the draws that find a click's handler leave the links alone" {
+    let d = desk(.Hover, 1280.0)
+    let before = d.frame.count
+    d.point(d.rect(code(0)))
+    let r = d.rect(code(0))
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    for button in [ui.Button.Middle, .Right] {
+        for ev in [ui.Input.Down { x, y }, .Up { x: 900.0, y: 499.0 }] {
+            let notes = std.sync.Channel.new<patch_gui.Targets.Note>(0)
+            let from = d.a.page.clone()
+            let probes: u64 = 0
+            let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button, time_ns: 1 })
+            let pump = first
+            loop {
+                match move pump {
+                    .Done => break
+                    .Draw => {
+                        if d.w.draft.is_probe { probes += 1 }
+                        provide { NoPictures, patch_gui.Targets.Noted(from, 0, notes) } { patch_gui.draw(d.a, mut d.w.draft) }
+                        pump = drv.after_draw(mut d.w)
+                    }
+                    .On { .. } => pump = drv.after_on(mut d.w)
+                }
+            }
+            if button == .Middle { assert probes > 0 }
+            d.frame.read(notes)
+            std.sync.Channel.release(move notes)
+        }
+    }
+    assert d.frame.links.len() == 40 && d.frame.count == before
+}
+
+test "without prefetching nothing is loaded, wherever the pointer, the keyboard or the page is" {
+    let d = desk(.None, 1280.0)
+    d.point(d.rect(code(0)))
+    d.tab_to(code(1))
+    for _ in 0..5 { assert d.look(200).len() == 0 }
+    d.scroll(600.0)
+    for _ in 0..5 { assert d.look(200).len() == 0 && !d.a.prefetcher.is_counting() }
+    d.a.look_ahead(d.frame, d.w)
+    assert d.a.store.prefetch_room() == patch.MAX_PREFETCH_QUEUE
+}
+
+test "the pointer has to stay on a link" {
+    let d = desk(.Hover, 1280.0)
+    assert d.look(0).len() == 0 && !d.a.prefetcher.is_counting()
+    // Across five links, a little under the time it takes on each.
+    for i in [0u64, 1, 2, 3, 0] {
+        d.point(d.rect(code(i)))
+        assert d.look(5).len() == 0 && d.a.prefetcher.is_counting()
+        assert d.look(patch_gui.HOVER_INTENT_MS - 6).len() == 0
+    }
+    // Off every link, nothing is left to wait for.
+    d.put(.Move { x: 1270.0, y: 490.0 })
+    assert d.look(500).len() == 0 && !d.a.prefetcher.is_counting()
+
+    d.point(d.rect(code(3)))
+    assert d.look(0).len() == 0
+    assert d.look(patch_gui.HOVER_INTENT_MS - 1).len() == 0
+    assert d.look(1) == [code(3)] && !d.a.prefetcher.is_counting()
+    // Once, as long as it stays.
+    for _ in 0..5 { assert d.look(200).len() == 0 }
+}
+
+test "the keyboard counts like the pointer, also while the pointer rests elsewhere" {
+    let d = desk(.Hover, 1280.0)
+    d.point(d.rect(code(0)))
+    assert d.look(0).len() == 0 && d.look(patch_gui.HOVER_INTENT_MS) == [code(0)]
+    for i in 1..5 { d.tab_to(code(i)); assert d.look(50).len() == 0 && d.a.prefetcher.is_counting() }
+    assert d.look(patch_gui.HOVER_INTENT_MS - 1).len() == 0
+    assert d.look(1) == [code(4)]
+    for _ in 0..3 { assert d.look(200).len() == 0 && !d.a.prefetcher.is_counting() }
+}
+
+test "a link to this page, and a button, are nothing to load" {
+    let d = desk(.Hover, 1280.0)
+    for name in ["home", "Theme", "me", "Refresh"] {
+        d.point(d.w.rect_of(ui.key("root").child("top").child(name)) ?? NOWHERE)
+        assert d.w.hovered() != ui.Id.none()
+        assert d.look(0).len() == 0 && d.look(500).len() == 0 && !d.a.prefetcher.is_counting()
+    }
+}
+
+test "leaving a page forgets what was hovered and queued on it" {
+    let d = desk(.Hover, 1280.0)
+    d.point(d.rect(code(3)))
+    assert d.look(0).len() == 0
+    d.a.store.prefetch([.Repo { repo: repo(9) }], d.a.now_ms)
+    d.a.act(.Go { page: code(5) })
+    assert d.a.store.prefetch_room() == patch.MAX_PREFETCH_QUEUE
+    // Before the new page is drawn, the links are still the old one's.
+    assert d.look(500).len() == 0 && !d.a.prefetcher.is_counting()
+}
+
+test "what is on screen is loaded, and more as it is scrolled to and lies still" {
+    let d = desk(.Viewport, 1280.0)
+    let first = d.on_screen()
+    assert first.len() > 2 && first.len() < 20
+    assert d.look(0) == first
+    for _ in 0..3 { d.show(); assert d.look(40).len() == 0 && !d.a.prefetcher.is_counting() }
+
+    // While it moves nothing is asked for, and what only went by never is.
+    for _ in 0..10 { d.scroll(120.0); assert d.look(patch_gui.SCROLL_SETTLE_MS - 1).len() == 0 && d.a.prefetcher.is_counting() }
+    d.show()
+    let next = d.on_screen()
+    assert !next.contains(first[first.len() - 1]) && next.len() > 2
+    assert d.look(patch_gui.SCROLL_SETTLE_MS - 1).len() == 0
+    assert d.look(1) == next && !d.a.prefetcher.is_counting()
+    // Back at the top everything was loaded before.
+    d.scroll(-1200.0)
+    d.show()
+    assert d.look(0).len() == 0 && d.look(patch_gui.SCROLL_SETTLE_MS).len() == 0
+}
+
+test "on screen counts what is above the page too" {
+    let d = desk(.Viewport, 1280.0)
+    d.a.act(.Go { page: code(1) })
+    d.show()
+    let pages = d.look(0)
+    assert pages.contains(home())
+    assert pages.contains(.Tickets { repo: repo(1), pulls: true, search: patch.OPEN, page: 1 }) && pages.contains(.Actions { repo: repo(1), workflow: 0, page: 1 })
+    assert !pages.contains(code(1))
+}
+
+test "everything drawn is loaded once, what shows first, up to the visit's budget" {
+    let d = desk(.Render, 1280.0)
+    let shown = d.on_screen()
+    let pages = d.look(0)
+    assert pages.len() == patch_gui.MAX_RENDER_PREFETCH_PAGES && shown.len() < pages.len()
+    assert pages.slice(0, shown.len()) == shown
+    for i in 0..pages.len() { assert pages[i] == code(i) }
+    for _ in 0..5 { d.show(); assert d.look(200).len() == 0 && !d.a.prefetcher.is_counting() }
+    // Another visit has a budget of its own, and links that show up later count.
+    d.a.act(.Go { page: .Home { search: "x" } })
+    d.show()
+    assert d.look(0) == [home()]
+    for q in d.a.store.take_jobs() { d.a.land(patch.Landed { key: q.key(), result: .Ok(repos(5)) }) }
+    d.show()
+    assert d.look(40) == [code(i) for i in 0..5]
+    for _ in 0..5 { d.show(); assert d.look(200).len() == 0 }
+}
+
+test "a page that is scrolled when it is drawn loads what shows there first" {
+    let d = desk(.Render, 1280.0)
+    d.scroll(1200.0)
+    d.show()
+    let shown = d.on_screen()
+    assert !shown.contains(code(0))
+    let pages = d.look(0)
+    assert pages.slice(0, shown.len()) == shown && pages[shown.len()] == code(0) && pages.len() == 20
+}
+
+test "more pages than the queue holds go out bit by bit, and never beside what the page asks" {
+    let d = desk(.Render, 1280.0)
+    let seen: Set<str> = Set.new()
+    let ticks: u64 = 0
+    loop {
+        d.a.look_ahead(d.frame, d.w)
+        let jobs = d.a.store.take_prefetch_jobs(d.a.now_ms)
+        if jobs.len() == 0 { break }
+        assert d.a.store.prefetch_flying <= patch.MAX_PREFETCH_INFLIGHT && d.a.store.flying == 0
+        for q in jobs {
+            assert seen.insert(q.key())
+            d.a.land(patch.Landed { key: q.key(), result: .Err(.NotFound) })
+        }
+        ticks += 1
+        assert ticks < 100
+    }
+    // A repository's page asks three things, so the visit's requests are used up by ten of them.
+    assert seen.len() == patch_gui.MAX_BULK_COST && seen.contains("readme a/r9 :")
+    assert d.a.store.prefetch_flying == 0 && d.a.chores.len() == 0
+}
+
+test "clicking a link that is being loaded doesn't ask again, and shows the answer" {
+    let d = desk(.Hover, 1280.0)
+    d.point(d.rect(code(2)))
+    d.a.look_ahead(d.frame, d.w)
+    d.a.now_ms += patch_gui.HOVER_INTENT_MS
+    d.a.look_ahead(d.frame, d.w)
+    let ahead = [q.key() for q in d.a.store.take_prefetch_jobs(d.a.now_ms)]
+    assert ahead == ["repo a/r2", "dir a/r2 :"] && d.a.store.flying == 0
+    // Nothing on screen says so.
+    d.show()
+    assert d.w.rect_of(ui.key("root").child("top").child("loading")) is .None
+
+    d.a.act(.Go { page: code(2) })
+    let asked = [q.key() for q in d.a.store.take_jobs()]
+    for key in ahead { assert !asked.contains(key) }
+    assert asked.contains("readme a/r2 :") && d.a.store.prefetch_flying == 0
+    d.a.land(patch.Landed { key: "dir a/r2 :", result: .Ok(.Dir { entries: [patch.TreeEntry { name: "x", path: "x", kind: .File, size: 1 }] }) })
+    // The page went on from the answer: it asks for the latest commit of what is in the folder.
+    assert d.a.store.dir(repo(2), "", "") is .Some(_)
+    let more = d.a.store.take_jobs()
+    assert more.len() == 1 && more[0] is .Latest { .. }
+}
+
+test "an answer nobody waits for changes nothing on screen" {
+    let d = desk(.Hover, 1280.0)
+    d.a.laid.insert("page", patch_gui.Laid { w: 1.0, h: 1.0, marks: [], has_images: false })
+    let q = patch.Query.Repo { repo: repo(1) }
+    for why in [patch.ApiError.RateLimited, .SignedOut] {
+        d.a.store.prefetch([q.clone()], d.a.now_ms)
+        assert d.a.store.take_prefetch_jobs(d.a.now_ms).len() == 1
+        d.a.land(patch.Landed { key: q.key(), result: .Err(why.clone()) })
+        assert d.a.laid.contains("page") && d.a.store.take_jobs().len() == 0 && d.a.store.error(q.clone()) is .None
+        d.a.now_ms += patch.PREFETCH_BACKOFF_MS
+    }
+}
+
+fn row_id(mode: patch_gui.PrefetchMode) -> ui.Id { ui.key("root").child("top").child("me").child("app_menu").child("prefetch").child(mode.name()) }
+
+/// The modes whose row says it is on, to someone who can't see the tick.
+fn Desk.checked(d: Desk) -> Vec<patch_gui.PrefetchMode> {
+    let out: Vec<patch_gui.PrefetchMode> = []
+    for mode in MODES {
+        let .Some(node) = d.w.slab.v.decl.find(row_id(mode)) else { continue }
+        for m in d.w.slab.v.decl.marks { if m.node == node && m.extra == ui.engine.MARK_RADIO && (m.flags & ui.CHECKED) != 0 { out.push(mode) } }
+    }
+    out
+}
+
+fn Desk.click(mut d: Desk, r: ui.Rect) {
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { d.put(ev); d.show() }
+}
+
+test "the account's menu chooses what is prefetched, says so, and has it remembered" {
+    for w in [patch_gui.MIN_W, 1280.0] {
+        let d = desk(.Hover, w)
+        d.click(d.w.rect_of(ui.key("root").child("top").child("me")) ?? NOWHERE)
+        assert d.a.menu == .App && d.checked() == [patch_gui.PrefetchMode.Hover]
+        let box = d.w.rect_of(ui.key("root").child("top").child("me").child("app_menu")) ?? NOWHERE
+        assert box.w == 260.0 && box.x >= 0.0 && box.x + box.w <= w - 16.0 && box.y + box.h <= 400.0
+        for mode in [patch_gui.PrefetchMode.None, .Viewport, .Render, .Hover] {
+            let row = d.w.rect_of(row_id(mode)) ?? NOWHERE
+            assert row.h == 28.0 && row.x >= box.x + 12.0 && row.x + row.w <= box.x + box.w - 12.0 && row.y + row.h <= box.y + box.h
+            // The whole title fits.
+            assert d.w.rect_of(row_id(mode).child("name")) is .Some(r) && r.w >= 150.0
+            d.click(row)
+            assert d.a.prefetch_mode == mode && d.a.menu == .App && d.checked() == [mode]
+            for other in MODES { assert d.w.rect_of(row_id(other).child("tick")) is .Some(r) && (r.h > 0.0) == (other == mode) }
+            assert d.a.chores.len() == 1 && d.a.chores[0] is .KeepPrefetch { mode: kept } && kept == mode
+            d.a.chores.clear()
+            // Choosing it again is nothing new.
+            d.click(row)
+            assert d.a.prefetch_mode == mode && d.a.chores.len() == 0
+            // It is a button: no hand.
+            assert patch_gui.cursor_on(d.w) == .Default
+        }
+    }
+}
+
+test "choosing no prefetch drops what was waiting" {
+    let d = desk(.Render, 1280.0)
+    d.a.look_ahead(d.frame, d.w)
+    assert d.a.store.prefetch_room() < 3
+    d.a.act(.SetPrefetch { mode: .None })
+    assert d.a.store.prefetch_room() == patch.MAX_PREFETCH_QUEUE
+    d.a.look_ahead(d.frame, d.w)
+    assert d.a.store.prefetch_room() == patch.MAX_PREFETCH_QUEUE && d.a.store.take_prefetch_jobs(d.a.now_ms).len() == 0
+}
+
+test "choosing the mode that is on changes nothing" {
+    let d = desk(.Render, 1280.0)
+    d.a.look_ahead(d.frame, d.w)
+    let (room, spent) = (d.a.store.prefetch_room(), d.a.prefetcher.spent())
+    assert room < patch.MAX_PREFETCH_QUEUE && spent > 0
+    d.a.act(.SetPrefetch { mode: .Render })
+    assert d.a.store.prefetch_room() == room && d.a.prefetcher.spent() == spent && d.a.chores.len() == 0
+}
+
+/// Links to pages in a pane, 4 high each, then one beside the window and one without a width.
+fn sheet(pages: Vec<patch.Page>, mut v: ui.View<patch_gui.Do>) needs { patch_gui.Targets } {
+    patch_gui.Targets.begin()
+    v.row("wide", ui.Box { w: .Fixed(2000.0), h: .Fixed(500.0) }) { mut v =>
+        v.scroll("page0", ui.Box { w: .Fixed(1280.0), h: .Fixed(500.0) }) { mut v =>
+            v.col("in", ui.Box {}) { mut v =>
+                for i in 0..pages.len() {
+                    v.rect("l$i", ui.Box { w: .Fixed(100.0), h: .Fixed(4.0) })
+                    patch_gui.on_link(mut v, .Page { page: pages[i].clone() })
+                }
+            }
+        }
+        v.rect("gap", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) })
+        v.rect("beside", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) })
+        patch_gui.on_link(mut v, .Page { page: .Releases { repo: repo(99), page: 1 } })
+        v.rect("flat", ui.Box { w: .Fixed(0.0), h: .Fixed(40.0) })
+        patch_gui.on_link(mut v, .Page { page: .Releases { repo: repo(98), page: 1 } })
+    }
+}
+
+/// The app with that in place of its page.
+fn sheet_desk(mode: patch_gui.PrefetchMode, pages: Vec<patch.Page>) -> Desk {
+    let d = desk(mode, 1280.0)
+    let notes = std.sync.Channel.new<patch_gui.Targets.Note>(0)
+    let from = home()
+    d.w = ui.Scene.open<patch_gui.Do>(512, 1280.0, 500.0)
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}) { _, mut v => provide { patch_gui.Targets.Noted(from, 0, notes) } { sheet(pages, mut v) } }
+    d.frame.read(notes)
+    std.sync.Channel.release(move notes)
+    d
+}
+
+test "a link beside the window or without a size isn't on screen" {
+    let d = sheet_desk(.Viewport, [code(1), code(2)])
+    assert d.frame.links.len() == 4
+    assert d.look(0) == [code(1), code(2)]
+    // They are drawn all the same.
+    let d = sheet_desk(.Render, [code(1)])
+    assert d.look(0) == [code(1), patch.Page.Releases { repo: repo(99), page: 1 }, .Releases { repo: repo(98), page: 1 }]
+}
+
+test "runs are worth more of a visit's requests than other pages" {
+    let runs: Vec<patch.Page> = [.Run { repo: repo(1), id: n, job: 0 } for n in 1..11]
+    for mode in [patch_gui.PrefetchMode.Viewport, .Render] {
+        let d = sheet_desk(mode, runs)
+        // One for the repository and 7 for each run: a fifth would be too many.
+        let sent = d.drain()
+        assert sent.contains("repo a/r1") && sent.contains("run a/r1 4") && !sent.contains("run a/r1 5")
+        assert d.a.prefetcher.spent() <= patch_gui.MAX_BULK_COST && d.a.prefetcher.waiting.len() == 0
+        for _ in 0..3 { assert d.send(40).len() == 0 }
+    }
+    // Pointing at one is worth it whatever went out before.
+    let d = sheet_desk(.Hover, runs)
+    for n in 1..11 {
+        d.tab_to(.Run { repo: repo(1), id: n, job: 0 })
+        assert d.send(0).len() == 0
+        let sent = d.send(patch_gui.HOVER_INTENT_MS)
+        assert sent.contains("run a/r1 $n")
+        for key in sent { d.a.land(patch.Landed { key: key.clone(), result: .Ok(repos(0)) }) }
+    }
+}
+
+test "pages that wait are each there once, are few, and go when they are scrolled past" {
+    let threads: Vec<patch.Page> = [.Thread { repo: repo(1), number: n / 2, tab: .Talk } for n in 2..202]
+    // Two links to each thread, and more of them on screen than can wait.
+    for mode in [patch_gui.PrefetchMode.Viewport, .Render] {
+        let d = sheet_desk(mode, threads)
+        d.a.store.prefetch([.Thread { repo: repo(50), number: n } for n in 0..patch.MAX_PREFETCH_QUEUE], d.a.now_ms)
+        let most = if mode == .Viewport { patch_gui.MAX_PREFETCH_WAIT } else { patch_gui.MAX_RENDER_PREFETCH_PAGES }
+        for _ in 0..3 {
+            d.a.look_ahead(d.frame, d.w)
+            assert d.a.prefetcher.waiting == [.Thread { repo: repo(1), number: n, tab: .Talk } for n in 1..(most + 1)]
+        }
+    }
+    // With the queue full, the first rows are still waiting when the page moves on.
+    let d = desk(.Viewport, 1280.0)
+    d.a.store.prefetch([.Thread { repo: repo(50), number: n } for n in 0..patch.MAX_PREFETCH_QUEUE], d.a.now_ms)
+    d.a.look_ahead(d.frame, d.w)
+    let first = d.on_screen()
+    assert d.a.prefetcher.waiting == first
+    d.show()
+    d.a.look_ahead(d.frame, d.w)
+    assert d.a.prefetcher.waiting == first
+    d.scroll(1200.0)
+    d.show()
+    d.a.look_ahead(d.frame, d.w)
+    assert d.a.prefetcher.waiting.len() == 0
+    d.a.now_ms += patch_gui.SCROLL_SETTLE_MS
+    d.a.look_ahead(d.frame, d.w)
+    let next = d.on_screen()
+    assert d.a.prefetcher.waiting == next && !next.contains(first[0])
+    let sent = d.drain()
+    assert sent.contains("dir ${repo_slug(next[0])} :") && !sent.contains("dir a/r0 :")
+}
+
+fn repo_slug(p: patch.Page) -> str { if p.repo() is .Some(r) { r.slug() } else { "" } }
+
+test "pointed at faster than they load, the last links are kept" {
+    let pages = [code(n) for n in 0..40]
+    let d = sheet_desk(.Hover, pages)
+    d.a.store.prefetch([.Thread { repo: repo(50), number: n } for n in 0..patch.MAX_PREFETCH_QUEUE], d.a.now_ms)
+    d.a.store.flying += 1
+    for page in pages {
+        d.tab_to(page)
+        let _ = d.send(0)
+        let _ = d.send(patch_gui.HOVER_INTENT_MS)
+    }
+    assert d.a.prefetcher.waiting == pages.slice(40 - patch_gui.MAX_PREFETCH_WAIT, 40)
+}
+
+test "links under an open menu aren't on screen" {
+    let d = desk(.Viewport, 1280.0)
+    d.a.act(.Pop { menu: .App })
+    d.show()
+    for _ in 0..3 { assert d.look(200).len() == 0 && !d.a.prefetcher.is_counting() }
+    // Scrolled under it, it settles and then waits for the menu without counting.
+    d.scroll(600.0)
+    assert d.look(0).len() == 0 && d.a.prefetcher.is_counting()
+    assert d.look(patch_gui.SCROLL_SETTLE_MS).len() == 0 && !d.a.prefetcher.is_counting()
+    d.a.act(.Shut)
+    d.show()
+    assert d.look(0) == d.on_screen()
+}
+
+test "after a pause, what is still on screen is loaded, and what came through isn't again" {
+    for mode in [patch_gui.PrefetchMode.Viewport, .Render] {
+        let d = desk(mode, 1280.0)
+        assert d.send(0) == ["repo a/r0", "dir a/r0 :"]
+        d.a.land(patch.Landed { key: "repo a/r0", result: .Ok(repos(0)) })
+        d.a.land(patch.Landed { key: "dir a/r0 :", result: .Ok(repos(0)) })
+        assert d.send(0) == ["readme a/r0 :", "repo a/r1"]
+        d.a.land(patch.Landed { key: "readme a/r0 :", result: .Ok(repos(0)) })
+        d.a.land(patch.Landed { key: "repo a/r1", result: .Err(.RateLimited) })
+        for _ in 0..3 { assert d.send(1_000).len() == 0 && !d.a.prefetcher.is_counting() }
+        assert d.send(patch.PREFETCH_BACKOFF_MS - 3_000) == ["repo a/r1", "dir a/r1 :"]
+        assert d.a.prefetcher.spent() <= patch_gui.MAX_BULK_COST
+    }
+}
+
+test "a link that is pointed at through a pause is loaded after it" {
+    let d = desk(.Hover, 1280.0)
+    d.point(d.rect(code(1)))
+    assert d.send(0).len() == 0
+    assert d.send(patch_gui.HOVER_INTENT_MS) == ["repo a/r1", "dir a/r1 :"]
+    d.a.land(patch.Landed { key: "repo a/r1", result: .Err(.RateLimited) })
+    d.a.land(patch.Landed { key: "dir a/r1 :", result: .Err(.RateLimited) })
+    assert d.send(100).len() == 0
+    assert d.send(patch.PREFETCH_BACKOFF_MS) == ["repo a/r1", "dir a/r1 :"]
+
+    // One that is reached during the pause doesn't keep the window awake, and isn't lost.
+    let d = desk(.Hover, 1280.0)
+    d.a.store.note_global_error(.SignedOut, d.a.now_ms)
+    d.point(d.rect(code(2)))
+    for _ in 0..3 { assert d.send(200).len() == 0 && !d.a.prefetcher.is_counting() }
+    assert d.send(patch.PREFETCH_BACKOFF_MS).len() == 0 && d.a.prefetcher.is_counting()
+    assert d.send(patch_gui.HOVER_INTENT_MS) == ["repo a/r2", "dir a/r2 :"]
+}
+
+test "a limit that writing an issue runs into stops prefetching" {
+    for why in [patch.ApiError.RateLimited, .SignedOut, .NoCli] {
+        let a = patch_gui.App.new_at(.NewIssue { repo: repo(1) }, true, NOW, 1_000)
+        // Nobody waits for either answer any more.
+        a.report(patch_gui.Report { id: 77, outcome: .Drawn { result: .Err(why.clone()) } })
+        assert a.store.is_prefetch_paused(1_000) && !a.store.is_prefetch_paused(1_000 + patch.PREFETCH_BACKOFF_MS)
+        let a = patch_gui.App.new_at(.NewIssue { repo: repo(1) }, true, NOW, 1_000)
+        a.report(patch_gui.Report { id: 77, outcome: .Created { repo: repo(1), result: .Err(why.clone()) } })
+        assert a.store.is_prefetch_paused(1_000)
+    }
+    let a = patch_gui.App.new_at(.NewIssue { repo: repo(1) }, true, NOW, 1_000)
+    a.report(patch_gui.Report { id: 77, outcome: .Drawn { result: .Err(.Offline) } })
+    assert !a.store.is_prefetch_paused(1_000)
+}

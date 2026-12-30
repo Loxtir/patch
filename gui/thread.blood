@@ -1,7 +1,7 @@
 /// An issue or a pull request, opened.
 namespace patch_gui
 
-pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.ThreadTab, mut v: ui.View<Do>) needs { Pictures } {
+pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.ThreadTab, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let q = patch.Query.Thread { repo: repo.clone(), number }
     // A diff takes the whole width; everything else is read more easily in a column.
     let (full, align): (f32, ui.Align) = if tab == .Files { (a.w - 48.0, .Center) } else { (a.full(), .Start) }
@@ -45,7 +45,7 @@ pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.Threa
     }
 }
 
-priv fn thread_title(l: Look, room: f32, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures } {
+priv fn thread_title(l: Look, room: f32, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("title", ui.Box { gap: 16.0, align: .Start }) { mut v =>
         let font = ui.Font { line_height: 40.0, trim_line_height: false, ..bold(30.0) }
         let st = v.style(ui.Style { font, color: .Some(l.fg) })
@@ -71,7 +71,7 @@ priv fn thread_title(l: Look, room: f32, repo: patch.RepoId, t: patch.Thread, mu
 }
 
 /// A branch's name on blue: a button that copies `copy`, or without one a link to the branch.
-pub fn branch(mut v: ui.View<Do>, l: Look, key: str, name: str, repo: patch.RepoId, copy: str) needs { Pictures } {
+pub fn branch(mut v: ui.View<Do>, l: Look, key: str, name: str, repo: patch.RepoId, copy: str) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(l.accent_tint), radius: 6.0 })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
         let ink = v.style(ui.Style { font: mono(12.0), color: .Some(l.accent) })
@@ -80,7 +80,7 @@ pub fn branch(mut v: ui.View<Do>, l: Look, key: str, name: str, repo: patch.Repo
     if copy.is_empty() { on_link(mut v, .Page { page: .Code { repo: repo.clone(), rev: name.clone(), path: "" } }) } else { on_act(mut v, .Copy { text: copy.clone() }) }
 }
 
-priv fn thread_tabs(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, at: patch.ThreadTab, mut v: ui.View<Do>) needs { Pictures } {
+priv fn thread_tabs(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, at: patch.ThreadTab, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let checks: u64 = if a.store.look(.PullChecks { repo: repo.clone(), number: t.number }) is .Some(.Checks { checks: c }) { c.len() } else { 0 }
     v.col("tabs", ui.Box {}) { mut v =>
         v.row("b", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Start }) { mut v =>
@@ -98,11 +98,11 @@ priv fn thread_tabs(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: pat
 }
 
 /// The line that joins a thread's events.
-priv fn thread_line(mut v: ui.View<Do>, l: Look, key: str, h: f32) needs { Pictures } {
+priv fn thread_line(mut v: ui.View<Do>, l: Look, key: str, h: f32) needs { Pictures, Targets } {
     v.stack(key, ui.Box { h: .Fixed(h) }) { mut v => let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 71.0, y: 0.0, w: 2.0, h }, fill: l.soft }) }
 }
 
-priv fn timeline(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures } {
+priv fn timeline(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
     comment_box(a, l, "c0", t.opening, "commented", mut v)
     let last: u64 = 0
     a.store.each_event(repo, t.number) { i, e =>
@@ -126,7 +126,7 @@ priv fn timeline(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui
 }
 
 /// A round sign on the thread's line, and what happened beside it.
-priv fn event_row(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, ink: ui.Color, fill: ui.Color, h: f32, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+priv fn event_row(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, ink: ui.Color, fill: ui.Color, h: f32, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
     let g = v.open_row(key, ui.Box { h: .Fixed(h), gap: 12.0, align: .Start, pad: ui.Insets { left: 56.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } })
     defer v.end(move g)
     let st = v.style(ui.Style { bg: .Some(fill), radius: 16.0, border: .Some(l.canvas), border_w: 2.0 })
@@ -160,7 +160,7 @@ priv fn note_sign(l: Look, s: patch.Sign) -> (Icon, ui.Color, ui.Color) {
 }
 
 /// Someone's comment: their picture on the left, and the box.
-priv fn comment_box(a: App, l: Look, key: str, c: patch.Comment, verb: str, mut v: ui.View<Do>) needs { Pictures } {
+priv fn comment_box(a: App, l: Look, key: str, c: patch.Comment, verb: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("row-$key", ui.Box { gap: 16.0, align: .Start }) { mut v =>
         avatar(mut v, l, "p", c.by, 40.0)
         v.col("box", ui.Box { style: frame(mut v, l) }) { mut v =>
@@ -179,7 +179,7 @@ priv fn comment_box(a: App, l: Look, key: str, c: patch.Comment, verb: str, mut 
     }
 }
 
-priv fn reactions(l: Look, all: Vec<patch.Reaction>, mut v: ui.View<Do>) needs { Pictures } {
+priv fn reactions(l: Look, all: Vec<patch.Reaction>, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let st = v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 13.0 })
     v.row("reactions", ui.Box { gap: 6.0 }) { mut v =>
         for x in all {
@@ -191,7 +191,7 @@ priv fn reactions(l: Look, all: Vec<patch.Reaction>, mut v: ui.View<Do>) needs {
     }
 }
 
-priv fn review(a: App, l: Look, repo: patch.RepoId, number: u64, i: u64, id: u64, state: patch.ReviewState, c: patch.Comment, mut v: ui.View<Do>) needs { Pictures } {
+priv fn review(a: App, l: Look, repo: patch.RepoId, number: u64, i: u64, id: u64, state: patch.ReviewState, c: patch.Comment, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let white = rgb(0xFFFFFF)
     let gray = if l.dark { rgb(0x212830) } else { rgb(0xE6EAEF) }
     let (sign, ink, fill, words): (Icon, ui.Color, ui.Color, str) = match state {
@@ -223,7 +223,7 @@ priv fn review(a: App, l: Look, repo: patch.RepoId, number: u64, i: u64, id: u64
 }
 
 /// A conversation on the code, under the lines it is about.
-priv fn quoted_talk(a: App, l: Look, k: u64, t: patch.ReviewThread, mut v: ui.View<Do>) needs { Pictures } {
+priv fn quoted_talk(a: App, l: Look, k: u64, t: patch.ReviewThread, mut v: ui.View<Do>) needs { Pictures, Targets } {
     if !a.talk_open(k, t) {
         v.col("shut", ui.Box { style: frame(mut v, l) }) { mut v => talk_head(l, k, t, false, mut v) }
         return
@@ -259,7 +259,7 @@ priv fn quoted_talk(a: App, l: Look, k: u64, t: patch.ReviewThread, mut v: ui.Vi
     }
 }
 
-priv fn talk_head(l: Look, k: u64, t: patch.ReviewThread, open: bool, mut v: ui.View<Do>) needs { Pictures } {
+priv fn talk_head(l: Look, k: u64, t: patch.ReviewThread, open: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("head", ui.Box { h: .Fixed(38.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), hover_bg: .Some(l.hover) }) }) { mut v =>
         icon(mut v, if open { .ChevronDown } else { .ChevronRight }, 16.0, l.muted)
         line(mut v, "p", t.path, mono(12.0), l.fg, .Fill)
@@ -270,7 +270,7 @@ priv fn talk_head(l: Look, k: u64, t: patch.ReviewThread, open: bool, mut v: ui.
     on_act(mut v, .Flip { key: "talk/$k" })
 }
 
-priv fn commit_event(l: Look, repo: patch.RepoId, i: u64, c: patch.Commit, mut v: ui.View<Do>) needs { Pictures } {
+priv fn commit_event(l: Look, repo: patch.RepoId, i: u64, c: patch.Commit, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let to = patch.Page.Commit { repo: repo.clone(), sha: c.sha.clone() }
     v.row("n$i", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 64.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
         v.row("dot", ui.Box { w: .Fixed(16.0), h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { bg: .Some(l.canvas) }) }) { mut v => icon(mut v, .GitCommit, 16.0, l.muted) }
@@ -286,7 +286,7 @@ priv fn commit_event(l: Look, repo: patch.RepoId, i: u64, c: patch.Commit, mut v
 }
 
 /// How the checks stand and whether it can merge, at the end of an open pull request.
-priv fn merge_box(a: App, l: Look, repo: patch.RepoId, number: u64, state: patch.TicketState, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures } {
+priv fn merge_box(a: App, l: Look, repo: patch.RepoId, number: u64, state: patch.TicketState, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("merge", ui.Box { gap: 16.0, align: .Start }) { mut v =>
         let ok = p.check == .Passed || p.check == .None
         let fill = if state == .Draft { if l.dark { rgb(0x656C76) } else { rgb(0x59636E) } } else if p.check == .Failed { l.danger_fill } else if ok { l.success_fill } else { l.warn }
@@ -315,7 +315,7 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, number: u64, state: patch
     }
 }
 
-priv fn merge_row(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, ink: ui.Color, title: str, about: str) needs { Pictures } {
+priv fn merge_row(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, ink: ui.Color, title: str, about: str) needs { Pictures, Targets } {
     v.row(key, ui.Box { gap: 12.0, align: .Start, pad: ui.Insets.all(16.0) }) { mut v =>
         icon(mut v, sign, 20.0, ink)
         v.col("w", ui.Box { gap: 4.0 }) { mut v =>
@@ -326,7 +326,7 @@ priv fn merge_row(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, ink: ui.Col
 }
 
 /// Who, what and where, beside the conversation.
-priv fn thread_side(l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures } {
+priv fn thread_side(l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
     if t.pull is .Some(p) {
         side_part(mut v, l, "Reviewers", false) { mut v =>
             if p.reviewers.len() == 0 { say(mut v, "No reviews", regular(12.0), l.muted) }
@@ -379,13 +379,13 @@ priv fn thread_side(l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View
     }
 }
 
-priv fn person(mut v: ui.View<Do>, l: Look, who: patch.Actor) needs { Pictures } {
+priv fn person(mut v: ui.View<Do>, l: Look, who: patch.Actor) needs { Pictures, Targets } {
     avatar(mut v, l, "p", who, 20.0)
     link(mut v, "n", who.login, bold(12.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${who.login}" })
 }
 
 /// Labels, as many to a row as fit in `room`.
-pub fn chips(mut v: ui.View<Do>, l: Look, labels: Vec<patch.Label>, room: f32) needs { Pictures } {
+pub fn chips(mut v: ui.View<Do>, l: Look, labels: Vec<patch.Label>, room: f32) needs { Pictures, Targets } {
     let rows: Vec<Vec<u64>> = [[]]
     let used: f32 = 0.0
     for i in 0..labels.len() {
@@ -398,7 +398,7 @@ pub fn chips(mut v: ui.View<Do>, l: Look, labels: Vec<patch.Label>, room: f32) n
     for r in 0..rows.len() { v.row_ix(r, ui.Box { gap: 4.0 }) { mut v => for i in rows[r] { chip(mut v, l, labels[i].name, labels[i]) } } }
 }
 
-priv fn side_part(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+priv fn side_part(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
     if ruled { rule(mut v, "$name-r", l.soft) }
     let g = v.open_col(name, ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 16.0) })
     defer v.end(move g)
@@ -407,7 +407,7 @@ priv fn side_part(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, body: (mu
 }
 
 /// The Checks tab: every check, by what ran it.
-priv fn checks(a: App, l: Look, repo: patch.RepoId, number: u64, mut v: ui.View<Do>) needs { Pictures } {
+priv fn checks(a: App, l: Look, repo: patch.RepoId, number: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let q = patch.Query.PullChecks { repo: repo.clone(), number }
     let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 8); return }
     let .Checks { checks: list } = answer else { return }

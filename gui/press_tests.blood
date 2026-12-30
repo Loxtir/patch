@@ -10,7 +10,7 @@ fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
 struct Board { did: Vec<patch_gui.Do> = [], asked: u64 = 0, draws: u64 = 0 }
 
 fn board(s: Board, mut v: ui.View<patch_gui.Do>) {
-    provide { NoPictures } {
+    provide { NoPictures, patch_gui.NoTargets } {
         let l = patch_gui.Look.of(true, NOW)
         let plain = v.style(ui.Style {})
         v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -239,7 +239,7 @@ fn show(page: patch.Page, menu: patch_gui.Menu) -> ui.View<patch_gui.Do> {
     let a = at(page, menu)
     let v = ui.View.new<patch_gui.Do>(512, 1280.0, 3000.0)
     v.begin()
-    provide { NoPictures } { patch_gui.draw(a, mut v) }
+    provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) }
     v.finish_build()
     v
 }

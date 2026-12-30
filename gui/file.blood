@@ -1,7 +1,7 @@
 /// A folder below the root, and a file: both beside the folder tree.
 namespace patch_gui
 
-pub fn folder(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures } {
+pub fn folder(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     beside_tree(a, l, repo, rev, path, mut v) { mut v =>
         files_box(a, l, repo, rev, path, mut v)
         let has_readme = a.store.dir(repo, rev, path) is .Some(entries) && patch.readme_of(entries) is .Some(_)
@@ -16,7 +16,7 @@ pub fn folder(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: u
     }
 }
 
-pub fn file(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures } {
+pub fn file(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     beside_tree(a, l, repo, rev, path, mut v) { mut v =>
         let latest = patch.Query.Latest { repo: repo.clone(), rev: rev.clone(), path: path.clone(), names: [], part: 0 }
         if a.store.look(latest) is .Some(.Latest { newest, .. }) && newest is .Some(c) {
@@ -72,7 +72,7 @@ pub fn near(a: App, top: f32, total: u64) -> (u64, u64) {
     (if first > total { total } else { first }, if last > total { total } else { last })
 }
 
-priv fn code_lines(a: App, l: Look, lines: Vec<patch.CodeLine>, mut v: ui.View<Do>) needs { Pictures } {
+priv fn code_lines(a: App, l: Look, lines: Vec<patch.CodeLine>, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let .Some(rows) = a.rows.get_view("blob") else { return }
     let (from, to) = near(a, a.long_top, rows.total())
     let font = mono(12.0)
@@ -88,7 +88,7 @@ priv fn code_lines(a: App, l: Look, lines: Vec<patch.CodeLine>, mut v: ui.View<D
 }
 
 /// Paints one line of code, wrapped at `cols`.
-pub fn paint_code(mut v: ui.View<Do>, l: Look, s: str, tones: Vec<syntax.Span>, x: f32, y: f32, cols: u64, adv: f32) needs { Pictures } {
+pub fn paint_code(mut v: ui.View<Do>, l: Look, s: str, tones: Vec<syntax.Span>, x: f32, y: f32, cols: u64, adv: f32) needs { Pictures, Targets } {
     let font = mono(12.0)
     patch.each_run(s, tones, cols, { (col: u64, row: u64, part: str, tone: syntax.Tone) -> () =>
         let _ = v.paint_text(part, ui.PaintText {
@@ -98,7 +98,7 @@ pub fn paint_code(mut v: ui.View<Do>, l: Look, s: str, tones: Vec<syntax.Span>, 
 }
 
 /// The same in one colour.
-pub fn paint_plain(mut v: ui.View<Do>, s: str, x: f32, y: f32, cols: u64, adv: f32, ink: ui.Color) needs { Pictures } {
+pub fn paint_plain(mut v: ui.View<Do>, s: str, x: f32, y: f32, cols: u64, adv: f32, ink: ui.Color) needs { Pictures, Targets } {
     let font = mono(12.0)
     patch.each_run(s, [], cols, { (col: u64, row: u64, part: str, _t: syntax.Tone) -> () =>
         let _ = v.paint_text(part, ui.PaintText { at: ui.Rect { x: x + col.to_f32() * adv, y: y + row.to_f32() * ROW + 2.0, w: (patch.cells(part) + 2).to_f32() * adv, h: 18.0 }, color: ink, font })
@@ -106,7 +106,7 @@ pub fn paint_plain(mut v: ui.View<Do>, s: str, x: f32, y: f32, cols: u64, adv: f
 }
 
 /// The folder tree on the left, the path on top, and the rest from `body`.
-priv fn beside_tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures } {
+priv fn beside_tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
     let g = v.open_row("beside", ui.Box { gap: 16.0, align: .Start, pad: ui.Insets.xy(0.0, 16.0) })
     defer v.end(move g)
     if a.is_wide() { v.col("tree", ui.Box { w: .Fixed(TREE), gap: 12.0 }) { mut v => tree(a, l, repo, rev, path, mut v) } }
@@ -117,7 +117,7 @@ priv fn beside_tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mu
 }
 
 /// `patch / core / github.blood`, each part a link.
-priv fn crumbs(l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures } {
+priv fn crumbs(l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("crumbs", ui.Box { h: .Fixed(32.0), gap: 4.0, align: .Center }) { mut v =>
         link(mut v, "root", repo.name, bold(16.0), l.accent, l.accent, .Hug, .Page { page: .Code { repo: repo.clone(), rev: rev.clone(), path: "" } })
         let parts = path.split("/")
@@ -133,7 +133,7 @@ priv fn crumbs(l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<
     }
 }
 
-priv fn tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures } {
+priv fn tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("h", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
         icon(mut v, .SidebarCollapse, 16.0, l.muted)
         say(mut v, "Files", bold(16.0), l.fg)

@@ -1,7 +1,7 @@
 /// Actions: the runs of a repository, one run, and a job's log.
 namespace patch_gui
 
-pub fn actions(a: App, l: Look, repo: patch.RepoId, workflow: u64, page: u64, mut v: ui.View<Do>) needs { Pictures } {
+pub fn actions(a: App, l: Look, repo: patch.RepoId, workflow: u64, page: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("actions", ui.Box { w: .Fixed(a.full()), gap: 24.0, align: .Start, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         let flows = a.store.look(.Workflows { repo: repo.clone() })
         if a.is_wide() {
@@ -48,7 +48,7 @@ pub fn runs_link(repo: patch.RepoId, workflow: u64, path: str, page: u64) -> Lin
 }
 
 /// A row of a page's side list, which is a link. The chosen one is grey with a blue bar.
-priv fn side_item(mut v: ui.View<Do>, l: Look, key: str, sign: Option<(Icon, ui.Color)>, name: str, chosen: bool, move to: Link) needs { Pictures } {
+priv fn side_item(mut v: ui.View<Do>, l: Look, key: str, sign: Option<(Icon, ui.Color)>, name: str, chosen: bool, move to: Link) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(if chosen { l.hover } else { ui.Color.clear() }), hover_bg: .Some(l.hover), radius: 6.0 })
     v.row(key, ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, right: 8.0, top: 0.0, bottom: 0.0, specified: true }, style: st }) { mut v =>
         v.rect("bar", ui.Box { w: .Fixed(4.0), h: .Fixed(20.0), style: v.style(ui.Style { bg: .Some(if chosen { l.accent } else { ui.Color.clear() }), radius: 2.0 }) })
@@ -58,7 +58,7 @@ priv fn side_item(mut v: ui.View<Do>, l: Look, key: str, sign: Option<(Icon, ui.
     on_link(mut v, move to)
 }
 
-priv fn run_row(l: Look, repo: patch.RepoId, i: u64, r: patch.Run, wide: bool, mut v: ui.View<Do>) needs { Pictures } {
+priv fn run_row(l: Look, repo: patch.RepoId, i: u64, r: patch.Run, wide: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row_ix(i, ui.Box { h: .Fixed(68.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) }) }) { mut v =>
         let (sign, ink) = check_sign(l, r.check)
         v.col("s", ui.Box { w: .Fixed(16.0), h: .Fixed(42.0), pad: ui.Insets { left: 0.0, right: 0.0, top: 2.0, bottom: 0.0, specified: true } }) { mut v => icon(mut v, sign, 16.0, ink) }
@@ -86,7 +86,7 @@ priv fn run_row(l: Look, repo: patch.RepoId, i: u64, r: patch.Run, wide: bool, m
 }
 
 /// One run: its jobs on the left, and on the right its summary or one job's log.
-pub fn run_page(a: App, l: Look, repo: patch.RepoId, id: u64, job: u64, mut v: ui.View<Do>) needs { Pictures } {
+pub fn run_page(a: App, l: Look, repo: patch.RepoId, id: u64, job: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("run", ui.Box { w: .Fixed(a.full()), gap: 24.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         let q = patch.Query.Run { repo: repo.clone(), id }
         let .Some(d) = a.store.run(repo, id) else { waiting(a, l, mut v, q, 10); return }
@@ -122,7 +122,7 @@ pub fn run_page(a: App, l: Look, repo: patch.RepoId, id: u64, job: u64, mut v: u
     }
 }
 
-priv fn summary(a: App, l: Look, repo: patch.RepoId, d: patch.RunDetail, mut v: ui.View<Do>) needs { Pictures } {
+priv fn summary(a: App, l: Look, repo: patch.RepoId, d: patch.RunDetail, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let r = d.run
     v.row("facts", ui.Box { gap: 32.0, align: .Start, pad: ui.Insets.all(16.0), style: frame(mut v, l) }) { mut v =>
         v.col("how", ui.Box { gap: 8.0 }) { mut v =>
@@ -177,7 +177,7 @@ priv fn summary(a: App, l: Look, repo: patch.RepoId, d: patch.RunDetail, mut v: 
     }
 }
 
-priv fn run_fact(mut v: ui.View<Do>, l: Look, name: str, value: str) needs { Pictures } {
+priv fn run_fact(mut v: ui.View<Do>, l: Look, name: str, value: str) needs { Pictures, Targets } {
     v.col(name, ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
         say(mut v, name, regular(12.0), l.muted)
         say(mut v, value, bold(20.0), l.fg)
@@ -185,7 +185,7 @@ priv fn run_fact(mut v: ui.View<Do>, l: Look, name: str, value: str) needs { Pic
 }
 
 /// What the jobs reported: errors first, then warnings.
-priv fn annotations(a: App, l: Look, repo: patch.RepoId, d: patch.RunDetail, mut v: ui.View<Do>) needs { Pictures } {
+priv fn annotations(a: App, l: Look, repo: patch.RepoId, d: patch.RunDetail, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let bad: u64 = 0
     let warn: u64 = 0
     let all: Vec<patch.Annotation> = []
@@ -227,7 +227,7 @@ pub fn App.step_open(a: App, job: u64, s: patch.Step) -> bool { a.open.contains(
 priv const STEP: f32 = 36.0
 
 /// A job's steps, each folding out to its part of the log.
-priv fn job_log(a: App, l: Look, repo: patch.RepoId, j: patch.Job, mut v: ui.View<Do>) needs { Pictures } {
+priv fn job_log(a: App, l: Look, repo: patch.RepoId, j: patch.Job, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("box", ui.Box { style: frame(mut v, l) }) { mut v =>
         v.row("head", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
             v.col("t", ui.Box { gap: 4.0 }) { mut v =>
@@ -264,7 +264,7 @@ priv fn job_log(a: App, l: Look, repo: patch.RepoId, j: patch.Job, mut v: ui.Vie
     }
 }
 
-priv fn step_row(l: Look, job: u64, s: patch.Step, open: bool, has_lines: bool, mut v: ui.View<Do>) needs { Pictures } {
+priv fn step_row(l: Look, job: u64, s: patch.Step, open: bool, has_lines: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(if open { l.hover } else { ui.Color.clear() }), hover_bg: .Some(l.hover), radius: 6.0 })
     v.col("step${s.number}", ui.Box { h: .Fixed(STEP), justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
         v.row("b", ui.Box { h: .Fixed(34.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
@@ -278,7 +278,7 @@ priv fn step_row(l: Look, job: u64, s: patch.Step, open: bool, has_lines: bool, 
     }
 }
 
-priv fn log_lines(a: App, l: Look, key: str, lines: Vec<patch.LogLine>, rows: Rows, from: u64, to: u64, y: f32, tall: f32, mut v: ui.View<Do>) needs { Pictures } {
+priv fn log_lines(a: App, l: Look, key: str, lines: Vec<patch.LogLine>, rows: Rows, from: u64, to: u64, y: f32, tall: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let base = rows.tops[from].to_u64()
     let font = mono(12.0)
     let (first, last) = near(a, a.long_top + y, rows.total())

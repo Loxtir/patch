@@ -11,6 +11,10 @@
 ///   immediately while enqueuing at most one background refresh per visit epoch.
 /// - Transient retry: read failures where `ApiError.is_transient()` is true retry up to 3 times
 ///   with exponential backoff (1s, 2s, 4s) while the query remains active.
+///
+/// Prefetches (`prefetch`, `take_prefetch_jobs`) ask for what may be wanted next. They only go out
+/// while the active view waits for nothing, and nobody hears of them: not in `flying`, not when they
+/// fail. When the view turns out to want a question that is already out, it takes that one over.
 namespace patch
 
 /// How long an unused cached entry stays in memory before garbage collection (5 minutes).
@@ -21,6 +25,18 @@ pub const MAX_RETRIES: u64 = 3
 
 /// Initial retry backoff delay in milliseconds; doubles on each retry (1s, 2s, 4s).
 pub const RETRY_BASE_MS: u64 = 1_000
+
+/// How long a prefetch leaves an answer alone, whatever its `staleTime`.
+pub const PREFETCH_FRESH_MS: u64 = 30_000
+
+/// How long a prefetch leaves a question alone after it failed.
+pub const PREFETCH_FAIL_MS: u64 = 30_000
+
+/// How long all prefetching stops once GitHub, or the lack of a sign-in, turned one down.
+pub const PREFETCH_BACKOFF_MS: u64 = 60_000
+
+pub const MAX_PREFETCH_INFLIGHT: u64 = 2
+pub const MAX_PREFETCH_QUEUE: u64 = 24
 
 pub struct Store {
     priv answers: Map<str, Answer>
@@ -37,6 +53,17 @@ pub struct Store {
     priv turn: u64
     /// How many questions are currently out with workers.
     pub flying: u64
+    /// What to ask ahead of time, once nothing else is going on.
+    priv prefetch_queue: Vec<Query>
+    /// Keys of prefetches that are out. None of them is in `inflight` or `active`.
+    priv prefetch_inflight: Set<str>
+    /// Those among them whose answer will be out of date when it lands.
+    priv prefetch_stale: Set<str>
+    /// Until when a prefetch that failed isn't tried again.
+    priv prefetch_failed: Map<str, u64>
+    priv prefetch_paused_until_ms: u64
+    /// How many prefetches are out. `flying` doesn't count them.
+    pub prefetch_flying: u64
 }
 
 /// Metadata for a tracked query key.
@@ -74,14 +101,33 @@ pub fn Store.new() -> Store {
     Store {
         answers: Map.new(), errors: Map.new(), asked: Map.new(), active: Set.new(),
         inflight: Map.new(), retrying: Map.new(), jobs: [], turn: 0, flying: 0,
+        prefetch_queue: [], prefetch_inflight: Set.new(), prefetch_stale: Set.new(), prefetch_failed: Map.new(), prefetch_paused_until_ms: 0, prefetch_flying: 0,
     }
+}
+
+/// Sends a question out for the view, as `entry` describes it. A prefetch that is already out with it
+/// becomes the view's own, so it is never asked twice.
+priv fn Store.start(mut s: Store, key: str, move q: Query, entry: Asked) {
+    let is_out = s.prefetch_inflight.remove(key)
+    let stale = s.prefetch_stale.remove(key)
+    s.asked.insert(key.clone(), Asked { loading: true, stale, invalidated: false, unused_since: .None, ..entry })
+    s.inflight.insert(key.clone(), q.clone())
+    s.flying += 1
+    if is_out { s.prefetch_flying -= 1; return }
+    s.unqueue(key)
+    s.jobs.push(move q)
+}
+
+/// Takes a question off the prefetch queue.
+priv fn Store.unqueue(mut s: Store, key: str) {
+    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if q.key() != key]
 }
 
 /// Reconciles the store with the active view's wanted queries for `epoch` at monotonic `now_ms`.
 ///
 /// - Evicts expired unused entries before re-activating the new view's keys.
 /// - Records `unused_since = now_ms` (and cancels pending retries) for keys leaving the active view.
-/// - Deduplicates queries already in-flight or waiting on retry.
+/// - Deduplicates queries already in-flight or waiting on retry, and takes over prefetches that are out.
 /// - Serves strictly fresh cached answers (`now_ms < fetched_at_ms + q.stale_time_ms()`) without fetching.
 /// - Revalidates stale or missing queries at most once per `epoch`, keeping cached answers visible.
 pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
@@ -117,7 +163,8 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
             s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, ..base })
             continue
         }
-        if old is .Some(a) && !a.invalidated {
+        // A prefetch that is out is newer than anything cached, so there is nothing to compare.
+        if old is .Some(a) && !a.invalidated && !s.prefetch_inflight.contains(key) {
             let stale_ms = q.stale_time_ms()
             if s.answers.contains(key) && stale_ms > 0 && now_ms < a.fetched_at_ms + stale_ms {
                 s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, ..a })
@@ -130,10 +177,7 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
         }
         let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
         let _ = s.errors.remove(key)
-        s.asked.insert(key.clone(), Asked { loading: true, used: s.turn, stale: false, invalidated: false, fetched_at_ms, validated_epoch: epoch, unused_since: .None, retries: 0 })
-        s.inflight.insert(key, q.clone())
-        s.flying += 1
-        s.jobs.push(move q)
+        s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, validated_epoch: epoch })
     }
     s.make_room()
 }
@@ -156,10 +200,7 @@ pub fn Store.refresh(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64)
         }
         let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
         let _ = s.errors.remove(key)
-        s.asked.insert(key.clone(), Asked { loading: true, used: s.turn, stale: false, invalidated: false, fetched_at_ms, validated_epoch: epoch, unused_since: .None, retries: 0 })
-        s.inflight.insert(key, q.clone())
-        s.flying += 1
-        s.jobs.push(move q)
+        s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, validated_epoch: epoch })
     }
 }
 
@@ -175,20 +216,113 @@ pub fn Store.poll(mut s: Store, move q: Query, now_ms: u64) {
     let _ = s.active.insert(key.clone())
     let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
     let validated_epoch = if old is .Some(a) { a.validated_epoch } else { 0 }
-    s.asked.insert(key.clone(), Asked { loading: true, used: s.turn, stale: false, invalidated: false, fetched_at_ms, validated_epoch, unused_since: .None, retries: 0 })
-    s.inflight.insert(key, q.clone())
-    s.flying += 1
-    s.jobs.push(move q)
+    s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, validated_epoch })
 }
 
 /// The questions to hand to the workers.
 pub fn Store.take_jobs(mut s: Store) -> Vec<Query> { std.mem.take(mut s.jobs) }
 
-/// Files a completed worker response at monotonic `now_ms`.
+/// Queues what the person may want next. What is on its way, waiting, fresh enough, or failed a
+/// moment ago is left out, and so is whatever doesn't fit.
+pub fn Store.prefetch(mut s: Store, move qs: Vec<Query>, now_ms: u64) {
+    if s.is_prefetch_paused(now_ms) { return }
+    for q in move qs {
+        if s.prefetch_queue.len() >= MAX_PREFETCH_QUEUE { return }
+        let key = q.key()
+        if !s.may_prefetch(q, key, now_ms) || s.prefetch_queue.any({ x => x.key() == key }) { continue }
+        s.prefetch_queue.push(move q)
+    }
+}
+
+/// How many requests prefetching these would come to, without what `prefetch` leaves out.
+pub fn Store.prefetch_cost(s: Store, qs: Vec<Query>, now_ms: u64) -> u64 {
+    let cost: u64 = 0
+    for q in qs {
+        let key = q.key()
+        if s.may_prefetch(q, key, now_ms) && !s.prefetch_queue.any({ x => x.key() == key }) { cost += q.prefetch_cost() }
+    }
+    cost
+}
+
+/// How many more questions the prefetch queue takes.
+pub fn Store.prefetch_room(s: Store) -> u64 { MAX_PREFETCH_QUEUE - s.prefetch_queue.len() }
+
+/// Whether asking ahead of time would bring anything new.
+priv fn Store.may_prefetch(s: Store, q: Query, key: str, now_ms: u64) -> bool {
+    // Every job is in `inflight` from the moment it is queued.
+    if s.active.contains(key) || s.inflight.contains(key) || s.retrying.contains(key) || s.prefetch_inflight.contains(key) { return false }
+    if s.prefetch_failed.lookup(key) is .Some(until) && now_ms < until { return false }
+    let fresh_ms = std.num.max(q.stale_time_ms(), PREFETCH_FRESH_MS)
+    !(s.answers.contains(key) && s.asked.lookup(key) is .Some(a) && !a.invalidated && now_ms < a.fetched_at_ms + fresh_ms)
+}
+
+/// The prefetches to hand to their workers: none while the view waits for anything, a retry included.
+pub fn Store.take_prefetch_jobs(mut s: Store, now_ms: u64) -> Vec<Query> {
+    let out: Vec<Query> = []
+    if s.flying > 0 || s.jobs.len() > 0 || s.retrying.len() > 0 || s.is_prefetch_paused(now_ms) { return out }
+    let taken: u64 = 0
+    while s.prefetch_flying < MAX_PREFETCH_INFLIGHT && taken < s.prefetch_queue.len() {
+        let q = s.prefetch_queue[taken].clone()
+        taken += 1
+        let key = q.key()
+        // It may have been asked, or answered, since it was queued.
+        if !s.may_prefetch(q, key, now_ms) { continue }
+        let _ = s.prefetch_inflight.insert(key)
+        s.prefetch_flying += 1
+        out.push(move q)
+    }
+    if taken > 0 { s.prefetch_queue = s.prefetch_queue.slice(taken, s.prefetch_queue.len()) }
+    out
+}
+
+/// Forgets the prefetches that haven't gone out yet.
+pub fn Store.clear_prefetch_queue(mut s: Store) { s.prefetch_queue.clear() }
+
+/// Whether a question is only out as a prefetch, so that nothing on screen waits for it.
+pub fn Store.is_prefetching(s: Store, key: str) -> bool { s.prefetch_inflight.contains(key) }
+
+/// Files a prefetch that nobody took over. An answer waits in the cache like that of a page the
+/// person left, and a failure is only remembered to not repeat it at once.
+priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
+    let Landed { key, result } = move l
+    let _ = s.prefetch_inflight.remove(key)
+    s.prefetch_flying -= 1
+    let stale = s.prefetch_stale.remove(key)
+    match move result {
+        .Ok(answer) => {
+            if stale { return }
+            let _ = s.errors.remove(key)
+            let _ = s.prefetch_failed.remove(key)
+            s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, unused_since: .Some(now_ms) })
+            s.answers.insert(key, move answer)
+            s.make_room()
+        }
+        .Err(_) => {
+            s.prefetch_failed.insert(key, now_ms + PREFETCH_FAIL_MS)
+        }
+    }
+}
+
+/// Stops prefetching for a while when `why` would turn down every other request too. `land` does this
+/// itself; it is for requests that the store knows nothing of.
+pub fn Store.note_global_error(mut s: Store, why: ApiError, now_ms: u64) {
+    if !(why is .RateLimited | .SignedOut | .NoCli) { return }
+    s.prefetch_paused_until_ms = now_ms + PREFETCH_BACKOFF_MS
+    s.prefetch_queue.clear()
+}
+
+/// Whether prefetching has stopped for a while.
+pub fn Store.is_prefetch_paused(s: Store, now_ms: u64) -> bool { now_ms < s.prefetch_paused_until_ms }
+
+/// Files a completed worker response at monotonic `now_ms`. A prefetch comes here too: it is quiet
+/// unless the view took it over in the meantime.
 ///
 /// Transient errors for active, non-stale queries schedule an exponential backoff retry (1s, 2s, 4s)
 /// instead of exposing an error immediately; after `MAX_RETRIES` retries fail, the error is recorded.
 pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
+    // Also when nobody wants the answer any more.
+    if l.result is .Err(why) { s.note_global_error(why, now_ms) }
+    if s.prefetch_inflight.contains(l.key) { s.land_prefetch(move l, now_ms); return }
     let Landed { key, result } = move l
     let old = s.asked.lookup(key)
     if old is .Some(a) && a.loading && s.flying > 0 { s.flying -= 1 }
@@ -256,15 +390,13 @@ pub fn Store.tick(mut s: Store, now_ms: u64) {
         let .Some(p) = s.retrying.remove(key) else { continue }
         let base = s.asked.lookup(key) ?? Asked { loading: false, used: s.turn }
         if base.loading { continue }
-        s.asked.insert(key.clone(), Asked { loading: true, unused_since: .None, ..base })
-        s.inflight.insert(key.clone(), p.query.clone())
-        s.flying += 1
-        s.jobs.push(move p.query)
+        s.start(key, p.query.clone(), base)
     }
 }
 
 /// Evicts cached entries that have been unused by the active view for at least `GC_TIME_MS`.
 pub fn Store.sweep(mut s: Store, now_ms: u64) {
+    s.prefetch_failed.retain { _, until => now_ms < until }
     let expired: Vec<str> = []
     s.asked.for_each { key, a =>
         if !a.loading && !s.active.contains(key) && !s.retrying.contains(key) {
@@ -312,14 +444,17 @@ pub fn Store.next_gc_ms(s: Store) -> Option<u64> {
 /// After an issue was made in `repo`: its lists of issues are out of date, and so is its count of
 /// open ones. The next `sync` asks for them again. While active, the repository's old answer stays
 /// on screen until refreshed; inactive repository answers are removed so they cannot be orphaned.
+/// Prefetches of either are dropped, or their answers are once they land.
 pub fn Store.drop_issues(mut s: Store, repo: RepoId) {
     let slug = repo.slug()
     let about = Query.Repo { repo: repo.clone() }.key()
     let old: Vec<(str, Asked)> = []
     s.asked.for_each { key, a =>
-        let p = key.split(" ")
-        let is_list = p.len() > 2 && p[0].starts_with("tickets") && p[1] == slug && p[2] == "false"
-        if is_list || key == about { old.push((key.clone(), a)) }
+        if is_issue_list(key, slug) || key == about { old.push((key.clone(), a)) }
+    }
+    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if !is_issue_list(q.key(), slug) && q.key() != about]
+    for key in s.prefetch_inflight.items_view() {
+        if is_issue_list(key, slug) || key == about { let _ = s.prefetch_stale.insert(key.clone()) }
     }
     for o in old {
         let _ = s.retrying.remove(o.0)
@@ -339,6 +474,12 @@ pub fn Store.drop_issues(mut s: Store, repo: RepoId) {
         let _ = s.errors.remove(o.0)
         if o.1.loading { s.asked.insert(o.0.clone(), Asked { stale: true, ..o.1 }) } else { let _ = s.asked.remove(o.0) }
     }
+}
+
+/// Whether a key is that of a list of issues in the repository `slug`.
+priv fn is_issue_list(key: str, slug: str) -> bool {
+    let p = key.split(" ")
+    p.len() > 2 && p[0].starts_with("tickets") && p[1] == slug && p[2] == "false"
 }
 
 priv fn Store.make_room(mut s: Store) {
@@ -475,9 +616,11 @@ pub fn Store.each_file(s: Store, page: Page, f: FileDiff -> () from { f }) {
     }
 }
 
-/// Whether something on the page is still running, so its answer goes stale.
+/// Whether something on the page is still running, so its answer goes stale. An answer that the page
+/// doesn't show, like one that was prefetched for another tab, isn't followed.
 pub fn Store.is_live(s: Store, p: Page) -> bool {
     let .Some(q) = p.live() else { return false }
+    if !s.active.contains(q.key()) { return false }
     let .Some(answer) = s.look(q) else { return false }
     match answer {
         .Run { detail } => detail.run.check.is_live()

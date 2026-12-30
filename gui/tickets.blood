@@ -1,7 +1,7 @@
 /// The lists of issues and pull requests.
 namespace patch_gui
 
-pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, page: u64, mut v: ui.View<Do>) needs { Pictures } {
+pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, page: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("tickets", ui.Box { w: .Fixed(a.full()), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         v.row("find", ui.Box { gap: 8.0 }) { mut v =>
             search_field(mut v, l, "q", if pulls { "Search pull requests" } else { "Search issues" }, a.search_words, 0.0, .Search)
@@ -44,7 +44,7 @@ pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, pa
     }
 }
 
-priv fn state_link(mut v: ui.View<Do>, l: Look, word: str, n: str, on: bool, move to: Link) needs { Pictures } {
+priv fn state_link(mut v: ui.View<Do>, l: Look, word: str, n: str, on: bool, move to: Link) needs { Pictures, Targets } {
     v.row(word, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
         let font = if on { bold(14.0) } else { regular(14.0) }
         let st = v.style(ui.Style { font, color: .Some(if on { l.fg } else { l.muted }), hover_color: .Some(l.fg), inherit_hover: true })
@@ -54,7 +54,7 @@ priv fn state_link(mut v: ui.View<Do>, l: Look, word: str, n: str, on: bool, mov
     on_link(mut v, move to)
 }
 
-priv fn ticket_row(l: Look, repo: patch.RepoId, i: u64, t: patch.Ticket, mut v: ui.View<Do>) needs { Pictures } {
+priv fn ticket_row(l: Look, repo: patch.RepoId, i: u64, t: patch.Ticket, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let to = patch.Page.Thread { repo: repo.clone(), number: t.number, tab: .Talk }
     v.row_ix(i, ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.xy(16.0, 10.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) }) }) { mut v =>
         let (sign, ink) = ticket_sign(l, t.state, t.is_pull)
@@ -74,7 +74,7 @@ priv fn ticket_row(l: Look, repo: patch.RepoId, i: u64, t: patch.Ticket, mut v: 
 }
 
 /// The title and, after it, its labels: on the same line as far as they fit, then on more.
-priv fn title_line(l: Look, t: patch.Ticket, to: patch.Page, mut v: ui.View<Do>) needs { Pictures } {
+priv fn title_line(l: Look, t: patch.Ticket, to: patch.Page, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let font = ui.Font { line_height: 22.0, trim_line_height: false, ..bold(16.0) }
     let ink = v.style(ui.Style { font, color: .Some(l.fg), hover_color: .Some(l.accent) })
     let wide = v.measure_text(t.title, bold(16.0))

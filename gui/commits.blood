@@ -1,7 +1,7 @@
 /// The history, one commit, and the releases.
 namespace patch_gui
 
-pub fn commits(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, page: u64, mut v: ui.View<Do>) needs { Pictures } {
+pub fn commits(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, page: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("commits", ui.Box { w: .Fixed(a.full()), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         say(mut v, "Commits", bold(24.0), l.fg)
         rule(mut v, "r", l.border)
@@ -33,7 +33,7 @@ pub fn commits_link(a: App, repo: patch.RepoId, rev: str, path: str, page: u64) 
 }
 
 /// The two links under a list that goes on.
-pub fn pager(mut v: ui.View<Do>, l: Look, page: u64, more: bool, back: str, on: str, to: u64 -> Link from { to }) needs { Pictures } {
+pub fn pager(mut v: ui.View<Do>, l: Look, page: u64, more: bool, back: str, on: str, to: u64 -> Link from { to }) needs { Pictures, Targets } {
     if page <= 1 && !more { return }
     v.row("pager", ui.Box { gap: 8.0, justify: .Center, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
         if page > 1 { button(mut v, l, "back", .Some(.ChevronLeft), back, .None, .Ghost, .Link { to: to(page - 1) }) }
@@ -43,7 +43,7 @@ pub fn pager(mut v: ui.View<Do>, l: Look, page: u64, more: bool, back: str, on: 
 }
 
 /// Commits under the day they were made.
-pub fn commit_list(a: App, l: Look, repo: patch.RepoId, list: Vec<patch.Commit>, mut v: ui.View<Do>) needs { Pictures } {
+pub fn commit_list(a: App, l: Look, repo: patch.RepoId, list: Vec<patch.Commit>, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let i: u64 = 0
     while i < list.len() {
         let day = patch.full_day(list[i].at)
@@ -63,7 +63,7 @@ pub fn commit_list(a: App, l: Look, repo: patch.RepoId, list: Vec<patch.Commit>,
     }
 }
 
-priv fn commit_row(l: Look, repo: patch.RepoId, k: u64, c: patch.Commit, mut v: ui.View<Do>) needs { Pictures } {
+priv fn commit_row(l: Look, repo: patch.RepoId, k: u64, c: patch.Commit, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let to = patch.Page.Commit { repo: repo.clone(), sha: c.sha.clone() }
     v.row_ix(k, ui.Box { h: .Fixed(64.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { hover_bg: .Some(l.subtle), bg: .Some(ui.Color.clear()) }) }) { mut v =>
         v.col("t", ui.Box { gap: 4.0 }) { mut v =>
@@ -84,7 +84,7 @@ priv fn commit_row(l: Look, repo: patch.RepoId, k: u64, c: patch.Commit, mut v: 
     }
 }
 
-pub fn commit(a: App, l: Look, repo: patch.RepoId, sha: str, mut v: ui.View<Do>) needs { Pictures } {
+pub fn commit(a: App, l: Look, repo: patch.RepoId, sha: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("commit", ui.Box { w: .Fixed(a.full()), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         let q = patch.Query.Commit { repo: repo.clone(), sha: sha.clone() }
         let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 12); return }
@@ -120,7 +120,7 @@ pub fn commit(a: App, l: Look, repo: patch.RepoId, sha: str, mut v: ui.View<Do>)
 }
 
 /// `3 files changed`, and one column or two.
-pub fn changed_bar(a: App, l: Look, n: u64, added: u64, removed: u64, mut v: ui.View<Do>) needs { Pictures } {
+pub fn changed_bar(a: App, l: Look, n: u64, added: u64, removed: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("changed", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
         say(mut v, "${patch.plural(n, "file", "files")} changed", bold(14.0), l.fg)
         stat(l, added, removed, false, mut v)
@@ -130,7 +130,7 @@ pub fn changed_bar(a: App, l: Look, n: u64, added: u64, removed: u64, mut v: ui.
     }
 }
 
-pub fn releases(a: App, l: Look, repo: patch.RepoId, page: u64, mut v: ui.View<Do>) needs { Pictures } {
+pub fn releases(a: App, l: Look, repo: patch.RepoId, page: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("releases", ui.Box { w: .Fixed(a.full()), gap: 24.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         say(mut v, "Releases", bold(24.0), l.fg)
         let q = patch.Query.Releases { repo: repo.clone(), page }
@@ -143,7 +143,7 @@ pub fn releases(a: App, l: Look, repo: patch.RepoId, page: u64, mut v: ui.View<D
     }
 }
 
-priv fn release(a: App, l: Look, repo: patch.RepoId, i: u64, r: patch.Release, is_latest: bool, mut v: ui.View<Do>) needs { Pictures } {
+priv fn release(a: App, l: Look, repo: patch.RepoId, i: u64, r: patch.Release, is_latest: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row_ix(i, ui.Box { gap: 0.0, align: .Start }) { mut v =>
         if a.is_wide() {
             v.col("side", ui.Box { w: .Fixed(200.0), gap: 8.0, pad: ui.Insets { left: 0.0, right: 16.0, top: 16.0, bottom: 0.0, specified: true } }) { mut v => release_facts(l, repo, r, mut v) }
@@ -164,7 +164,7 @@ priv fn release(a: App, l: Look, repo: patch.RepoId, i: u64, r: patch.Release, i
     }
 }
 
-priv fn release_facts(l: Look, repo: patch.RepoId, r: patch.Release, mut v: ui.View<Do>) needs { Pictures } {
+priv fn release_facts(l: Look, repo: patch.RepoId, r: patch.Release, mut v: ui.View<Do>) needs { Pictures, Targets } {
     say(mut v, patch.when(r.at, l.now), regular(14.0), l.muted)
     v.row("by", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
         avatar(mut v, l, "p", r.author, 20.0)
@@ -177,7 +177,7 @@ priv fn release_facts(l: Look, repo: patch.RepoId, r: patch.Release, mut v: ui.V
 }
 
 /// The files of a release. A long list starts folded, as on GitHub.
-priv fn assets(a: App, l: Look, i: u64, list: Vec<patch.Asset>, mut v: ui.View<Do>) needs { Pictures } {
+priv fn assets(a: App, l: Look, i: u64, list: Vec<patch.Asset>, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let most: u64 = 10
     let all = list.len() <= most || a.open.contains("assets/$i")
     v.col("assets", ui.Box { gap: 12.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0, specified: true } }) { mut v =>

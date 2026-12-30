@@ -1,10 +1,10 @@
 /// Where the person is. Each page has the address it has on github.com, so links work both ways.
 namespace patch
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum ThreadTab { Talk, Commits, Checks, Files }
 
-@derive(Eq)
+@derive(Eq, Hash)
 pub enum Page {
     Home { search: str }
     /// A folder. `rev` empty means the default branch.
@@ -322,6 +322,44 @@ pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
                 if job == j.id && !j.check.is_live() && j.check != .Skipped { out.push(.Log { repo: repo.clone(), job }) }
             }
         }
+    }
+    out
+}
+
+/// What to ask ahead of time so that the page shows something at once: its main questions, and none
+/// of those that fan out. `.Me` is on every page already.
+pub fn Page.prefetch_wants(p: Page, _s: Store) -> Vec<Query> {
+    let out: Vec<Query> = []
+    if p.repo() is .Some(repo) { out.push(.Repo { repo }) }
+    match p {
+        .Home { search } => out.push(if search.is_empty() { Query.MyRepos } else { .FindRepos { text: search.clone() } })
+        .Code { repo, rev, path } => {
+            out.push(.Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
+            if path.is_empty() { out.push(.Readme { repo: repo.clone(), rev: rev.clone(), path: "" }) }
+        }
+        .File { repo, rev, path } => {
+            out.push(.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
+            if is_markdown(path) { out.push(.Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) }
+        }
+        .Commits { repo, rev, path, page } => out.push(.Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page })
+        .Commit { repo, sha } => out.push(.Commit { repo: repo.clone(), sha: sha.clone() })
+        .Releases { repo, page } => out.push(.Releases { repo: repo.clone(), page })
+        .Tickets { repo, pulls, search, page } => out.push(.Tickets { repo: repo.clone(), pulls, search: search.clone(), page })
+        .NewIssue { repo } => out.push(.IssueMeta { repo: repo.clone() })
+        .Thread { repo, number, tab } => {
+            out.push(.Thread { repo: repo.clone(), number })
+            match tab {
+                .Talk => {}
+                .Commits => out.push(.PullCommits { repo: repo.clone(), number })
+                .Checks => out.push(.PullChecks { repo: repo.clone(), number })
+                .Files => out.push(.PullFiles { repo: repo.clone(), number, page: 1 })
+            }
+        }
+        .Actions { repo, workflow, page } => {
+            out.push(.Workflows { repo: repo.clone() })
+            out.push(.Runs { repo: repo.clone(), workflow, page })
+        }
+        .Run { repo, id, .. } => out.push(.Run { repo: repo.clone(), id })
     }
     out
 }

@@ -40,6 +40,18 @@ scripts/build.sh 0.1.0 out                         # release builds, packed for 
 The desktop app follows the system's theme until another is chosen from the top bar. `--auto`, `--light` and `--dark`
 pick one for a single launch.
 
+Pages can load before you open them. The account's menu has the choice under Prefetch, and Patch remembers it:
+
+| Prefetch | What loads ahead of time |
+| --- | --- |
+| No prefetch | Nothing |
+| On hover / focus | A link the pointer or the keyboard rests on. This is the default |
+| On screen-view | Every link that is on screen, once scrolling stops |
+| On render | Every link on the page, up to 20 pages a visit |
+
+Prefetches wait until the open page has loaded, run two at a time, and stop for a minute when GitHub's request limit is
+used up. The last two choices make at most 30 requests a visit.
+
 ## Releases and updates
 
 [apps.yml](.github/workflows/apps.yml) checks and tests every push that touches the app. On `main` it also builds

@@ -54,7 +54,23 @@ priv fn kept_theme() -> ThemeMode needs { std.sys.Env, std.sys.Fs } {
     ThemeMode.parse(words ?? "")
 }
 
+/// Where the choice of what is loaded ahead of time is remembered.
+priv fn prefetch_file() -> str needs { std.sys.Env } { std.path.join(std.path.join(std.sys.config_dir() ?? std.sys.temp_dir(), "patch"), "prefetch") }
+
+priv fn kept_prefetch() -> PrefetchMode needs { std.sys.Env, std.sys.Fs } {
+    let words: Option<str> = try std.sys.Fs.read_text(prefetch_file())
+    PrefetchMode.parse(words ?? "")
+}
+
+/// Writes a choice where the next start finds it.
+priv fn keep(at: str, choice: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(at) ?? "")
+    let _ = try std.sys.write_text(at, choice)
+}
+
 priv const WORKERS: u64 = 6
+/// Pages that nobody opened yet have workers of their own, so they are never in the way of one that is.
+priv const PREFETCH_WORKERS: u64 = 2
 priv const PAINTERS: u64 = 6
 /// Errands have workers of their own, so that creating an issue never waits for a page to load.
 priv const RUNNERS: u64 = 2
@@ -84,6 +100,10 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
     defer std.sync.Channel.release(move jobs)
     let landed = std.sync.Channel.new<patch.Landed>(0)
     defer std.sync.Channel.release(move landed)
+    let ahead = std.sync.Channel.new<patch.Query>(0)
+    defer std.sync.Channel.release(move ahead)
+    let links = std.sync.Channel.new<Targets.Note>(0)
+    defer std.sync.Channel.release(move links)
     let wishes = std.sync.Channel.new<str>(0)
     defer std.sync.Channel.release(move wishes)
     let wanted = std.sync.Channel.new<str>(0)
@@ -116,16 +136,18 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
         for _ in 0..PAINTERS { let t = fork { paint_worker(avatars, wanted, art) }; tasks.push_linear(move t) }
         for _ in 0..RUNNERS { let t = fork { run_errands(errands, reports) }; tasks.push_linear(move t) }
         if flags.shot.is_empty() {
+            for _ in 0..PREFETCH_WORKERS { let t = fork { patch.work(ahead, landed) { => {} } }; tasks.push_linear(move t) }
             let t = fork { patch.keep_updated(site, ask_update, news) }
             tasks.push_linear(move t)
             let auto = flags.theme == .Auto
             let t = fork { provide { SystemTheme.Tools(config.clone()) } { watch_theme(system, auto, THEME_EVERY_S.to_u64() * 1_000_000_000, watch_themes, themes) } }
             tasks.push_linear(move t)
         }
-        status = window(flags.clone(), system ?? DARK_BY_DEFAULT, icons, jobs, landed, wishes, wanted, art, ask_update, news, errands, reports, themes, watch_themes)
+        status = window(flags.clone(), system ?? DARK_BY_DEFAULT, icons, kept_prefetch(), jobs, landed, ahead, links, wishes, wanted, art, ask_update, news, errands, reports, themes, watch_themes)
         // A cancelled task still waits for its `gh`, and nobody is waiting for the answer.
         std.os.exit(status)
         jobs.close()
+        ahead.close()
         wanted.close()
         ask_update.close()
         errands.close()
@@ -152,11 +174,15 @@ pub fn window_spec(macos: bool, w: f32, h: f32, dark: bool) -> ui.app.WindowSpec
 }
 
 /// The window's own thread: draw, take what has arrived, ask for what is missing.
-priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.Channel<patch.Query>, landed: std.sync.Channel<patch.Landed>, wishes: std.sync.Channel<str>,
+priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: PrefetchMode, jobs: std.sync.Channel<patch.Query>, landed: std.sync.Channel<patch.Landed>,
+    ahead: std.sync.Channel<patch.Query>, links: std.sync.Channel<Targets.Note>, wishes: std.sync.Channel<str>,
     wanted: std.sync.Channel<str>, art: std.sync.Channel<Art>, ask_update: std.sync.Channel<()>, news: std.sync.Channel<patch.UpdateStatus>,
     errands: std.sync.Channel<Errand>, reports: std.sync.Channel<Report>, themes: std.sync.Channel<bool>, watch_themes: std.sync.Channel<bool>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let a = App.new_at(flags.page.clone(), system_dark, now(), now_ms())
     a.wear(flags.theme)
+    a.prefetch_mode = prefetch
+    // A picture of a page asks for that page and nothing else.
+    let ahead_of_time = flags.shot.is_empty()
     a.w = flags.w
     a.h = flags.h
     a.split = flags.split
@@ -166,6 +192,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.
     let r = ui.app.Runner.open<ui.app.Main, Do>()
     defer r.close()
     r.font(ICONS, icons)
+    let frame = Targets.Frame {}
     let asked: Set<str> = Set.new()
     let visit = a.visit
     let named = false
@@ -181,8 +208,9 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.
                 // Linux names the app after the window's first title.
                 sh.window_with(ui.app.MAIN, if named { s.title() } else { "Patch GUI" }, window_spec(std.os.macos(), flags.w, flags.h, s.dark))
                 sh.on_change { info => .Window { w: info.w, h: info.h, focused: info.focused } }
-                // Answers come from other threads, and retries wait on monotonic backoff.
-                if s.store.flying > 0 || s.store.next_retry_ms() is .Some(_) || s.running > 0 || painting > 0 || s.update.is_busy() || !flags.shot.is_empty() {
+                // Answers come from other threads, retries wait on monotonic backoff, and a pointer that
+                // rests on a link sends nothing by itself.
+                if s.store.flying > 0 || s.store.prefetch_flying > 0 || s.prefetcher.is_counting() || s.store.next_retry_ms() is .Some(_) || s.running > 0 || painting > 0 || s.update.is_busy() || !flags.shot.is_empty() {
                     sh.every("net", std.time.millis(40), .Tick)
                 }
                 // Evict inactive cached entries after gcTime without spinning when nothing awaits GC.
@@ -193,7 +221,10 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.
                 if s.theme_mode == .Auto && flags.shot.is_empty() { sh.every("theme", std.time.seconds(THEME_EVERY_S), .Tick) }
                 if s.is_live() { sh.every("live", std.time.seconds(5), .Poll) }
             },
-            { _, s, mut v => provide { Pictures.Loaded(s.pictures, wishes) } { draw(s, mut v) } },
+            { _, s, mut v =>
+                if s.prefetch_mode == .None || !ahead_of_time { provide { Pictures.Loaded(s.pictures, wishes), NoTargets } { draw(s, mut v) } }
+                else { provide { Pictures.Loaded(s.pictures, wishes), Targets.Noted(s.page, s.visit, links) } { draw(s, mut v) } }
+            },
             { mut s, move act, mut c => s.now = now(); s.now_ms = now_ms(); s.step(move act, mut c) })
         point(mut r)
         a.now = now()
@@ -206,7 +237,10 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.
             a.act(.SystemTheme { dark })
             if a.dark != was { changed = true }
         }
-        while move (landed.try_recv()) is .Ok(x) { a.land(move x); changed = true }
+        while move (landed.try_recv()) is .Ok(x) {
+            if !a.store.is_prefetching(x.key) { changed = true }
+            a.land(move x)
+        }
         while move (reports.try_recv()) is .Ok(x) { a.report(move x); changed = true }
         let before_tick = a.store.flying
         a.store.tick(a.now_ms)
@@ -247,10 +281,9 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.
                 .Browse { url } => patch.browse(url)
                 .KeepTheme { mode } => {
                     let _ = watch_themes.try_send(mode == .Auto)
-                    let at = theme_file()
-                    let _ = try std.sys.Fs.make_dir_all(std.path.parent(at) ?? "")
-                    let _ = try std.sys.write_text(at, mode.name())
+                    keep(theme_file(), mode.name())
                 }
+                .KeepPrefetch { mode } => keep(prefetch_file(), mode.name())
                 .CheckUpdate => { let _ = ask_update.try_send(()) }
                 // A second click may be waiting too, and one new copy is enough.
                 .Restart => if going {
@@ -261,6 +294,12 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, jobs: std.sync.
         }
         if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to(mut r, a.visit, flags.down); flags.down = 0.0; changed = true }
         if measure(mut r, mut a) { changed = true }
+        // Last, when it is known how far the page is scrolled and what it still waits for.
+        if ahead_of_time {
+            frame.read(links)
+            look_ahead(mut r, mut a, frame)
+            for q in move a.store.take_prefetch_jobs(a.now_ms) { let _ = ahead.try_send(move q) }
+        }
         let now_at = caret_in(mut r, a)
         if now_at != caret {
             caret = now_at
@@ -290,6 +329,15 @@ priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, y: f32) {
         let by = std.num.min(y, most) - lw.session.scene.eph.scroll_of(id)
         if lw.session.scene.eph.scroll_by(id, by, most, now_ns) { lw.session.scene.scroll_moved = true }
         lw.session.scene.invalidate()
+        r.restore_slot(ix, move lw)
+    }
+}
+
+/// Lets the app choose what to load ahead of time from what the window shows.
+priv fn look_ahead(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, frame: Targets.Frame) {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    if move (r.take_slot(ix)) is .Some(lw) {
+        a.look_ahead(frame, lw.session.scene)
         r.restore_slot(ix, move lw)
     }
 }
