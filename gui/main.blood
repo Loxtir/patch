@@ -273,7 +273,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         // Opened ahead of the first frame, so that already that one is zoomed.
         r.sh.window_with(ui.app.MAIN, FIRST_TITLE, window_spec(std.os.macos(), flags.w, flags.h, a.dark, zoom.applied))
         r.reconcile_windows()
-        zoom.watch(mut r)
+        zoom.settle(mut r, mut a)
         let _ = zoom.apply(mut r, mut a, mut ruler)
     }
     let going = true
@@ -310,7 +310,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         let changed = !named
         named = true
         // Before anything is measured below.
-        zoom.watch(mut r)
+        zoom.watch(mut r, a.now_ms)
         if zoom.apply(mut r, mut a, mut ruler) { changed = true; caret = .None }
         while move (news.try_recv()) is .Ok(u) { a.hear(move u); changed = true }
         while move (themes.try_recv()) is .Ok(dark) {

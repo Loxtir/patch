@@ -182,7 +182,7 @@ test "the account's button opens a menu that stays in the window" {
                 d.show()
                 let box = d.find(["me", "app_menu"]) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
                 for name in ["check", "restart", "status"] {
-                    if d.find(["me", "app_menu", name.clone()]) is .Some(r) { assert r.x >= box.x + 12.0 && r.x + r.w <= box.x + box.w - 12.0 }
+                    if d.find(["me", "app_menu", "in", name.clone()]) is .Some(r) { assert r.x >= box.x + 12.0 && r.x + r.w <= box.x + box.w - 12.0 }
                 }
             }
         }
@@ -192,18 +192,18 @@ test "the account's button opens a menu that stays in the window" {
 test "checking for updates says so at once and can't be asked for twice" {
     let d = desk(dashboard(), 1280.0)
     assert d.click(["me"]) && d.says("Check for updates") && !d.says("Checking for updates…")
-    assert d.click(["me", "app_menu", "check"]) && d.says("Checking for updates…") && !d.says("Check for updates")
+    assert d.click(["me", "app_menu", "in", "check"]) && d.says("Checking for updates…") && !d.says("Check for updates")
     assert d.bar.app.update == .Checking { manual: true }
     assert d.bar.app.chores.len() == 1 && d.bar.app.chores[0] is .CheckUpdate
-    assert d.find(["me", "app_menu", "check"]) is .None && d.find(["me", "app_menu", "status"]) is .Some(_) && d.find(["update"]) is .Some(_)
-    assert d.click(["me", "app_menu", "status"])
+    assert d.find(["me", "app_menu", "in", "check"]) is .None && d.find(["me", "app_menu", "in", "status"]) is .Some(_) && d.find(["update"]) is .Some(_)
+    assert d.click(["me", "app_menu", "in", "status"])
     d.bar.app.act(.CheckUpdate)
     assert d.bar.app.chores.len() == 1
     // The answer brings the button back.
     d.bar.app.now = 5
     d.bar.app.hear(.UpToDate { latest: "0.1.2" })
     d.show()
-    assert d.bar.app.update_checked == 5 && d.find(["me", "app_menu", "check"]) is .Some(_) && d.find(["update"]) is .None
+    assert d.bar.app.update_checked == 5 && d.find(["me", "app_menu", "in", "check"]) is .Some(_) && d.find(["update"]) is .None
 }
 
 test "a version that is ready restarts from the bar and from the menu" {
@@ -215,7 +215,7 @@ test "a version that is ready restarts from the bar and from the menu" {
     assert d.find(["me", "open", "news"]) is .Some(_)
     assert d.says("Restart to use 0.1.99")
     assert d.click(["update"]) && d.bar.app.chores.len() == 1 && d.bar.app.chores[0] is .Restart
-    assert d.click(["me"]) && d.click(["me", "app_menu", "restart"])
+    assert d.click(["me"]) && d.click(["me", "app_menu", "in", "restart"])
     assert d.bar.app.chores.len() == 2 && d.bar.app.chores[1] is .Restart
 }
 
@@ -248,28 +248,28 @@ test "the menu zooms, and stays open for more" {
     for w in [patch_gui.MIN_W, 1280.0] {
         let d = desk(dashboard(), w)
         assert d.click(["me"]) && d.says("Zoom") && d.says("100%")
-        let at = d.find(["me", "app_menu", "zoom", "Zoom in"])
+        let at = d.find(["me", "app_menu", "in", "zoom", "Zoom in"])
         for want in ["110%", "125%", "140%", "150%", "160%"] {
-            assert d.click(["me", "app_menu", "zoom", "Zoom in"]) && d.bar.app.scale.label() == want && d.says(want) && d.bar.app.menu == .App
+            assert d.click(["me", "app_menu", "in", "zoom", "Zoom in"]) && d.bar.app.scale.label() == want && d.says(want) && d.bar.app.menu == .App
             // The buttons don't move away from the pointer.
-            assert d.find(["me", "app_menu", "zoom", "Zoom in"]) == at
+            assert d.find(["me", "app_menu", "in", "zoom", "Zoom in"]) == at
         }
-        assert d.find(["me", "app_menu", "zoom"]) is .Some(r) && r.h == 28.0
+        assert d.find(["me", "app_menu", "in", "zoom"]) is .Some(r) && r.h == 28.0
         assert d.bar.app.chores.len() == 5 && d.bar.app.chores[4] is .KeepScale { scale } && scale.pct == 160
         // Its middle does nothing any more, and neither does a click there close the menu.
-        assert d.click(["me", "app_menu", "zoom", "Zoom in"]) && d.bar.app.scale.pct == 160 && d.bar.app.menu == .App && d.bar.app.chores.len() == 5
-        assert d.click(["me", "app_menu", "zoom", "reset"]) && d.bar.app.scale.is_default() && d.says("100%") && d.bar.app.menu == .App
+        assert d.click(["me", "app_menu", "in", "zoom", "Zoom in"]) && d.bar.app.scale.pct == 160 && d.bar.app.menu == .App && d.bar.app.chores.len() == 5
+        assert d.click(["me", "app_menu", "in", "zoom", "reset"]) && d.bar.app.scale.is_default() && d.says("100%") && d.bar.app.menu == .App
         assert d.bar.app.chores.len() == 6
         // At 100% there is nothing to reset.
-        assert d.click(["me", "app_menu", "zoom", "reset"]) && d.bar.app.menu == .App && d.bar.app.chores.len() == 6
-        for want in ["90%", "85%", "75%"] { assert d.click(["me", "app_menu", "zoom", "Zoom out"]) && d.says(want) && d.bar.app.menu == .App }
-        assert d.click(["me", "app_menu", "zoom", "Zoom out"]) && d.bar.app.scale.pct == 75 && d.bar.app.menu == .App && d.bar.app.chores.len() == 9
+        assert d.click(["me", "app_menu", "in", "zoom", "reset"]) && d.bar.app.menu == .App && d.bar.app.chores.len() == 6
+        for want in ["90%", "85%", "75%"] { assert d.click(["me", "app_menu", "in", "zoom", "Zoom out"]) && d.says(want) && d.bar.app.menu == .App }
+        assert d.click(["me", "app_menu", "in", "zoom", "Zoom out"]) && d.bar.app.scale.pct == 75 && d.bar.app.menu == .App && d.bar.app.chores.len() == 9
     }
 }
 
 /// Whether something in the menu can be pressed.
 fn Desk.is_on(d: Desk, name: str) -> bool {
-    let id = ui.key("root").child("top").child("me").child("app_menu").child("zoom").child(name)
+    let id = ui.key("root").child("top").child("me").child("app_menu").child("in").child("zoom").child(name)
     let .Some(node) = d.scene.slab.v.decl.find(id) else { return false }
     d.scene.slab.v.decl.msg[node.to_u64()] is .Some(_)
 }

@@ -185,3 +185,16 @@ test "a long branch name is cut between letters" {
     assert patch_gui.cut_short("fifteen-letters", 14) == "fifteen-lette…"
     assert patch_gui.cut_short("éééé", 3) == "éé…"
 }
+
+test "a section of the README is where the narrow front page puts it" {
+    let cols = inner().child("front").child("cols")
+    let (narrow, wide) = (on_front(639.0, "main"), on_front(640.0, "main"))
+    let .Some(low) = show(narrow).rect_of(cols) else { assert false; return }
+    let .Some(high) = show(wide).rect_of(cols) else { assert false; return }
+    // As much further down as the row that only the narrow one has.
+    assert low.y - high.y == patch_gui.TALLIES_H && narrow.doc_top() - wide.doc_top() == patch_gui.TALLIES_H
+    // A folder's page has no such row.
+    narrow.page = .Code { repo: repo(), rev: "", path: "src" }
+    wide.page = narrow.page.clone()
+    assert narrow.doc_top() == wide.doc_top()
+}

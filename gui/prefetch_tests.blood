@@ -405,7 +405,7 @@ test "an answer nobody waits for changes nothing on screen" {
     }
 }
 
-fn row_id(mode: patch_gui.PrefetchMode) -> ui.Id { ui.key("root").child("top").child("me").child("app_menu").child("prefetch").child(mode.name()) }
+fn row_id(mode: patch_gui.PrefetchMode) -> ui.Id { ui.key("root").child("top").child("me").child("app_menu").child("in").child("prefetch").child(mode.name()) }
 
 /// The modes whose row says it is on, to someone who can't see the tick.
 fn Desk.checked(d: Desk) -> Vec<patch_gui.PrefetchMode> {

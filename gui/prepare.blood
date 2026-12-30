@@ -236,7 +236,9 @@ pub fn App.doc_top(a: App) -> f32 {
     match a.page {
         .Code { repo, rev, path } => {
             let n = if a.store.dir(repo, rev, path) is .Some(d) { d.len() } else { 0 }
-            250.0 + n.to_f32() * 41.0
+            // `front` gives the tallies a row of their own.
+            let tallies = if path.is_empty() && a.is_narrow() { TALLIES_H } else { 0.0 }
+            250.0 + tallies + n.to_f32() * 41.0
         }
         _ => 190.0
     }

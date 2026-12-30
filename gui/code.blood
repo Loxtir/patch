@@ -38,8 +38,11 @@ priv fn title_row(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) nee
         v.space()
         if !a.is_narrow() { tallies(a, l, info, mut v) }
     }
-    if a.is_narrow() { v.row("tallies", ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Start }) { mut v => tallies(a, l, info, mut v) } }
+    if a.is_narrow() { v.row("tallies", ui.Box { h: .Fixed(TALLIES_H), gap: 8.0, align: .Start }) { mut v => tallies(a, l, info, mut v) } }
 }
+
+/// The height of the row they have to themselves in a narrow window.
+pub const TALLIES_H: f32 = 44.0
 
 /// These change things on GitHub, so for now they open there.
 priv fn tallies(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) needs { Pictures, Targets } {

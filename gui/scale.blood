@@ -91,16 +91,27 @@ pub fn zoom_logical_size(phys: [f32; 2], scale: f32, fine: bool) -> [f32; 2] {
     [w, h]
 }
 
+/// How long the answer to a zoom may take. After that, whatever the window reports is news.
+pub const ECHO_MS: u64 = 1000
+
 /// What the last zoom made of the window's size.
 @derive(Copy)
 pub struct ZoomResize {
     /// The size it asked for, and what that takes of the screen.
     pub want: [f32; 2]
     pub phys: [f32; 2]
-    /// The size just before. X11 can report it once more, at the new scale, on the way to `want`.
+    /// The size just before.
     pub before: [f32; 2]
-    /// The window hasn't answered yet, and may round differently.
-    pub fresh: bool = true
+    /// Until then the window may still answer, on Linux: X11 can round differently, and can report
+    /// `before` once more, at the new scale, on the way to `want`. Zero when no such answer is due.
+    /// Windows says nothing about a size it was asked for, macOS gives it exactly, and Wayland may do
+    /// either, so nothing here waits for an answer.
+    pub until_ms: u64
+}
+
+/// A zoom at `now_ms`. `linux` is whether the window may answer in Linux's ways.
+pub fn ZoomResize.new(want: [f32; 2], phys: [f32; 2], before: [f32; 2], linux: bool, now_ms: u64) -> ZoomResize {
+    ZoomResize { want, phys, before, until_ms: if linux { now_ms + ECHO_MS } else { 0 } }
 }
 
 priv fn is_near(a: [f32; 2], b: [f32; 2], slack: f32) -> bool { std.f32.abs(a[0] - b[0]) <= slack && std.f32.abs(a[1] - b[1]) <= slack }
@@ -108,15 +119,16 @@ priv fn is_near(a: [f32; 2], b: [f32; 2], slack: f32) -> bool { std.f32.abs(a[0]
 /// Learns from the window's size `vp`, in its own points, what it takes of the screen. The size that a
 /// zoom asked for is no news: it stands for what the window took before, without the rounding, so
 /// zooming back and forth never moves the window's edges. False when a person resized it.
-pub fn update_phys_size(mut phys: [f32; 2], mut zoomed: Option<ZoomResize>, vp: [f32; 2], scale: f32) -> bool {
+pub fn update_phys_size(mut phys: [f32; 2], mut zoomed: Option<ZoomResize>, vp: [f32; 2], scale: f32, now_ms: u64) -> bool {
     if zoomed is .Some(z) {
-        if is_near(vp, z.want, if z.fresh { 1.5 } else { 0.25 }) {
+        let is_due = now_ms < z.until_ms
+        if is_near(vp, z.want, if is_due { 1.5 } else { 0.25 }) {
             phys = z.phys
-            zoomed = .Some(ZoomResize { fresh: false, ..z })
+            zoomed = .Some(ZoomResize { until_ms: 0, ..z })
             return true
         }
-        if z.fresh && vp == z.before { return true }
-        zoomed = .Some(ZoomResize { fresh: false, ..z })
+        if is_due && vp == z.before { return true }
+        zoomed = .Some(ZoomResize { until_ms: 0, ..z })
     }
     let s = if scale > 0.0 { scale } else { 1.0 }
     phys = [vp[0] * s, vp[1] * s]
