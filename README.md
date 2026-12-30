@@ -55,13 +55,17 @@ used up. The last two choices make at most 30 requests a visit.
 ## Releases and updates
 
 [apps.yml](.github/workflows/apps.yml) checks and tests every push that touches the app. On `main` it also builds
-it for macOS, Windows and Linux, tries the installers on each, makes a GitHub release and puts the website up with
-it. The version is `0.1.<run number>`. Installed copies look for a new version when they start and every six hours,
-install it, and have it the next time they open. The account's menu checks on demand and restarts into a version that
-is ready.
+it for macOS, Windows and Linux, tries the installers on each, creates a GitHub release (`v0.1.<run number>`),
+publishes the builds to [release.smr.gg](https://release.smr.gg) on the `stable` channel
+(`https://patch.smr.gg/release/desktop/stable.json`), and updates the website.
 
-A branch named `preview/…` gets the same on its own preview site, to try before it is merged. Its builds update from
-`patch.smr.gg`, so they move to the next release of `main`.
+A branch named `preview/…` builds version `0.0.0-preview.<run number>` and publishes it to `release.smr.gg` on
+channel `preview-<slug>` (which expires automatically after 30 days), without creating a GitHub prerelease.
+
+Installed copies poll `https://patch.smr.gg/release/desktop/<channel>.json` with `ETag` (`If-None-Match`) when they
+start and every six hours, respect `rollout_percent` and `required` flags, and install any differing version
+(including rollbacks). The new version opens the next time, or at once via the account menu's restart action. When a
+preview channel expires (`404`), installed preview copies automatically fall back to `stable`.
 
 ## Commit hook
 
@@ -83,8 +87,9 @@ CI checks every commit message with the same hook.
 | `main` | [patch.smr.gg](https://patch.smr.gg) |
 | any other | `<alias>-patch.smr.gg`, removed when its PR is merged or the branch is deleted |
 
-`website/scripts/branch.mjs` maps a branch to its alias, SST stage and release. The workflow reads
-`CLOUDFLARE_DEFAULT_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` from GitHub repository secrets.
+`website/scripts/branch.mjs` maps a branch to its alias, SST stage and release channel. Cloudflare routes
+`https://patch.smr.gg/release/*` to `release.smr.gg` while `https://patch.smr.gg/` serves the static site. The
+workflow reads `CLOUDFLARE_DEFAULT_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` from GitHub repository secrets.
 
 ## Credits
 

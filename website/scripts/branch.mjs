@@ -6,9 +6,10 @@ export const HOST = "patch.smr.gg"
 /** The longest that a part of a host name may be is 63, and "-patch" is 6 of them. */
 const LONGEST = 63 - "-patch".length
 
+const plain = (text) => text.replace(/^-+|-+$/g, "")
+
 /** `feature/New_Thing` is `feature-new-thing`. The same branch always has the same alias. */
 export function alias(branch) {
-  const plain = (text) => text.replace(/^-+|-+$/g, "")
   return plain(plain(branch.toLowerCase().replace(/[^a-z0-9]+/g, "-")).slice(0, LONGEST)) || "branch"
 }
 
@@ -17,7 +18,11 @@ export const hostOf = (branch) => (branch === "main" ? HOST : `${alias(branch)}-
 /** What SST keeps it under. No branch can be named so that it takes the place of the real site. */
 export const stageOf = (branch) => (branch === "main" ? "production" : `branch-${alias(branch)}`)
 
-/** The release that has its apps. The real site has the newest one of main, which has no fixed name. */
+/** The release.smr.gg channel for a branch: `stable` on main, `preview-<slug>` otherwise (no DNS truncation). */
+export const channelOf = (branch) =>
+  branch === "main" ? "stable" : `preview-${plain(branch.toLowerCase().replace(/[^a-z0-9]+/g, "-"))}`
+
+/** Legacy GitHub preview release tag, kept so `remove` can clean up pre-migration releases. */
 export const releaseOf = (branch) => (branch === "main" ? "" : `preview-${alias(branch)}`)
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -26,5 +31,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error("Which branch?")
     process.exit(1)
   }
-  console.log(`host=${hostOf(branch)}\nstage=${stageOf(branch)}\nrelease=${releaseOf(branch)}`)
+  console.log(`host=${hostOf(branch)}\nstage=${stageOf(branch)}\nchannel=${channelOf(branch)}\nrelease=${releaseOf(branch)}`)
 }

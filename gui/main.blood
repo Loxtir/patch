@@ -128,6 +128,7 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
     let system: Option<bool> = if flags.theme == .Auto { provide { SystemTheme.Tools(config.clone()) } { SystemTheme.is_dark() } } else { .None }
     // Another place to update from, for trying a release out.
     let site = std.sys.Env.var("PATCH_SITE") ?? ""
+    let bucket = patch.rollout_bucket()
     let avatars = std.path.join(std.sys.cache_dir() ?? std.sys.temp_dir(), "patch/avatars")
     let _ = try std.sys.Fs.make_dir_all(avatars)
     scope {
@@ -137,7 +138,7 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
         for _ in 0..RUNNERS { let t = fork { run_errands(errands, reports) }; tasks.push_linear(move t) }
         if flags.shot.is_empty() {
             for _ in 0..PREFETCH_WORKERS { let t = fork { patch.work(ahead, landed) { => {} } }; tasks.push_linear(move t) }
-            let t = fork { patch.keep_updated(site, ask_update, news) }
+            let t = fork { patch.keep_updated(site, bucket, ask_update, news) }
             tasks.push_linear(move t)
             let auto = flags.theme == .Auto
             let t = fork { provide { SystemTheme.Tools(config.clone()) } { watch_theme(system, auto, THEME_EVERY_S.to_u64() * 1_000_000_000, watch_themes, themes) } }

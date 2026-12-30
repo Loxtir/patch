@@ -9,6 +9,7 @@
 set -eu
 
 site="https://patch.smr.gg"
+channel="stable"
 
 say() { [ "$quiet" = 1 ] || printf '%s\n' "$*"; }
 fail() { printf 'Patch: %s\n' "$*" >&2; exit 1; }
@@ -17,13 +18,24 @@ fail() { printf 'Patch: %s\n' "$*" >&2; exit 1; }
 main() {
   quiet=0
   remove=0
-  for a in "$@"; do
-    case "$a" in
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
       --update) quiet=1 ;;
       --uninstall) remove=1 ;;
-      *) fail "I don't know $a." ;;
+      --channel)
+        shift
+        [ "$#" -gt 0 ] || fail "--channel needs a channel name."
+        channel="$1"
+        ;;
+      --channel=*) channel="${1#--channel=}" ;;
+      *) fail "I don't know $1." ;;
     esac
+    shift
   done
+
+  case "$channel" in
+    ""|-*|*-|*--*|*[!0123456789abcdefghijklmnopqrstuvwxyz-]*) fail "invalid channel: $channel" ;;
+  esac
 
   bin="$HOME/.local/bin"
   data="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -58,13 +70,133 @@ main() {
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   file="patch-$kind.tar.gz"
-  version="$(curl -fsSL "$site/releases/version.txt")" || fail "can't reach $site."
+  curl -fsSL "$site/release/desktop/$channel.json" -o "$tmp/manifest.json" || fail "can't reach $site."
+  parsed="$(LC_ALL=C awk -v target="$kind" '
+    BEGIN { s = "" }
+    { s = (NR == 1 ? $0 : s "\n" $0) }
+    END {
+      n = length(s)
+      p = 1
+      depth = 0
+      err = 0
+      version = ""
+      url = ""
+      size = ""
+      sha256 = ""
+      while (p <= n) {
+        c = substr(s, p, 1)
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") { p++; continue }
+        if (c == "{") {
+          depth++
+          kind[depth] = "{"
+          key[depth] = ""
+          want_key[depth] = 1
+          p++
+        } else if (c == "}") {
+          if (depth <= 0 || kind[depth] != "{") { err = 1; break }
+          depth--
+          p++
+        } else if (c == "[") {
+          depth++
+          kind[depth] = "["
+          key[depth] = ""
+          want_key[depth] = 0
+          p++
+        } else if (c == "]") {
+          if (depth <= 0 || kind[depth] != "[") { err = 1; break }
+          depth--
+          p++
+        } else if (c == ":") {
+          if (depth <= 0 || kind[depth] != "{") { err = 1; break }
+          want_key[depth] = 0
+          p++
+        } else if (c == ",") {
+          if (depth <= 0) { err = 1; break }
+          if (kind[depth] == "{") { want_key[depth] = 1; key[depth] = "" }
+          p++
+        } else if (c == "\"") {
+          p++
+          val = ""
+          closed = 0
+          while (p <= n) {
+            ch = substr(s, p, 1)
+            if (ch == "\"") { p++; closed = 1; break }
+            if (ch == "\\") {
+              p++
+              if (p > n) { err = 1; break }
+              esc = substr(s, p, 1)
+              if (esc == "\"" || esc == "\\" || esc == "/") val = val esc
+              else if (esc == "b") val = val "\b"
+              else if (esc == "f") val = val "\f"
+              else if (esc == "n") val = val "\n"
+              else if (esc == "r") val = val "\r"
+              else if (esc == "t") val = val "\t"
+              else if (esc == "u") {
+                if (p + 4 > n) { err = 1; break }
+                p += 4
+              } else { err = 1; break }
+              p++
+            } else {
+              val = val ch
+              p++
+            }
+          }
+          if (!closed || err) { err = 1; break }
+          if (depth > 0 && kind[depth] == "{" && want_key[depth] == 1) {
+            key[depth] = val
+          } else if (depth == 1 && key[1] == "version") {
+            version = val
+          } else if (depth == 3 && key[1] == "targets" && key[2] == target) {
+            if (key[3] == "url") url = val
+            else if (key[3] == "sha256") sha256 = val
+          }
+        } else {
+          start = p
+          while (p <= n) {
+            ch = substr(s, p, 1)
+            if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "," || ch == "}" || ch == "]") break
+            p++
+          }
+          tok = substr(s, start, p - start)
+          if (tok == "") { err = 1; break }
+          if (depth == 3 && key[1] == "targets" && key[2] == target && key[3] == "size") {
+            if (tok ~ /^[0-9]+$/) size = tok
+          }
+        }
+      }
+      if (err || depth != 0 || version == "" || url == "" || size == "" || sha256 == "") exit 1
+      if (index(version, "\n") || index(url, "\n") || index(size, "\n") || index(sha256, "\n")) exit 1
+      printf "%s\n%s\n%s\n%s\n", version, size, sha256, url
+    }
+  ' "$tmp/manifest.json")" || fail "no $kind build in the $channel release."
+  {
+    IFS= read -r version
+    IFS= read -r size
+    IFS= read -r sha256
+    IFS= read -r url
+  } <<EOF
+$parsed
+EOF
+  case "$url" in
+    "$site/release/"*) ;;
+    *) fail "invalid download URL in manifest." ;;
+  esac
+  case "$size" in
+    ""|*[!0123456789]*) fail "invalid manifest size." ;;
+  esac
+  want="$(printf '%s' "$sha256" | tr A-Z a-z)"
+  case "$want" in
+    *[!0123456789abcdef]*) fail "invalid manifest checksum." ;;
+  esac
+  [ "${#want}" -eq 64 ] || fail "invalid manifest checksum."
+
   say "Getting Patch $version..."
-  curl -fsSL "$site/releases/$file" -o "$tmp/$file" || fail "the download didn't finish. Try again."
-  curl -fsSL "$site/releases/SHA256SUMS" -o "$tmp/sums" || fail "the download didn't finish. Try again."
-  want="$(awk -v f="$file" '$2 == f { print $1 }' "$tmp/sums")"
+  curl -fsSL "$url" -o "$tmp/$file" || fail "the download didn't finish. Try again."
+  actual_size="$(wc -c < "$tmp/$file" | tr -d '[:space:]')"
+  [ "$actual_size" = "$size" ] || fail "the download is damaged. Try again."
   if command -v sha256sum >/dev/null 2>&1; then have="$(sha256sum "$tmp/$file")"; else have="$(shasum -a 256 "$tmp/$file")"; fi
-  [ -n "$want" ] && [ "$want" = "${have%% *}" ] || fail "the download is damaged. Try again."
+  have="$(printf '%s' "${have%% *}" | tr A-Z a-z)"
+  [ "$want" = "$have" ] || fail "the download is damaged. Try again."
   mkdir "$tmp/new"
   tar -xzf "$tmp/$file" -C "$tmp/new"
   case "$kind" in

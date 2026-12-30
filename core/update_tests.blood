@@ -1,9 +1,53 @@
 namespace patch.update_tests
 
-test "versions compare by number" {
-    assert patch.is_newer("0.1.10", "0.1.9") && patch.is_newer("1.0.0", "0.9.9") && patch.is_newer("0.2.0", "0.1.30")
-    assert !patch.is_newer("0.1.9", "0.1.9") && !patch.is_newer("0.1.8", "0.1.9")
-    assert !patch.is_newer("<html>", "0.1.9") && !patch.is_newer("0.2", "0.1.9") && !patch.is_newer("0.2.0", "dev")
+test "channel validation accepts only lowercase alphanumeric hyphen-separated names" {
+    for ok in ["stable", "preview-preview-cache-debugger", "a", "0", "beta-1-2"] {
+        assert patch.is_valid_channel(ok)
+    }
+    for bad in ["", "-", "-a", "a-", "a--b", "Stable", "preview_1", "preview/foo", "../etc", "a b"] {
+        assert !patch.is_valid_channel(bad)
+    }
+}
+
+test "version validation accepts semver and prerelease versions" {
+    for ok in ["0.1.35", "0.0.0-preview.35", "1.2.3", "10.20.30-rc.1-beta"] {
+        assert patch.is_valid_version(ok)
+    }
+    for bad in ["", "dev", "0.2", "0.1.2.3", "v0.1.35", "01.0.0", "0.1.35-", "0.1.35-.1", "0.1.35-preview.", "0.1.35-a..b", "0.1.35-bad space", "<html>"] {
+        assert !patch.is_valid_version(bad)
+    }
+}
+
+test "manifest HTTP response parsing handles 200, 304, 404, redirects, ETag and invalid inputs" {
+    let ok = "HTTP/2 200\r\nContent-Type: application/json\r\neTaG: \"abc123\"\r\n\r\n{\"version\":\"0.1.35\",\"rollout_percent\":25,\"required\":true}"
+    assert patch.parse_manifest_response(ok) == .Changed { version: "0.1.35", rollout_percent: 25, required: true, etag: "\"abc123\"" }
+
+    // Defaults when rollout_percent and required are omitted, and weak ETag preserved.
+    let defaults = "HTTP/1.1 200 OK\r\nETag: W/\"v1\"\r\n\r\n{\"version\":\"0.0.0-preview.7\"}"
+    assert patch.parse_manifest_response(defaults) == .Changed { version: "0.0.0-preview.7", rollout_percent: 100, required: false, etag: "W/\"v1\"" }
+
+    // Clamps rollout_percent above 100 and below 0.
+    let over = "HTTP/1.1 200 OK\n\n{\"version\":\"0.1.35\",\"rollout_percent\":250}"
+    assert patch.parse_manifest_response(over) == .Changed { version: "0.1.35", rollout_percent: 100, required: false, etag: "" }
+    let under = "HTTP/1.1 200 OK\n\n{\"version\":\"0.1.35\",\"rollout_percent\":-5}"
+    assert patch.parse_manifest_response(under) == .Changed { version: "0.1.35", rollout_percent: 0, required: false, etag: "" }
+
+    // Redirect chain uses the last HTTP response block.
+    let redirected = "HTTP/1.1 302 Found\r\nLocation: https://patch.smr.gg/release/desktop/stable.json\r\nETag: \"wrong\"\r\n\r\nHTTP/2 200\r\nETag: \"right\"\r\n\r\n{\"version\":\"0.1.36\"}"
+    assert patch.parse_manifest_response(redirected) == .Changed { version: "0.1.36", rollout_percent: 100, required: false, etag: "\"right\"" }
+
+    // 304 Not Modified and 404 Not Found.
+    assert patch.parse_manifest_response("HTTP/2 304\r\nETag: \"abc123\"\r\n\r\n") == .NotModified
+    assert patch.parse_manifest_response("HTTP/1.1 302 Found\r\nLocation: /x\r\n\r\nHTTP/2 304\r\n\r\n") == .NotModified
+    assert patch.parse_manifest_response("HTTP/1.1 404 Not Found\r\n\r\nnot found") == .NotFound
+
+    // Errors: 500, invalid JSON, invalid version, missing HTTP status.
+    assert patch.parse_manifest_response("HTTP/1.1 500 Internal Server Error\r\n\r\nboom") == .Error
+    assert patch.parse_manifest_response("HTTP/1.1 200 OK\r\n\r\nnot json") == .Error
+    assert patch.parse_manifest_response("HTTP/1.1 200 OK\r\n\r\n{\"version\":\"dev\"}") == .Error
+    assert patch.parse_manifest_response("HTTP/1.1 200 OK\r\n\r\n{\"version\":\"<html>\"}") == .Error
+    assert patch.parse_manifest_response("{\"version\":\"0.1.35\"}") == .Error
+    assert patch.parse_manifest_response("") == .Error
 }
 
 test "what an update's status says of itself" {
@@ -13,21 +57,30 @@ test "what an update's status says of itself" {
     for u in still { assert !u.is_busy() && u.ready_version() == (if u is .Ready { .. } { "0.1.2" } else { "" }) }
 }
 
-/// A website whose newest version is `newest`: none when it is out of reach.
-layer Shelf(move newest_: str, installs: bool): patch.Releases {
-    fn newest() -> Option<str> { if newest_.is_empty() { .None } else { .Some(newest_.clone()) } }
-    fn install() -> bool { installs }
+/// A mock release server returning a single manifest reply for every channel.
+layer Shelf(move reply_: patch.ManifestReply, installs: bool): patch.Releases {
+    fn manifest(_channel: str, _etag: str) -> patch.ManifestReply { reply_.clone() }
+    fn install(_channel: str) -> bool { installs }
 }
 
 /// What the worker of a copy at `version` says when `asks` clicks are waiting for it as it starts.
-fn told(version: str, newest: str, installs: bool, asks: u64) -> Vec<patch.UpdateStatus> {
+fn told_reply(version: str, channel: str, bucket: u64, reply: patch.ManifestReply, installs: bool, asks: u64) -> Vec<patch.UpdateStatus> {
     let ask = std.sync.Channel.new<()>(4)
     let news = std.sync.Channel.new<patch.UpdateStatus>(0)
     for _ in 0..asks { let _ = ask.try_send(()) }
     ask.close()
-    provide { Shelf(newest.clone(), installs) } { patch.watch_releases(version, ask, news) }
+    provide { Shelf(reply.clone(), installs) } { patch.watch_releases(version, channel, bucket, ask, news) }
     std.sync.Channel.release(move ask)
     std.sync.Channel.into_vec(move news)
+}
+
+fn told(version: str, newest: str, installs: bool, asks: u64) -> Vec<patch.UpdateStatus> {
+    let reply: patch.ManifestReply = if newest.is_empty() {
+        .Error
+    } else {
+        .Changed { version: newest.clone(), rollout_percent: 100, required: false, etag: "\"e1\"" }
+    }
+    told_reply(version, "stable", 42, reply, installs, asks)
 }
 
 test "an installed copy checks by itself as it starts" {
@@ -35,6 +88,117 @@ test "an installed copy checks by itself as it starts" {
     assert told("0.1.2", "0.1.3", true, 0) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.3" }, .Ready { version: "0.1.3" }]
     assert told("0.1.2", "0.1.3", false, 0) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.3" }, .Idle]
     assert told("0.1.2", "0.1.3", false, 1) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.3" }, .Failed { why: "Update couldn't be installed" }]
+}
+
+test "version diff triggers update both upward and downward for rollback" {
+    // Upward update
+    assert told("0.1.2", "0.1.3", true, 0) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.3" }, .Ready { version: "0.1.3" }]
+    // Downward rollback
+    assert told("0.1.3", "0.1.2", true, 0) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.2" }, .Ready { version: "0.1.2" }]
+    // Identical stays up to date
+    assert told("0.1.3", "0.1.3", true, 0) == [patch.UpdateStatus.Checking { manual: false }, .UpToDate { latest: "0.1.3" }]
+}
+
+test "rollout_percent gates updates unless required is true" {
+    let staged = patch.ManifestReply.Changed { version: "0.1.3", rollout_percent: 25, required: false, etag: "\"s\"" }
+    // Bucket < rollout_percent installs.
+    assert told_reply("0.1.2", "stable", 24, staged.clone(), true, 0) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.3" }, .Ready { version: "0.1.3" }]
+    // Bucket >= rollout_percent holds as UpToDate.
+    assert told_reply("0.1.2", "stable", 25, staged.clone(), true, 0) == [patch.UpdateStatus.Checking { manual: false }, .UpToDate { latest: "0.1.2" }]
+    assert told_reply("0.1.2", "stable", 99, staged.clone(), true, 0) == [patch.UpdateStatus.Checking { manual: false }, .UpToDate { latest: "0.1.2" }]
+    // 0% rollout holds even bucket 0 unless required.
+    let zero = patch.ManifestReply.Changed { version: "0.1.3", rollout_percent: 0, required: false, etag: "\"z\"" }
+    assert told_reply("0.1.2", "stable", 0, zero, true, 0) == [patch.UpdateStatus.Checking { manual: false }, .UpToDate { latest: "0.1.2" }]
+    // required: true overrides rollout_percent.
+    let urgent = patch.ManifestReply.Changed { version: "0.1.3", rollout_percent: 0, required: true, etag: "\"u\"" }
+    assert told_reply("0.1.2", "stable", 99, urgent, true, 0) == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.3" }, .Ready { version: "0.1.3" }]
+}
+
+/// Preview channel returns 404 while stable returns a release, recording installed channels.
+layer FallbackServer(installed: std.sync.Channel<str>, move stable_ver: str): patch.Releases {
+    fn manifest(channel: str, _etag: str) -> patch.ManifestReply {
+        if channel == "stable" {
+            .Changed { version: stable_ver.clone(), rollout_percent: 100, required: false, etag: "\"st\"" }
+        } else {
+            .NotFound
+        }
+    }
+    fn install(channel: str) -> bool {
+        let _ = installed.try_send(channel.clone())
+        true
+    }
+}
+
+test "preview channel 404 falls back to stable channel" {
+    let ask = std.sync.Channel.new<()>(4)
+    let news = std.sync.Channel.new<patch.UpdateStatus>(0)
+    let installed = std.sync.Channel.new<str>(4)
+    ask.close()
+    provide { FallbackServer(installed, "0.1.40") } {
+        patch.watch_releases("0.0.0-preview.35", "preview-preview-cache-debugger", 50, ask, news)
+    }
+    std.sync.Channel.release(move ask)
+    let statuses = std.sync.Channel.into_vec(move news)
+    let channels = std.sync.Channel.into_vec(move installed)
+    assert statuses == [patch.UpdateStatus.Checking { manual: false }, .Installing { version: "0.1.40" }, .Ready { version: "0.1.40" }]
+    assert channels == ["stable"]
+}
+
+/// Returns 200 on first request (empty etag), then 304 when matching etag is sent back.
+layer EtagServer(seen_etags: std.sync.Channel<str>): patch.Releases {
+    fn manifest(_channel: str, etag: str) -> patch.ManifestReply {
+        let _ = seen_etags.try_send(etag.clone())
+        if etag == "\"v1\"" {
+            .NotModified
+        } else {
+            .Changed { version: "0.1.2", rollout_percent: 100, required: false, etag: "\"v1\"" }
+        }
+    }
+    fn install(_channel: str) -> bool { true }
+}
+
+test "etag is cached and 304 NotModified reuses last manifest" {
+    let ask = std.sync.Channel.new<()>(4)
+    let news = std.sync.Channel.new<patch.UpdateStatus>(0)
+    let seen = std.sync.Channel.new<str>(4)
+    let got: Vec<patch.UpdateStatus> = []
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let t = fork {
+                provide { EtagServer(seen) } {
+                    patch.watch_releases("0.1.2", "stable", 10, ask, news)
+                }
+            }
+            // Wait for initial Checking + UpToDate.
+            if (try news.recv()) is .Ok(u) { got.push(u) }
+            if (try news.recv()) is .Ok(u) { got.push(u) }
+            // Trigger second check; server sees cached ETag and replies 304.
+            let _ = ask.send(())
+            if (try news.recv()) is .Ok(u) { got.push(u) }
+            if (try news.recv()) is .Ok(u) { got.push(u) }
+            ask.close()
+            let _ = t.join()
+        }
+    }
+    std.sync.Channel.release(move ask)
+    std.sync.Channel.release(move news)
+    assert got == [
+        patch.UpdateStatus.Checking { manual: false },
+        .UpToDate { latest: "0.1.2" },
+        .Checking { manual: true },
+        .UpToDate { latest: "0.1.2" },
+    ]
+    assert std.sync.Channel.into_vec(move seen) == ["", "\"v1\""]
+}
+
+test "rollout_bucket persists a stable bucket in 0..99" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/mona"), ("XDG_CONFIG_HOME", "/home/mona/.config")]) catch { _ => std.sys.EnvMap.empty() }
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move env), std.sys.Clock.Test } {
+        let first = patch.rollout_bucket()
+        assert first < 100
+        let second = patch.rollout_bucket()
+        assert second == first
+    }
 }
 
 test "only safe update site URLs are accepted" {

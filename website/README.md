@@ -1,9 +1,13 @@
 # Patch's website
 
-One page with the commands that install Patch, the two installers they run
-([install.sh](src/install/install.sh), [install.ps1](src/install/install.ps1)), and under `/releases/` the builds
-they install. Those come from the branch's GitHub release when the site is deployed; without one the page says
-"Coming soon". On a preview the installers install from the preview.
+One page with the commands that install Patch and the two installers they run
+([install.sh](src/install/install.sh), [install.ps1](src/install/install.ps1)). Release archives and manifests are
+hosted by [release.smr.gg](https://release.smr.gg) at `https://patch.smr.gg/release/desktop/<channel>.json`.
+
+When deployed, [website.yml](../.github/workflows/website.yml) looks up the branch's channel manifest (falling back
+to `stable` if a non-`main` branch has no preview release yet) and passes `RELEASE_CHANNEL` and `RELEASE_VERSION` to
+SST. Without a version the page says "Coming soon". Preview installers keep `https://patch.smr.gg` as their release
+host (since only `patch.smr.gg/release/*` routes to `release.smr.gg`) and bake in the branch's channel.
 
 ```sh
 npm ci
@@ -13,7 +17,7 @@ npm run build  # into dist/
 
 [website.yml](../.github/workflows/website.yml) deploys it with SST on Cloudflare Workers. `main` goes to
 [patch.smr.gg](https://patch.smr.gg); every other branch gets `<alias>-patch.smr.gg` until its PR is merged or the
-branch is deleted. [branch.mjs](scripts/branch.mjs) works out the alias and stage. Preview pages ask search engines
-not to index them.
+branch is deleted. [branch.mjs](scripts/branch.mjs) works out the alias, stage and channel. Preview pages ask search
+engines not to index them.
 
 The workflow needs `CLOUDFLARE_DEFAULT_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` as repository secrets.

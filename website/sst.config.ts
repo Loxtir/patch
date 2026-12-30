@@ -12,9 +12,13 @@ export default $config({
   async run() {
     // scripts/branch.mjs says which, for the workflow. Without one it is at an address of Cloudflare's.
     const host = $app.stage === "production" ? "patch.smr.gg" : process.env["SITE_HOST"]
+    const environment: Record<string, string> = {}
+    if (host) environment["SITE_HOST"] = host
+    if (process.env["RELEASE_CHANNEL"]) environment["RELEASE_CHANNEL"] = process.env["RELEASE_CHANNEL"]
+    if (process.env["RELEASE_VERSION"]) environment["RELEASE_VERSION"] = process.env["RELEASE_VERSION"]
     const site = new sst.cloudflare.StaticSiteV2("Website", {
       build: { command: "npm run build", output: "dist" },
-      environment: host ? { SITE_HOST: host } : {},
+      environment,
       domain: host,
       notFound: "404",
     })

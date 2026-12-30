@@ -5,10 +5,24 @@ import { HOST } from "../scripts/branch.mjs"
 export const host = process.env["SITE_HOST"] ?? HOST
 export const real = host === HOST
 
-/** The version that is here to install. website.yml puts the release there before it builds. */
-const file = "public/releases/version.txt"
-export const version = existsSync(file) ? readFileSync(file, "utf8").trim() : undefined
+/** The release.smr.gg channel that this copy of the site installs from. */
+export const channel = process.env["RELEASE_CHANNEL"] || "stable"
 
-/** An installer that installs from this copy of the site. */
+/** The version that is here to install. website.yml reads it from release.smr.gg before building. */
+const file = "public/releases/version.txt"
+export const version =
+  process.env["RELEASE_VERSION"] || (existsSync(file) ? readFileSync(file, "utf8").trim() : undefined)
+
+/**
+ * An installer for this copy of the site. Always keeps `https://patch.smr.gg` as the release host
+ * (only `patch.smr.gg/release/*` routes to release.smr.gg), updates the comment examples to this
+ * host, and bakes in this branch's channel.
+ */
 export const installer = (script: string) =>
-  new Response(script.replaceAll(HOST, host), { headers: { "content-type": "text/plain; charset=utf-8" } })
+  new Response(
+    script
+      .replaceAll(`${HOST}/install.`, `${host}/install.`)
+      .replace('channel="stable"', () => `channel="${channel}"`)
+      .replace("$channel = 'stable'", () => `$channel = '${channel}'`),
+    { headers: { "content-type": "text/plain; charset=utf-8" } },
+  )

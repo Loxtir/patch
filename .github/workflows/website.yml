@@ -1,7 +1,8 @@
 # Puts website/ on https://patch.smr.gg from main, and on https://<alias>-patch.smr.gg from any
 # other branch, for as long as the branch is there. Merging a PR or deleting the branch removes its
-# preview. website/scripts/branch.mjs works out the alias. The two Cloudflare secrets are what SST
-# reads. The apps on it are those of the branch's release, which apps.yml makes; it then runs this.
+# preview. website/scripts/branch.mjs works out the alias and channel. The two Cloudflare secrets
+# are what SST reads. Release binaries live on release.smr.gg (https://patch.smr.gg/release/*);
+# this workflow looks up the branch's channel version there before building.
 name: Website
 
 on:
@@ -52,20 +53,38 @@ jobs:
         env:
           BRANCH: ${{ github.ref_name }}
         run: node scripts/branch.mjs "$BRANCH" | tee -a "$GITHUB_OUTPUT"
-      - name: Get the apps to install
+      - name: Look up the release
+        id: release
         env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE: ${{ steps.place.outputs.release }}
+          BRANCH: ${{ github.ref_name }}
+          CHANNEL: ${{ steps.place.outputs.channel }}
         run: |
-          # Without a release of its own, a branch has main's. The page says so when there is none.
-          mkdir -p public/releases
-          for release in $RELEASE "$(gh release view --json tagName --jq .tagName || true)"; do
-            if [ -n "$release" ] && gh release download "$release" --dir public/releases; then echo "$release"; break; fi
-          done
+          channel="$CHANNEL"
+          manifest=""
+          if manifest="$(curl -fsS --max-time 20 "https://patch.smr.gg/release/desktop/$channel.json" 2>/dev/null)"; then
+            :
+          elif [ "$channel" != stable ] && manifest="$(curl -fsS --max-time 20 "https://patch.smr.gg/release/desktop/stable.json" 2>/dev/null)"; then
+            channel=stable
+          else
+            manifest=""
+          fi
+          version=""
+          if [ -n "$manifest" ]; then
+            version="$(printf '%s' "$manifest" | node -e 'const d = JSON.parse(require("fs").readFileSync(0, "utf8")); if (typeof d.version === "string") process.stdout.write(d.version)')"
+          fi
+          # Keep the tiny legacy version pointer on main so older installed copies (<= 0.1.33)
+          # auto-update once onto the new release.smr.gg installer and updater.
+          if [ "$BRANCH" = main ] && [ -n "$version" ]; then
+            mkdir -p public/releases
+            printf '%s\n' "$version" > public/releases/version.txt
+          fi
+          printf 'channel=%s\nversion=%s\n' "$channel" "$version" | tee -a "$GITHUB_OUTPUT"
       - name: Deploy
         env:
           SITE_HOST: ${{ steps.place.outputs.host }}
           STAGE: ${{ steps.place.outputs.stage }}
+          RELEASE_CHANNEL: ${{ steps.release.outputs.channel }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: npx sst deploy --stage "$STAGE"
       - name: Check the site
         env:
@@ -89,7 +108,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: write # for the preview's release
+      contents: write # for cleaning up any legacy GitHub preview release
     concurrency:
       # Shared with deploy so deploys and removals never run SST concurrently.
       group: website-sst
@@ -117,4 +136,6 @@ jobs:
           if [ "$stage" = production ]; then echo "That is the site itself."; exit 1; fi
           npx sst remove --stage "$stage"
           release="$(node scripts/branch.mjs "$BRANCH" | sed -n 's/^release=//p')"
-          gh release delete "$release" --yes --cleanup-tag || echo "It had no release."
+          if [ -n "$release" ]; then
+            gh release delete "$release" --yes --cleanup-tag 2>/dev/null || echo "It had no GitHub release."
+          fi

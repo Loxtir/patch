@@ -5,13 +5,16 @@
 # Everything goes in your own folders, so it needs no administrator. To remove Patch:
 #
 #   & ([scriptblock]::Create((irm https://patch.smr.gg/install.ps1))) -Uninstall
-param([switch]$Update, [switch]$Uninstall)
+param([switch]$Update, [switch]$Uninstall, [string]$Channel)
 
 & {
-  param($Update, $Uninstall)
+  param($Update, $Uninstall, $Channel)
   $ErrorActionPreference = 'Stop'
   $ProgressPreference = 'SilentlyContinue' # the progress bar makes Windows PowerShell's downloads many times slower
   $site = 'https://patch.smr.gg'
+  $channel = 'stable'
+  if ($Channel) { $channel = $Channel }
+  if ($channel -cnotmatch '^[a-z0-9]+(-[a-z0-9]+)*$') { throw "Invalid channel: $channel" }
   $dir = Join-Path $env:LOCALAPPDATA 'Programs\Patch'
   $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Patch.lnk'
   function Say($words) { if (-not $Update) { Write-Host $words } }
@@ -31,12 +34,21 @@ param([switch]$Update, [switch]$Uninstall)
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ("patch-" + [guid]::NewGuid())
   New-Item -ItemType Directory $tmp | Out-Null
   try {
-    $version = "$(Invoke-RestMethod "$site/releases/version.txt" -UseBasicParsing)".Trim()
+    $manifest = Invoke-RestMethod "$site/release/desktop/$channel.json" -UseBasicParsing
+    $version = "$($manifest.version)".Trim()
+    $targetProp = if ($manifest -and $manifest.targets) { $manifest.targets.PSObject.Properties['windows-x64'] } else { $null }
+    $target = if ($targetProp) { $targetProp.Value } else { $null }
+    if (-not $version -or -not $target -or -not $target.url -or -not $target.sha256 -or $null -eq $target.size) {
+      throw "No windows-x64 build in the $channel release."
+    }
+    $url = "$($target.url)"
+    if (-not $url.StartsWith("$site/release/", [StringComparison]::Ordinal)) {
+      throw 'Invalid download URL in manifest.'
+    }
     Say "Getting Patch $version..."
-    Invoke-WebRequest "$site/releases/$file" -OutFile "$tmp\$file" -UseBasicParsing
-    Invoke-WebRequest "$site/releases/SHA256SUMS" -OutFile "$tmp\sums" -UseBasicParsing
-    $want = (Get-Content "$tmp\sums" | Where-Object { $_ -match "\s$([regex]::Escape($file))$" }) -replace '\s.*$', ''
-    if (-not $want -or (Get-FileHash "$tmp\$file" -Algorithm SHA256).Hash -ne $want) { throw 'The download is damaged. Try again.' }
+    Invoke-WebRequest $url -OutFile "$tmp\$file" -UseBasicParsing
+    if ((Get-Item "$tmp\$file").Length -ne [int64]$target.size) { throw 'The download is damaged. Try again.' }
+    if (-not ((Get-FileHash "$tmp\$file" -Algorithm SHA256).Hash -ieq "$($target.sha256)")) { throw 'The download is damaged. Try again.' }
     Expand-Archive "$tmp\$file" "$tmp\new"
     & "$tmp\new\patch-gui.exe" --version | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'This build does not run here.' }
@@ -73,4 +85,4 @@ param([switch]$Update, [switch]$Uninstall)
   } finally {
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
   }
-} $Update $Uninstall
+} $Update $Uninstall $Channel
