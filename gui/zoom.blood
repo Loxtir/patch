@@ -1,0 +1,73 @@
+/// Zooms the real window: `ui` draws everything larger or smaller, and the window keeps its place on
+/// the screen.
+namespace patch_gui
+
+/// What the main loop knows of the window's size.
+pub struct Zoom {
+    /// The scale the window has. The app's own is ahead of it until the loop comes round.
+    pub applied: Scale
+    /// What the window takes of the screen, in points.
+    pub phys: [f32; 2]
+    priv resized: Option<ZoomResize>
+    priv seen: [f32; 2]
+}
+
+pub fn Zoom.new() -> Zoom { Zoom { applied: Scale.default(), phys: [0.0, 0.0], resized: .None, seen: [0.0, 0.0] } }
+
+/// Notices when the window's size changed.
+pub fn Zoom.watch(mut z: Zoom, mut r: ui.app.Runner<ui.app.Main, Do>) {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    if move (r.take_slot(ix)) is .Some(lw) {
+        let vp = lw.session.scene.vp()
+        if [vp.w, vp.h] != z.seen {
+            z.seen = [vp.w, vp.h]
+            let _ = update_phys_size(mut z.phys, mut z.resized, z.seen, z.applied.factor())
+        }
+        r.restore_slot(ix, move lw)
+    }
+}
+
+/// Gives the window the scale the app has, and everything that was measured at the old one goes. True
+/// when there was something to do.
+pub fn Zoom.apply(mut z: Zoom, mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut ruler: Ruler) -> bool needs { ui.WindowHost } {
+    if a.scale == z.applied { return false }
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    if move (r.take_slot(ix)) is .Some(lw) {
+        if lw.sh.set_ui_scale(a.scale.milli()) {
+            let macos = std.os.macos()
+            let want = zoom_logical_size(z.phys, a.scale.factor(), macos)
+            z.resized = .Some(ZoomResize { want, phys: z.phys, before: z.seen })
+            z.seen = want
+            z.applied = a.scale
+            let least = least_size(a.scale)
+            let _ = lw.sh.set_min_size(least.w, least.h)
+            // macOS leaves the window as it is. The others keep its size in points, which now are others.
+            if !macos { lw.sh.set_logical_size(want[0].to_u32(), want[1].to_u32()) }
+            // No host says so in time for the next frame.
+            let nobody: u8 = 0
+            lw.session.scene.input_with(mut nobody, .Resize { width: want[0], height: want[1] }, { _, mut _ => () }, { mut _, move _, move c => c })
+            lw.session.invalidate()
+            ruler = Ruler.new()
+            a.adv = ruler.mono(lw.sh)
+            a.remeasure(lw.sh)
+            a.act(.Sized { w: want[0], h: want[1] })
+            a.laid.clear()
+            a.rows.clear()
+        } else { a.scale = z.applied }
+        r.restore_slot(ix, move lw)
+    }
+    true
+}
+
+/// Measures the text of the pictures again.
+priv fn App.remeasure(mut a: App, w: ui.Window) needs { ui.WindowHost } {
+    let old = std.mem.replace(mut a.pictures, Map.new())
+    old.for_each { url, p =>
+        let next = p.clone()
+        if !next.words.is_empty() {
+            next.texts = next.words.clone()
+            measure_texts(mut next.texts, w)
+        }
+        a.pictures.insert(url.clone(), move next)
+    }
+}

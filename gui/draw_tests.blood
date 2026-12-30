@@ -115,7 +115,7 @@ test "the top bar stays tidy when resized from wide to narrow" {
 
 test "only macOS gets a unified toolbar" {
     for macos in [true, false] {
-        let spec = patch_gui.window_spec(macos, 1280.0, 860.0, true)
+        let spec = patch_gui.window_spec(macos, 1280.0, 860.0, true, patch_gui.Scale.default())
         let want: ui.app.Toolbar = if macos { .Unified { sidebar_w: 0.0 } } else { .None }
         assert spec.kind is .Standard { toolbar, min, .. } && toolbar == want && min == .Some(ui.Size { w: patch_gui.MIN_W, h: 400.0 })
     }
@@ -235,4 +235,109 @@ test "a check that runs by itself leaves the bar alone" {
     d.bar.app.hear(.Checking { manual: false })
     d.show()
     assert d.find(["update"]) is .None
+}
+
+/// The same names, as far as the bar has room for them.
+fn shown(d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in ["Back", "Forward", "home", "goto", "Refresh", "Open on github.com", "Theme", "me"] { if d.find([name.clone()]) is .Some(_) { out.push(name.clone()) } }
+    out
+}
+
+test "the menu zooms, and stays open for more" {
+    for w in [patch_gui.MIN_W, 1280.0] {
+        let d = desk(dashboard(), w)
+        assert d.click(["me"]) && d.says("Zoom") && d.says("100%")
+        let at = d.find(["me", "app_menu", "zoom", "Zoom in"])
+        for want in ["110%", "125%", "140%", "150%", "160%"] {
+            assert d.click(["me", "app_menu", "zoom", "Zoom in"]) && d.bar.app.scale.label() == want && d.says(want) && d.bar.app.menu == .App
+            // The buttons don't move away from the pointer.
+            assert d.find(["me", "app_menu", "zoom", "Zoom in"]) == at
+        }
+        assert d.find(["me", "app_menu", "zoom"]) is .Some(r) && r.h == 28.0
+        assert d.bar.app.chores.len() == 5 && d.bar.app.chores[4] is .KeepScale { scale } && scale.pct == 160
+        // Its middle does nothing any more, and neither does a click there close the menu.
+        assert d.click(["me", "app_menu", "zoom", "Zoom in"]) && d.bar.app.scale.pct == 160 && d.bar.app.menu == .App && d.bar.app.chores.len() == 5
+        assert d.click(["me", "app_menu", "zoom", "reset"]) && d.bar.app.scale.is_default() && d.says("100%") && d.bar.app.menu == .App
+        assert d.bar.app.chores.len() == 6
+        // At 100% there is nothing to reset.
+        assert d.click(["me", "app_menu", "zoom", "reset"]) && d.bar.app.menu == .App && d.bar.app.chores.len() == 6
+        for want in ["90%", "85%", "75%"] { assert d.click(["me", "app_menu", "zoom", "Zoom out"]) && d.says(want) && d.bar.app.menu == .App }
+        assert d.click(["me", "app_menu", "zoom", "Zoom out"]) && d.bar.app.scale.pct == 75 && d.bar.app.menu == .App && d.bar.app.chores.len() == 9
+    }
+}
+
+/// Whether something in the menu can be pressed.
+fn Desk.is_on(d: Desk, name: str) -> bool {
+    let id = ui.key("root").child("top").child("me").child("app_menu").child("zoom").child(name)
+    let .Some(node) = d.scene.slab.v.decl.find(id) else { return false }
+    d.scene.slab.v.decl.msg[node.to_u64()] is .Some(_)
+}
+
+test "a way to zoom that has ended is off" {
+    let d = desk(dashboard(), 1280.0)
+    assert d.click(["me"])
+    for pct in patch_gui.ZOOM_STEPS {
+        d.bar.app.scale = patch_gui.Scale { pct }
+        d.show()
+        assert d.is_on("Zoom out") == (pct != 75) && d.is_on("Zoom in") == (pct != 160) && d.is_on("reset") == (pct != 100)
+    }
+}
+
+test "the traffic lights keep their room on the screen at every zoom" {
+    for pct in patch_gui.ZOOM_STEPS {
+        let scale = patch_gui.Scale { pct }
+        let (h, left) = patch_gui.top_bar_chrome(true, scale)
+        assert h * scale.factor() >= 51.99 && left * scale.factor() >= 83.99 && h >= 52.0 && left >= 84.0
+        // Zoomed out, the bar is still as tall as the toolbar, so they stay in its middle.
+        if pct < 100 { assert h * scale.factor() < 53.0 }
+        assert patch_gui.top_bar_chrome(false, scale) == (56.0, 16.0)
+    }
+    assert patch_gui.top_bar_chrome(true, patch_gui.Scale { pct: 75 }) == (70.0, 112.0)
+    assert patch_gui.top_bar_chrome(true, patch_gui.Scale { pct: 100 }) == (52.0, 84.0)
+    assert patch_gui.top_bar_chrome(true, patch_gui.Scale { pct: 160 }) == (52.0, 84.0)
+}
+
+test "the top bar fits a window of any size at every zoom" {
+    let long = patch.Page.Code { repo: patch.RepoId { owner: "a-rather-long-organisation-name", name: "and-a-repository-with-a-long-name-as-well" }, rev: "", path: "" }
+    for macos in [true, false] {
+        for pct in patch_gui.ZOOM_STEPS {
+            let scale = patch_gui.Scale { pct }
+            for phys in [patch_gui.MIN_W, 700.0, 800.0, 900.0, 1000.0, 1280.0, 1920.0] {
+                let w = std.f32.floor(phys / scale.factor())
+                for page in [long.clone(), patch.Page.Home { search: "" }] {
+                    let a = app(page)
+                    a.scale = scale
+                    a.w = w
+                    let d = Desk { bar: Bar { app: a, macos }, scene: ui.Scene.new<patch_gui.Do>(w, 400.0), sh: ui.FakeShell {} }
+                    d.show()
+                    let rects: Vec<ui.Rect> = [ui.Rect { x: 0.0, y: 0.0, w, h: patch_gui.top_bar_chrome(macos, scale).0 }]
+                    for name in shown(d) { if d.find([name.clone()]) is .Some(r) { rects.push(r) } }
+                    assert rects.len() >= 6 && is_tidy(rects, w)
+                    // Whatever has no room, the ways around and the menus stay.
+                    for name in ["Back", "Forward", "home", "Theme", "me"] { assert d.find([name.clone()]) is .Some(_) }
+                    if pct <= 100 { assert rects.len() == 9 }
+                }
+            }
+        }
+    }
+}
+
+fn draw_all(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures(), patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
+
+test "a repository's tabs fit the narrowest window" {
+    for w in [400.0f32, 426.0, 457.0, 480.0, 512.0, 581.0, 640.0, 1280.0] {
+        let a = app(.Code { repo: patch.RepoId { owner: "octocat", name: "hello-world" }, rev: "", path: "" })
+        a.w = w
+        let scene = ui.Scene.new<patch_gui.Do>(w, 600.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw_all)
+        let end: f32 = 0.0
+        for name in ["Code", "Issues", "Pull requests", "Actions"] {
+            let .Some(r) = scene.rect_of(ui.key("root").child("tabs").child(name)) else { assert false; return }
+            assert r.x >= end && r.w > 30.0
+            end = r.x + r.w
+        }
+        assert end <= w - 16.0
+    }
 }

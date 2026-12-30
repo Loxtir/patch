@@ -1,0 +1,264 @@
+namespace patch_gui.scale_tests
+
+fn at(pct: u64) -> patch_gui.Scale { patch_gui.Scale { pct } }
+
+test "a scale is a percentage that every system can show" {
+    assert patch_gui.Scale.default() == at(100) && patch_gui.Scale.default().is_default() && !at(110).is_default()
+    for pct in [0u64, 74, 161, 1000] { assert patch_gui.Scale.from_pct(pct) is .None }
+    for pct in [75u64, 76, 100, 160] { assert patch_gui.Scale.from_pct(pct) == .Some(at(pct)) }
+    for pct in patch_gui.ZOOM_STEPS {
+        let s = at(pct)
+        assert patch_gui.Scale.from_pct(pct) == .Some(s) && s.milli() == pct * 10 && s.label() == "$pct%"
+        assert s.milli() >= ui.UI_SCALE_MIN_MILLI && s.milli() <= ui.UI_SCALE_MAX_MILLI
+        assert std.f32.abs(s.factor() * 1000.0 - s.milli().to_f32()) < 0.01
+    }
+}
+
+test "a scale is read as it is kept, and 100% stands for anything else" {
+    for pct in patch_gui.ZOOM_STEPS { assert patch_gui.Scale.parse("$pct") == at(pct) && patch_gui.Scale.parse(at(pct).label()) == at(pct) }
+    assert patch_gui.Scale.parse(" 125\n") == at(125) && patch_gui.Scale.parse("130") == at(130)
+    for s in ["", " \n", "%", "large", "-90", "1.25", "74", "161", "0", "99999999999999999999999"] { assert patch_gui.Scale.parse(s) == at(100) }
+}
+
+test "zooming stops at each step and at both ends" {
+    let s = at(75)
+    let seen: Vec<u64> = [s.pct]
+    while s.step(1) is .Some(next) { assert s.can_step(1); s = next; seen.push(s.pct) }
+    assert seen == [75u64, 85, 90, 100, 110, 125, 140, 150, 160] && s == at(160) && !s.can_step(1)
+    for i in 1..seen.len() { s = s.step(-1) ?? at(1); assert s.pct == seen[seen.len() - 1 - i] }
+    assert s == at(75) && !s.can_step(-1) && s.can_step(1)
+    // From between two stops it goes to the nearest one on that side.
+    assert at(130).step(1) == .Some(at(140)) && at(130).step(-1) == .Some(at(125))
+    assert at(100).step(0) is .None && !at(100).can_step(0)
+}
+
+test "a window's least size is the same on the screen at every zoom" {
+    assert patch_gui.least_size(at(100)) == ui.Size { w: 640.0, h: 400.0 }
+    assert patch_gui.least_size(at(160)) == ui.Size { w: 400.0, h: 250.0 }
+    for pct in patch_gui.ZOOM_STEPS {
+        let (least, k) = (patch_gui.least_size(at(pct)), at(pct).factor())
+        // Never more than a window of that size has, or it would grow.
+        for fine in [true, false] {
+            let own = patch_gui.zoom_logical_size([patch_gui.MIN_W, patch_gui.MIN_H], k, fine)
+            assert least.w <= own[0] && least.h <= own[1] && own[0] - least.w <= 1.0 && own[1] - least.h <= 1.0
+        }
+        for macos in [true, false] {
+            assert patch_gui.window_spec(macos, 1280.0, 860.0, true, at(pct)).kind is .Standard { min, .. } && min == .Some(least)
+        }
+    }
+}
+
+test "a zoomed window's own size is whole, or in sixteenths on macOS" {
+    assert patch_gui.zoom_logical_size([1280.0, 860.0], 1.6, false) == [800.0, 538.0]
+    assert patch_gui.zoom_logical_size([1280.0, 860.0], 1.6, true) == [800.0, 537.5]
+    assert patch_gui.zoom_logical_size([1280.0, 860.0], 0.75, false) == [1707.0, 1147.0]
+    assert patch_gui.zoom_logical_size([1280.0, 860.0], 1.1, true) == [1163.625, 781.8125]
+    assert patch_gui.zoom_logical_size([1280.0, 860.0], 0.0, false) == [1280.0, 860.0]
+    assert patch_gui.zoom_logical_size([1.0, 0.0], 1.0, false) == [10.0, 10.0]
+}
+
+/// A window as the main loop follows it.
+struct Win { phys: [f32; 2], zoomed: Option<patch_gui.ZoomResize>, vp: [f32; 2], scale: patch_gui.Scale, fine: bool }
+
+fn win(w: f32, h: f32, fine: bool) -> Win { Win { phys: [w, h], zoomed: .None, vp: [w, h], scale: at(100), fine } }
+
+fn Win.zoom(mut w: Win, scale: patch_gui.Scale) {
+    let want = patch_gui.zoom_logical_size(w.phys, scale.factor(), w.fine)
+    w.zoomed = .Some(patch_gui.ZoomResize { want, phys: w.phys, before: w.vp })
+    w.vp = want
+    w.scale = scale
+}
+
+fn Win.hears(mut w: Win, vp: [f32; 2]) -> bool { w.vp = vp; patch_gui.update_phys_size(mut w.phys, mut w.zoomed, vp, w.scale.factor()) }
+
+test "zooming there and back a hundred times doesn't move the window's edges" {
+    for size in [[1280.0f32, 860.0], [1279.0, 861.0], [641.0, 401.0], [1919.0, 1033.0]] {
+        for fine in [true, false] {
+            // The window may answer with what it was asked for, a point beside it, or not at all.
+            for off in [0.0f32, 1.0, -1.0, 9.0] {
+                let w = win(size[0], size[1], fine)
+                for _ in 0..100 {
+                    for by in [1i32, -1] {
+                        while w.scale.step(by) is .Some(next) {
+                            w.zoom(next)
+                            let vp = w.vp
+                            if off < 5.0 { assert w.hears([vp[0] + off, vp[1] + off]) }
+                            assert w.phys == size
+                        }
+                    }
+                }
+                w.zoom(at(100))
+                assert w.vp == size
+            }
+        }
+    }
+}
+
+test "a person's resizing counts at every zoom" {
+    for pct in patch_gui.ZOOM_STEPS {
+        let w = win(1280.0, 860.0, false)
+        w.zoom(at(pct))
+        let want = w.vp
+        assert w.hears(want)
+        // Once the window has answered, a single point is a person's.
+        assert !w.hears([want[0] + 1.0, want[1]])
+        assert w.phys[0] == (want[0] + 1.0) * w.scale.factor()
+        assert !w.hears([900.0, 500.0])
+        assert w.phys == [900.0 * w.scale.factor(), 500.0 * w.scale.factor()]
+        // From there the next zoom keeps the new size.
+        let now = w.phys
+        w.zoom(at(100))
+        let own = w.vp
+        assert w.hears(own) && w.phys == now
+    }
+    // Dragged right after a zoom, before any answer.
+    let w = win(1280.0, 860.0, false)
+    w.zoom(at(125))
+    assert !w.hears([1000.0, 700.0]) && w.phys == [1250.0, 875.0]
+}
+
+test "the size X11 reports halfway is not a person's" {
+    let w = win(1280.0, 860.0, false)
+    w.zoom(at(110))
+    // The old size in points at the new scale, and then the one that was asked for.
+    assert w.hears([1280.0, 860.0]) && w.phys == [1280.0, 860.0]
+    assert w.hears([1164.0, 782.0]) && w.phys == [1280.0, 860.0]
+    // Afterwards that size is one like any other.
+    assert !w.hears([1280.0, 860.0]) && w.phys[0] > 1400.0
+}
+
+fn app() -> patch_gui.App {
+    let a = patch_gui.App.new(.Home { search: "" }, true, 0)
+    a.measured()
+    a
+}
+
+fn patch_gui.App.measured(mut a: patch_gui.App) {
+    a.laid.insert("page", patch_gui.Laid { w: 100.0, h: 10.0, marks: [], has_images: false })
+    a.rows.insert("log", patch_gui.Rows { cols: 80, tops: [0, 1] })
+}
+
+test "zooming forgets what was measured, is remembered, and leaves the menu open" {
+    let a = app()
+    a.act(.Pop { menu: .App })
+    let steps: Vec<(patch_gui.Do, u64)> = [(.ZoomIn, 110), (.ZoomIn, 125), (.ZoomOut, 110), (.ZoomReset, 100), (.ZoomOut, 90), (.SetScale { scale: at(160) }, 160)]
+    for x in steps {
+        a.measured()
+        a.act(x.0.clone())
+        assert a.scale == at(x.1) && a.menu == .App
+        assert a.laid.len() == 0 && a.rows.len() == 0
+        assert a.chores.len() == 1 && a.chores[0] is .KeepScale { scale } && scale == at(x.1)
+        a.chores.clear()
+    }
+}
+
+test "zooming past an end or to the same scale does nothing" {
+    let nothing: Vec<(u64, patch_gui.Do)> = [(160, .ZoomIn), (75, .ZoomOut), (100, .ZoomReset), (125, .SetScale { scale: at(125) })]
+    for x in nothing {
+        let a = app()
+        a.scale = at(x.0)
+        a.act(x.1.clone())
+        assert a.scale == at(x.0) && a.chores.len() == 0 && a.laid.len() == 1 && a.rows.len() == 1
+    }
+}
+
+test "a launch can have a zoom of its own" {
+    assert patch_gui.read_flags([], .Auto).scale == at(100)
+    assert patch_gui.read_flags([], .Auto, at(125)).scale == at(125)
+    assert patch_gui.read_flags(["--zoom", "90", "cli/cli"], .Auto, at(125)).scale == at(90)
+}
+
+fn listen(macos: bool, mut v: ui.View<patch_gui.Do>) { patch_gui.zoom_shortcuts(macos, mut v) }
+
+/// What a key does, from 110%.
+fn pressed(macos: bool, ch: u8, mods: ui.Mods) -> u64 {
+    let a = app()
+    a.scale = at(110)
+    let scene = ui.Scene.new<patch_gui.Do>(800.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(macos, mut sh, ui.OutlineText {}, listen)
+    let box = Box { a, macos }
+    scene.input_with(mut box, .Key { key: .Char { ch: ch.to_u32() }, mods }, { b, mut v => listen(b.macos, mut v) }, { mut b, move m, move c => b.a.act(move m); c })
+    box.a.scale.pct
+}
+
+/// The keys that zoom, each once.
+fn keys() -> Vec<u8> { ['=', '+', '-', '_', '0'] }
+
+struct Box { a: patch_gui.App, macos: bool }
+
+test "Command zooms on macOS, and Ctrl on Windows and Linux, which ui calls the same" {
+    for macos in [true, false] {
+        for shift in [false, true] {
+            let m = ui.Mods { cmd: true, shift }
+            assert pressed(macos, '=', m) == 125 && pressed(macos, '+', m) == 125 && pressed(macos, '-', m) == 100
+        }
+        assert pressed(macos, '_', ui.Mods { cmd: true, shift: true }) == 100
+        assert pressed(macos, '0', ui.Mods { cmd: true }) == 100
+        for ch in keys() {
+            for m in [ui.Mods {}, ui.Mods { shift: true }, ui.Mods { opt: true }, ui.Mods { cmd: true, opt: true }, ui.Mods { cmd: true, ctrl: true }] { assert pressed(macos, ch, m) == 110 }
+        }
+    }
+}
+
+test "Ctrl zooms on macOS too, but the Windows key doesn't elsewhere" {
+    for shift in [false, true] {
+        let m = ui.Mods { ctrl: true, shift }
+        assert pressed(true, '=', m) == 125 && pressed(true, '+', m) == 125 && pressed(true, '-', m) == 100
+        for ch in keys() { assert pressed(false, ch, m) == 110 }
+    }
+    assert pressed(true, '0', ui.Mods { ctrl: true }) == 100
+}
+
+layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
+
+/// The main loop's part in zooming, with a real window that nobody sees.
+fn turn(mut r: ui.app.Runner<ui.app.Main, patch_gui.Do>, mut z: patch_gui.Zoom, mut a: patch_gui.App, mut ruler: patch_gui.Ruler) needs { ui.WindowHost } {
+    let _ = r.next(mut a,
+        { s, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, s.w, s.h, true, z.applied)) },
+        { _, s, mut v => draw(s, mut v) },
+        { mut s, move act, mut c => s.step(move act, mut c) })
+    z.watch(mut r)
+    let _ = z.apply(mut r, mut a, mut ruler)
+}
+
+test "a real window keeps its size on the screen through every zoom" {
+    provide { ui.WindowHost } {
+        for size in [[1280.0f32, 860.0], [640.0, 400.0]] {
+            let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let a = patch_gui.App.new(.Home { search: "" }, true, 0)
+            a.w = size[0]
+            a.h = size[1]
+            let z = patch_gui.Zoom.new()
+            let ruler = patch_gui.Ruler.new()
+            turn(mut r, mut z, mut a, mut ruler)
+            // Without a graphics driver there is no window at all.
+            if !r.is_open(ui.app.MAIN) { assert r.has_open_error(ui.app.MAIN); return }
+            assert z.phys == size
+            for by in [1i32, -1, 1] {
+                while a.scale.step(by) is .Some(next) {
+                    a.act(.SetScale { scale: next })
+                    // The first of these takes the scale over, and in the others the runner sees the new minimum.
+                    for _ in 0..3 { turn(mut r, mut z, mut a, mut ruler) }
+                    let want = patch_gui.zoom_logical_size(size, next.factor(), std.os.macos())
+                    assert a.scale == next && z.applied == next && z.phys == size && [a.w, a.h] == want
+                    let info = r.window(ui.app.MAIN) ?? ui.WindowInfo {}
+                    assert info.w == want[0] && info.h == want[1]
+                    let seen: f32 = 0.0
+                    let px: [u32; 2] = [0, 0]
+                    let _ = r.with_window(ui.app.MAIN) { mut w =>
+                        seen = w.ui_scale()
+                        let p = w.pixel_size()
+                        px = [p.w, p.h]
+                    }
+                    assert std.f32.abs(seen - next.factor()) < 0.001
+                    if px[0] > 0 && !std.os.macos() { assert std.f32.abs(px[0].to_f32() - size[0]) <= 1.0 && std.f32.abs(px[1].to_f32() - size[1]) <= 1.0 }
+                }
+            }
+        }
+    }
+}

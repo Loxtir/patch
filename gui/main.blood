@@ -1,15 +1,15 @@
 /// Patch on the desktop.
 ///
 /// `patch-gui [owner/name | address]` opens there. `--auto`, `--light` and `--dark` pick a
-/// theme for this time only, and `--shot FILE` saves a picture of the page once it has loaded, then
-/// quits.
+/// theme for this time only, `--zoom 125` a zoom, and `--shot FILE` saves a picture of the page
+/// once it has loaded, then quits.
 namespace patch_gui
 
-pub struct Flags { page: patch.Page, theme: ThemeMode, shot: str, w: f32, h: f32, down: f32, flips: Vec<str>, split: bool, menu: Menu }
+pub struct Flags { page: patch.Page, theme: ThemeMode, scale: Scale, shot: str, w: f32, h: f32, down: f32, flips: Vec<str>, split: bool, menu: Menu }
 
-/// `kept` is the theme that was chosen before.
-pub fn read_flags(args: Vec<str>, kept: ThemeMode) -> Flags {
-    let f = Flags { page: .Home { search: "" }, theme: kept, shot: "", w: 1280.0, h: 860.0, down: 0.0, flips: [], split: false, menu: .None }
+/// `kept` is the theme that was chosen before, and `scale` the zoom.
+pub fn read_flags(args: Vec<str>, kept: ThemeMode, scale: Scale = Scale.default()) -> Flags {
+    let f = Flags { page: .Home { search: "" }, theme: kept, scale, shot: "", w: 1280.0, h: 860.0, down: 0.0, flips: [], split: false, menu: .None }
     let i: u64 = 0
     while i < args.len() {
         let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
@@ -17,6 +17,7 @@ pub fn read_flags(args: Vec<str>, kept: ThemeMode) -> Flags {
             "--auto" => f.theme = .Auto
             "--light" => f.theme = .Light
             "--dark" => f.theme = .Dark
+            "--zoom" => { f.scale = Scale.parse(next); i += 1 }
             "--split" => f.split = true
             "--menu" => { f.menu = if next == "clone" { .Clone } else if next == "app" { .App } else if next == "theme" { .Theme } else if next == "labels" { .Labels } else if next == "assignees" { .Assignees } else { .Refs }; i += 1 }
             "--shot" => { f.shot = next; i += 1 }
@@ -62,6 +63,14 @@ priv fn kept_prefetch() -> PrefetchMode needs { std.sys.Env, std.sys.Fs } {
     PrefetchMode.parse(words ?? "")
 }
 
+/// Where the zoom is remembered.
+priv fn scale_file() -> str needs { std.sys.Env } { std.path.join(std.path.join(std.sys.config_dir() ?? std.sys.temp_dir(), "patch"), "scale") }
+
+priv fn kept_scale() -> Scale needs { std.sys.Env, std.sys.Fs } {
+    let words: Option<str> = try std.sys.Fs.read_text(scale_file())
+    Scale.parse(words ?? "")
+}
+
 /// Writes a choice where the next start finds it.
 priv fn keep(at: str, choice: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.make_dir_all(std.path.parent(at) ?? "")
@@ -82,7 +91,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost } {
         let args = std.os.args()
         if args.len() > 0 && args[0] == "--version" { let _ = try std.sys.Stdio.write_out("${patch.VERSION}\n"); return 0 }
-        let flags = read_flags(args, kept_theme())
+        let flags = read_flags(args, kept_theme(), kept_scale())
         let gh = patch.find_gh()
         let icons = save_icons()
         provide { patch.GitHub.Cli(move gh) } { run(flags, icons) }
@@ -161,15 +170,16 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
     status
 }
 
-/// The narrowest the window goes.
-pub const MIN_W: f32 = 640.0
+/// Linux names the app after the window's first title.
+priv const FIRST_TITLE: str = "Patch GUI"
 
-/// How the window opens. Its toolbar is empty: on macOS it makes the title bar as tall as the top
-/// bar, which centres the traffic lights in it. On Windows it would replace the system's title bar.
-pub fn window_spec(macos: bool, w: f32, h: f32, dark: bool) -> ui.app.WindowSpec {
+/// How the window opens, and the least it can be at the scale it has. Its toolbar is empty: on macOS
+/// it makes the title bar as tall as the top bar, which centres the traffic lights in it. On Windows
+/// it would replace the system's title bar.
+pub fn window_spec(macos: bool, w: f32, h: f32, dark: bool, scale: Scale) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.Size { w, h }, min: .Some(ui.Size { w: MIN_W, h: 400.0 }),
+            initial_size: ui.Size { w, h }, min: .Some(least_size(scale)),
             toolbar: if macos { .Unified { sidebar_w: 0.0 } } else { .None },
         },
         theme: if dark { .Dark } else { .Light },
@@ -233,6 +243,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     let a = App.new_with_disk(flags.page.clone(), system_dark, now(), now_ms(), disk.seed_entries(), wall_ms)
     a.wear(flags.theme)
     a.prefetch_mode = prefetch
+    a.scale = flags.scale
     a.w = flags.w
     a.h = flags.h
     a.split = flags.split
@@ -257,14 +268,23 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     let quiet: u64 = 0
     let theme_sync_until_ms: u64 = 0
     let caret: Option<ui.Rect> = .None
+    let zoom = Zoom.new()
+    if !a.scale.is_default() {
+        // Opened ahead of the first frame, so that already that one is zoomed.
+        r.sh.window_with(ui.app.MAIN, FIRST_TITLE, window_spec(std.os.macos(), flags.w, flags.h, a.dark, zoom.applied))
+        r.reconcile_windows()
+        zoom.watch(mut r)
+        let _ = zoom.apply(mut r, mut a, mut ruler)
+    }
     let going = true
     while going {
         a.now = now()
         a.now_ms = now_ms()
         going = r.next(mut a,
             { s, mut sh =>
-                // Linux names the app after the window's first title.
-                sh.window_with(ui.app.MAIN, if named { s.title() } else { "Patch GUI" }, window_spec(std.os.macos(), flags.w, flags.h, s.dark))
+                // The scale the window has, not the one it is about to get: a minimum for a smaller one
+                // would make the window grow.
+                sh.window_with(ui.app.MAIN, if named { s.title() } else { FIRST_TITLE }, window_spec(std.os.macos(), flags.w, flags.h, s.dark, zoom.applied))
                 sh.on_change { info => .Window { w: info.w, h: info.h, focused: info.focused } }
                 // Answers come from other threads, retries wait on monotonic backoff, and a pointer that
                 // rests on a link sends nothing by itself.
@@ -289,6 +309,9 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         a.now_ms = now_ms()
         let changed = !named
         named = true
+        // Before anything is measured below.
+        zoom.watch(mut r)
+        if zoom.apply(mut r, mut a, mut ruler) { changed = true; caret = .None }
         while move (news.try_recv()) is .Ok(u) { a.hear(move u); changed = true }
         while move (themes.try_recv()) is .Ok(dark) {
             theme_sync_until_ms = 0
@@ -361,8 +384,9 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 painting -= 1
                 let Art { url, w: aw, h: ah, pw, ph, rgba, texts, vb_x, vb_y, vb_w, vb_h } = move x
                 let id = if aw == 0 { ui.ImageId.none() } else { w.upload_image(rgba, pw.to_u64(), ph.to_u64()) }
+                let words = texts.clone()
                 measure_texts(mut texts, w)
-                a.show(url, move Picture { id, w: aw.to_f32(), h: ah.to_f32(), texts, vb_x, vb_y, vb_w, vb_h })
+                a.show(url, move Picture { id, w: aw.to_f32(), h: ah.to_f32(), texts, words, vb_x, vb_y, vb_w, vb_h })
                 changed = true
             }
             if a.prepare(mut ruler, w) { changed = true }
@@ -383,6 +407,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                     keep(theme_file(), mode.name())
                 }
                 .KeepPrefetch { mode } => keep(prefetch_file(), mode.name())
+                // Not when the window couldn't, or was asked for yet another.
+                .KeepScale { scale } => if scale == a.scale { keep(scale_file(), "${scale.pct}") }
                 .CheckUpdate => { let _ = ask_update.try_send(()) }
                 // A second click may be waiting too, and one new copy is enough.
                 .Restart => if going {

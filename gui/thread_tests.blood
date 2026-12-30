@@ -104,3 +104,84 @@ test "the main loop finds the diff" {
         assert s.rect_of(a.long_id(inner())) is .Some(r) && r.w == a.diff_w() && r.x + r.w == w - 24.0
     }
 }
+
+test "a pull request's header fits the narrowest zoomed window" {
+    for w in [400.0f32, 457.0, 519.0, 520.0, 581.0, 639.0] {
+        let s = show(on_tab(.Talk, w, true))
+        let end: f32 = 0.0
+        for name in ["Conversation", "Commits", "Checks", "Files"] {
+            let .Some(r) = s.rect_of(head().child("tabs").child("b").child(name)) else { assert false; return }
+            // Its words are whole: none of it is squeezed.
+            assert r.x >= end && r.w >= name.len().to_f32() * 6.0
+            end = r.x + r.w
+        }
+        assert end <= w - 24.0
+        assert s.rect_of(head().child("ends")) is .Some(r) && r.x == 24.0 && r.w == w - 48.0
+    }
+    assert show(on_tab(.Talk, 640.0, true)).rect_of(head().child("ends")) is .None
+}
+
+fn front_answer(q: patch.Query, branch: str) -> Option<patch.Answer> {
+    match q {
+        .Repo { .. } => .Some(.Repo { info: patch.RepoInfo { id: repo(), branch: branch.clone(), stars: 47_300, forks: 9_100, watchers: 1_234, branches: 312, tags: 248, ..patch_gui.press_tests.about() } })
+        .Dir { .. } => .Some(.Dir { entries: [], newest: .Some(patch.Commit { sha: "abc1234", title: "Count twice", body: "", author: person("mona"), at: NOW - 3600, check: .Passed, parents: [] }), all: 12_345 })
+        _ => .None
+    }
+}
+
+fn on_front(w: f32, branch: str) -> patch_gui.App {
+    let a = patch_gui.App.new(.Code { repo: repo(), rev: "", path: "" }, true, NOW)
+    a.w = w
+    a.h = 900.0
+    loop {
+        let jobs = a.store.take_jobs()
+        if jobs.len() == 0 { break }
+        for q in jobs { if front_answer(q, branch) is .Some(x) { a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } }
+    }
+    a
+}
+
+test "a repository's front page fits the narrowest zoomed window" {
+    let front = inner().child("front")
+    let tools = front.child("cols").child("main").child("tools")
+    for w in [400.0f32, 457.0, 519.0, 639.0] {
+        for branch in ["main", "feature/a-branch-with-a-long-name"] {
+            let s = show(on_front(w, branch))
+            let end: f32 = 24.0
+            for key in ["Watch", "Fork", "Star"] {
+                let .Some(r) = s.rect_of(front.child("tallies").child(key)) else { assert false; return }
+                // The icon, the count and the space around them.
+                assert r.x >= end && r.w >= 70.0
+                end = r.x + r.w
+            }
+            assert end <= w - 24.0
+            let .Some(at) = s.rect_of(tools.child("ref")) else { assert false; return }
+            let .Some(find) = s.rect_of(tools.child("find")) else { assert false; return }
+            let .Some(clone_) = s.rect_of(tools.child("clone")) else { assert false; return }
+            assert at.w >= 85.0 && find.x >= at.x + at.w && find.w >= 70.0
+            assert clone_.x >= find.x + find.w && clone_.x + clone_.w == w - 24.0
+        }
+    }
+    // What opens from the row stays in the window, and moves nothing.
+    for w in [400.0f32, 519.0, 640.0, 900.0, 1280.0] {
+        let a = on_front(w, "main")
+        let shut = show(a).rect_of(tools.child("clone"))
+        a.menu = .Clone
+        let s = show(a)
+        assert s.rect_of(tools.child("clone")) == shut
+        assert s.rect_of(tools.child("clone").child("menu")) is .Some(m) && m.x >= 24.0 && m.x + m.w <= w - 24.0
+        a.menu = .None
+        a.file_words = "x"
+        assert show(a).rect_of(tools.child("find").child("found")) is .Some(m) && m.x >= 24.0 && m.x + m.w <= w - 24.0
+    }
+    let s = show(on_front(640.0, "main"))
+    assert s.rect_of(front.child("tallies")) is .None
+    assert s.rect_of(tools.child("Branches")) is .Some(_)
+}
+
+test "a long branch name is cut between letters" {
+    assert patch_gui.cut_short("main", 14) == "main"
+    assert patch_gui.cut_short("fourteen-chars", 14) == "fourteen-chars"
+    assert patch_gui.cut_short("fifteen-letters", 14) == "fifteen-lette…"
+    assert patch_gui.cut_short("éééé", 3) == "éé…"
+}

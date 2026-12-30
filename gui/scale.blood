@@ -1,0 +1,124 @@
+/// How large everything in the window is drawn, and the sums that keep the window itself as it is
+/// while that changes.
+namespace patch_gui
+
+/// What `ui` can do on macOS, Windows and Linux alike.
+pub const MIN_PCT: u64 = 75
+pub const MAX_PCT: u64 = 160
+pub const DEFAULT_PCT: u64 = 100
+
+/// Where zooming in and out stops, from small to large.
+pub const ZOOM_STEPS: [u64; 9] = [75, 85, 90, 100, 110, 125, 140, 150, 160]
+
+/// A whole percentage, from `MIN_PCT` to `MAX_PCT`.
+@derive(Copy, Eq, Show)
+pub struct Scale { pub pct: u64 = DEFAULT_PCT }
+
+pub fn Scale.default() -> Scale { Scale { pct: DEFAULT_PCT } }
+
+pub fn Scale.from_pct(pct: u64) -> Option<Scale> { if pct >= MIN_PCT && pct <= MAX_PCT { .Some(Scale { pct }) } else { .None } }
+
+/// Reads a percentage as it was kept. Whatever else was kept is 100%.
+pub fn Scale.parse(s: str) -> Scale {
+    let words = s.trim()
+    let digits = if words.ends_with("%") { words[0..words.len() - 1].clone() } else { words.clone() }
+    Scale.from_pct(std.num.parse_u64(digits) ?? DEFAULT_PCT) ?? Scale.default()
+}
+
+/// In thousandths, as `ui.Window.set_ui_scale` takes it.
+pub fn Scale.milli(s: Scale) -> u64 { s.pct * 10 }
+
+pub fn Scale.factor(s: Scale) -> f32 { s.pct.to_f32() / 100.0 }
+
+pub fn Scale.label(s: Scale) -> str { "${s.pct}%" }
+
+pub fn Scale.is_default(s: Scale) -> bool { s.pct == DEFAULT_PCT }
+
+/// The next stop up (`by > 0`) or down (`by < 0`), also from between two stops. None past the last.
+pub fn Scale.step(s: Scale, by: i32) -> Option<Scale> {
+    if by > 0 { for pct in ZOOM_STEPS { if pct > s.pct { return .Some(Scale { pct }) } } }
+    if by < 0 {
+        let i = ZOOM_STEPS.len()
+        while i > 0 {
+            i -= 1
+            if ZOOM_STEPS[i] < s.pct { return .Some(Scale { pct: ZOOM_STEPS[i] }) }
+        }
+    }
+    .None
+}
+
+pub fn Scale.can_step(s: Scale, by: i32) -> bool { s.step(by) is .Some(_) }
+
+/// The keys that zoom. Everywhere it is the key other shortcuts use, which `ui` calls `cmd`: Command
+/// on macOS, and Ctrl on Windows and Linux. On macOS Ctrl does the same; elsewhere `ui` calls the
+/// Windows key `ctrl`, and that one is the system's.
+///
+/// `ui` names the key without Shift, so `+` arrives as `=` with Shift on most keyboards. It is itself
+/// on a number pad, and where it has a key of its own. X11 with a changed keymap names the character.
+pub fn zoom_keys(macos: bool) -> Vec<(ui.KeyIn, ui.Mods, Do)> {
+    let out: Vec<(ui.KeyIn, ui.Mods, Do)> = []
+    let held: Vec<ui.Mods> = [ui.Mods { cmd: true }]
+    if macos { held.push(ui.Mods { ctrl: true }) }
+    for m in held {
+        let shifted = ui.Mods { shift: true, ..m }
+        out.push((.Char { ch: '=' }, m, .ZoomIn))
+        out.push((.Char { ch: '=' }, shifted, .ZoomIn))
+        out.push((.Char { ch: '+' }, m, .ZoomIn))
+        out.push((.Char { ch: '+' }, shifted, .ZoomIn))
+        out.push((.Char { ch: '-' }, m, .ZoomOut))
+        out.push((.Char { ch: '-' }, shifted, .ZoomOut))
+        out.push((.Char { ch: '_' }, shifted, .ZoomOut))
+        out.push((.Char { ch: '0' }, m, .ZoomReset))
+    }
+    out
+}
+
+/// The least the window can be on the screen, whatever the zoom.
+pub const MIN_W: f32 = 640.0
+pub const MIN_H: f32 = 400.0
+
+/// The same in the points of a zoomed window. Rounded down, so that it never asks for more than the
+/// window has.
+pub fn least_size(s: Scale) -> ui.Size { ui.Size { w: std.f32.floor(MIN_W / s.factor()), h: std.f32.floor(MIN_H / s.factor()) } }
+
+/// How large a window that takes `phys` points of the screen is in its own points. Windows and Linux
+/// count those whole; macOS (`fine`) tells them in sixteenths.
+pub fn zoom_logical_size(phys: [f32; 2], scale: f32, fine: bool) -> [f32; 2] {
+    let s = if scale > 0.0 { scale } else { 1.0 }
+    let unit: f32 = if fine { 16.0 } else { 1.0 }
+    let w = std.num.max(std.f32.round(phys[0] / s * unit) / unit, 10.0)
+    let h = std.num.max(std.f32.round(phys[1] / s * unit) / unit, 10.0)
+    [w, h]
+}
+
+/// What the last zoom made of the window's size.
+@derive(Copy)
+pub struct ZoomResize {
+    /// The size it asked for, and what that takes of the screen.
+    pub want: [f32; 2]
+    pub phys: [f32; 2]
+    /// The size just before. X11 can report it once more, at the new scale, on the way to `want`.
+    pub before: [f32; 2]
+    /// The window hasn't answered yet, and may round differently.
+    pub fresh: bool = true
+}
+
+priv fn is_near(a: [f32; 2], b: [f32; 2], slack: f32) -> bool { std.f32.abs(a[0] - b[0]) <= slack && std.f32.abs(a[1] - b[1]) <= slack }
+
+/// Learns from the window's size `vp`, in its own points, what it takes of the screen. The size that a
+/// zoom asked for is no news: it stands for what the window took before, without the rounding, so
+/// zooming back and forth never moves the window's edges. False when a person resized it.
+pub fn update_phys_size(mut phys: [f32; 2], mut zoomed: Option<ZoomResize>, vp: [f32; 2], scale: f32) -> bool {
+    if zoomed is .Some(z) {
+        if is_near(vp, z.want, if z.fresh { 1.5 } else { 0.25 }) {
+            phys = z.phys
+            zoomed = .Some(ZoomResize { fresh: false, ..z })
+            return true
+        }
+        if z.fresh && vp == z.before { return true }
+        zoomed = .Some(ZoomResize { fresh: false, ..z })
+    }
+    let s = if scale > 0.0 { scale } else { 1.0 }
+    phys = [vp[0] * s, vp[1] * s]
+    false
+}
