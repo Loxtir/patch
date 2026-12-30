@@ -91,6 +91,7 @@ priv fn tabs(s: State, l: Look, w: u64, mut v: tui.View<Do>) {
 priv fn section_of(s: State, repo: patch.RepoId) -> u64 {
     match s.page {
         .Tickets { pulls, .. } => if pulls { 2 } else { 1 }
+        .NewIssue { .. } => 1
         .Thread { number, .. } => if s.store.thread(repo, number) is .Some(t) && t.pull is .Some(_) { 2 } else { 1 }
         .Actions { .. } | .Run { .. } => 3
         _ => 0

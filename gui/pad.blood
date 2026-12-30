@@ -1,0 +1,545 @@
+/// A box to write several lines in. The toolkit's own field has one line, so this one keeps its
+/// text, selection and undo here, and wraps it by columns of a fixed-width font. That way where a
+/// click lands and where the caret goes are worked out from the text alone, without a window.
+namespace patch_gui
+
+/// One row on screen: bytes `lo..hi` of the text. `soft` when the line goes on in the next row.
+@derive(Copy, Eq, Show)
+pub struct PadRow { pub lo: u64, pub hi: u64, pub soft: bool }
+
+/// The size of what a pad is drawn in.
+@derive(Copy)
+pub struct Sheet { pub w: f32, pub cols: u64, pub adv: f32 }
+
+pub const PAD_PT: f32 = 13.0
+pub const PAD_LEAD: f32 = 20.0
+pub const PAD_X: f32 = 12.0
+pub const PAD_Y: f32 = 10.0
+/// It grows with its text between these, and scrolls after that.
+pub const PAD_MIN_H: f32 = 240.0
+pub const PAD_MAX_H: f32 = 480.0
+
+/// `adv` is how wide a character of 12 point code is.
+pub fn Sheet.of(w: f32, adv: f32) -> Sheet {
+    let wide = adv * PAD_PT / 12.0
+    // The caret after the last column needs room too.
+    Sheet { w, cols: columns(w - PAD_X * 2.0 - 2.0, wide), adv: wide }
+}
+
+pub fn Sheet.h(_g: Sheet, rows: u64) -> f32 { std.num.clamp(rows.to_f32() * PAD_LEAD + PAD_Y * 2.0, PAD_MIN_H, PAD_MAX_H) }
+
+/// How far it can scroll.
+pub fn Sheet.most(g: Sheet, rows: u64) -> f32 { std.num.max(rows.to_f32() * PAD_LEAD + PAD_Y * 2.0 - g.h(rows), 0.0) }
+
+/// What a key, the pointer or an input method does to a pad.
+@derive(Eq)
+pub enum Stroke {
+    Insert { text: str }
+    Edit { key: ui.EditKey }
+    /// Up or down, by a row, a windowful, or as far as it goes.
+    Climb { down: bool, by: Climb, extend: bool }
+    Press { x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    Release
+    Wheel { dy: f32 }
+    Focus { on: bool }
+    /// What an input method is still composing. `caret` is a place in it.
+    Compose { text: str, caret: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum Climb { Row, Screen, All }
+
+/// What a pad needs from the window.
+pub enum PadAsk { None, Copy { text: str }, Paste }
+
+/// One step of undo: `old` became `new` at `at`. The rest is the selection before it.
+priv struct Change { at: u64, old: str, new: str, anchor: u64, caret: u64 }
+
+priv const MOST_UNDO: u64 = 500
+priv const MOST_UNDO_BYTES: u64 = 1_048_576
+
+pub struct Pad {
+    pub text: str = ""
+    /// The selection is between these, and empty when they are equal.
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+    /// Between two rows of one line, the caret is at the end of the first and not the start of the second.
+    priv tail: bool = false
+    /// The column that going up and down keeps to.
+    priv aim: Option<f32> = .None
+    priv undo: Vec<Change> = []
+    priv redo: Vec<Change> = []
+    /// Whether the last change may still grow, so that a typed word is undone at once.
+    priv grows: bool = false
+    pub composing: str = ""
+    priv composing_at: u64 = 0
+    pub focused: bool = false
+    pub dragging: bool = false
+    /// What was first pressed, and by how many clicks: a drag goes on by words or lines.
+    priv from: u64 = 0
+    priv from_end: u64 = 0
+    priv clicks: u32 = 1
+    /// How far it is scrolled.
+    pub top: f32 = 0.0
+}
+
+/// How far a character reaches, and how many columns it takes at column `col`.
+priv fn cell(s: str, bytes: [u8], at: u64, col: u64) -> (u64, u64) {
+    let b = s.byte(at)
+    if b == '\t' { return (at + 1, 4 - col % 4) }
+    if b < 128 && (at + 1 >= s.len() || s.byte(at + 1) < 128) { return (at + 1, 1) }
+    let next = ui.next_utf8_cluster(bytes, at, s.len())
+    (next, if std.text.str_width_range(s, at, next) > 1 { 2 } else { 1 })
+}
+
+/// The rows of a text at `cols` columns. Lines break after spaces, which may stick out, and
+/// anywhere in a word that is longer than a row.
+pub fn pad_rows(s: str, cols: u64) -> Vec<PadRow> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<PadRow> = []
+    let lo: u64 = 0
+    let at: u64 = 0
+    let col: u64 = 0
+    let gap: u64 = 0
+    while at < s.len() {
+        if s.byte(at) == '\n' {
+            out.push(PadRow { lo, hi: at, soft: false })
+            at += 1
+            lo = at
+            gap = at
+            col = 0
+            continue
+        }
+        let (next, n) = cell(s, bytes, at, col)
+        let is_blank = s.byte(at) == ' ' || s.byte(at) == '\t'
+        if col + n > cols && !is_blank && at > lo {
+            let cut = if gap > lo { gap } else { at }
+            out.push(PadRow { lo, hi: cut, soft: true })
+            lo = cut
+            gap = cut
+            col = column_at(s, bytes, cut, at)
+            continue
+        }
+        col += n
+        at = next
+        if is_blank || n == 2 { gap = at }
+    }
+    out.push(PadRow { lo, hi: s.len(), soft: false })
+    out
+}
+
+/// The column of `at` in the row that starts at `lo`.
+priv fn column_at(s: str, bytes: [u8], lo: u64, at: u64) -> u64 {
+    let col: u64 = 0
+    let i = lo
+    while i < at { let (next, n) = cell(s, bytes, i, col); col += n; i = next }
+    col
+}
+
+/// The place in a row that is nearest to a column.
+priv fn nearest(s: str, r: PadRow, want: f32) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let col: u64 = 0
+    let i = r.lo
+    while i < r.hi {
+        let (next, n) = cell(s, bytes, i, col)
+        if want < col.to_f32() + n.to_f32() / 2.0 { return i }
+        col += n
+        i = next
+    }
+    r.hi
+}
+
+/// Text without what a pad can't show: other systems' line ends, and control characters.
+pub fn pad_clean(s: str) -> str {
+    let plain = true
+    for i in 0..s.len() { let b = s.byte(i); if b < 32 && b != '\n' && b != '\t' || b == 127 { plain = false; break } }
+    if plain { return s.clone() }
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\r' { if !(i + 1 < s.len() && s.byte(i + 1) == '\n') { out.push('\n') }; continue }
+        if b >= 32 && b != 127 || b == '\n' || b == '\t' { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn Pad.selection(p: Pad) -> (u64, u64) { if p.anchor < p.caret { (p.anchor, p.caret) } else { (p.caret, p.anchor) } }
+
+pub fn Pad.selected(p: Pad) -> str { let (lo, hi) = p.selection(); p.text[lo..hi].clone() }
+
+/// The text on screen, which has in it what an input method is composing.
+pub fn Pad.shown(p: Pad) -> str {
+    if p.composing.is_empty() { return p.text.clone() }
+    let (lo, hi) = p.selection()
+    "${p.text[0..lo]}${p.composing}${p.text[hi..p.text.len()]}"
+}
+
+/// Where the caret is drawn: its row, and its column there.
+pub fn Pad.caret_at(p: Pad, g: Sheet) -> (u64, u64) {
+    let s = p.shown()
+    let rows = pad_rows(s, g.cols)
+    let (lo, _) = p.selection()
+    let at = if p.composing.is_empty() { p.caret } else { lo + p.composing_at }
+    let r = row_of(rows, at, p.tail)
+    (r, column_at(s, std.bytes.of_str(s), rows[r].lo, at))
+}
+
+priv fn row_of(rows: Vec<PadRow>, at: u64, tail: bool) -> u64 {
+    let r = rows.len() - 1
+    while r > 0 && rows[r].lo > at { r -= 1 }
+    if tail && r > 0 && rows[r].lo == at && rows[r - 1].soft { r - 1 } else { r }
+}
+
+/// The text's line around `at`, without its line end.
+priv fn line_around(s: str, at: u64) -> (u64, u64) {
+    let lo = at
+    while lo > 0 && s.byte(lo - 1) != '\n' { lo -= 1 }
+    let hi = at
+    while hi < s.len() && s.byte(hi) != '\n' { hi += 1 }
+    (lo, hi)
+}
+
+/// Does what was asked. A `locked` one can be read and copied from, and not changed.
+pub fn Pad.take(mut p: Pad, move s: Stroke, g: Sheet, locked: bool) -> PadAsk {
+    if locked && s is .Insert { .. } | .Compose { .. } | .Edit { key: .Delete { .. } } | .Edit { key: .Cut } | .Edit { key: .Paste } | .Edit { key: .Undo } | .Edit { key: .Redo } { return .None }
+    let ask: PadAsk = .None
+    let follow = true
+    match move s {
+        .Insert { text } => { p.dragging = false; p.stop_composing(); p.put(pad_clean(text)) }
+        .Compose { text, caret } => {
+            p.dragging = false
+            p.composing_at = if caret > text.len() { text.len() } else { caret }
+            p.composing = text
+            p.tail = false
+        }
+        .Edit { key } => { p.dragging = false; p.stop_composing(); ask = p.edit(key, g) }
+        .Climb { down, by, extend } => { p.dragging = false; p.stop_composing(); p.climb(down, by, extend, g) }
+        .Press { x, y, clicks, extend } => {
+            p.stop_composing()
+            p.dragging = true
+            p.press(x, y, clicks, extend, g)
+        }
+        .Drag { x, y } => if p.dragging { p.drag(x, y, g) }
+        .Release => { p.dragging = false; follow = false }
+        .Wheel { dy } => { p.top += dy; follow = false }
+        .Focus { on } => {
+            p.focused = on
+            p.grows = false
+            follow = false
+            if !on { p.stop_composing(); p.dragging = false }
+        }
+    }
+    p.settle(g, follow)
+    ask
+}
+
+/// Keeps the scrolling inside the text, and the caret inside the window when it was moved.
+pub fn Pad.settle(mut p: Pad, g: Sheet, follow: bool) {
+    let n = pad_rows(p.shown(), g.cols).len()
+    if follow {
+        let (r, _) = p.caret_at(g)
+        let y = r.to_f32() * PAD_LEAD
+        let h = g.h(n)
+        if y < p.top { p.top = y }
+        if y + PAD_LEAD + PAD_Y * 2.0 > p.top + h { p.top = y + PAD_LEAD + PAD_Y * 2.0 - h }
+    }
+    p.top = std.num.clamp(p.top, 0.0, g.most(n))
+}
+
+priv fn Pad.stop_composing(mut p: Pad) { p.composing = ""; p.composing_at = 0 }
+
+/// Moves the caret, and the selection's other end with it unless it `extend`s.
+priv fn Pad.move_to(mut p: Pad, at: u64, extend: bool) {
+    p.caret = at
+    if !extend { p.anchor = at }
+    p.tail = false
+    p.aim = .None
+    p.grows = false
+}
+
+/// Types over the selection.
+priv fn Pad.put(mut p: Pad, text: str) {
+    let (lo, hi) = p.selection()
+    if lo == hi && text.is_empty() { return }
+    // Letters that follow each other are one change, and a new word is a new one.
+    let n = p.undo.len()
+    if p.grows && lo == hi && n > 0 && text != "\n" && text.len() <= 16 {
+        let last = p.undo[n - 1].at + p.undo[n - 1].new.len()
+        let was_space = last > 0 && is_space(p.text.byte(last - 1))
+        if last == lo && !p.undo[n - 1].new.is_empty() && !(was_space && !is_space(text.byte(0))) {
+            p.undo[n - 1].new.push(text)
+            p.trim_undo()
+            p.text = "${p.text[0..lo]}$text${p.text[lo..p.text.len()]}"
+            p.move_to(lo + text.len(), false)
+            p.grows = true
+            return
+        }
+    }
+    p.swap(lo, hi, text)
+    p.grows = text.len() <= 16 && text != "\n"
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' }
+
+/// Makes one change that can be undone.
+priv fn Pad.swap(mut p: Pad, lo: u64, hi: u64, with: str) {
+    p.undo.push(Change { at: lo, old: p.text[lo..hi].clone(), new: with.clone(), anchor: p.anchor, caret: p.caret })
+    p.trim_undo()
+    p.redo.clear()
+    p.text = "${p.text[0..lo]}$with${p.text[hi..p.text.len()]}"
+    p.move_to(lo + with.len(), false)
+}
+
+priv fn Pad.trim_undo(mut p: Pad) {
+    let bytes: u64 = 0
+    for c in p.undo { bytes += c.old.len() + c.new.len() }
+    while p.undo.len() > MOST_UNDO || (p.undo.len() > 1 && bytes > MOST_UNDO_BYTES) {
+        bytes -= p.undo[0].old.len() + p.undo[0].new.len()
+        let _ = try p.undo.remove(0)
+    }
+}
+
+priv fn Pad.edit(mut p: Pad, key: ui.EditKey, g: Sheet) -> PadAsk {
+    let (lo, hi) = p.selection()
+    match key {
+        .Move { unit, right, extend } => {
+            // An arrow lets go of a selection at the end it points to.
+            if lo < hi && !extend && unit == .Grapheme { p.move_to(if right { hi } else { lo }, false); return .None }
+            let (at, tail) = p.step(unit, right, g)
+            p.move_to(at, extend)
+            p.tail = tail
+        }
+        .Delete { unit, right } => {
+            if lo < hi { p.swap(lo, hi, ""); return .None }
+            let (at, _) = p.step(unit, right, g)
+            // At the start of a row there is nothing left of it but the line end before it.
+            if at == p.caret && unit == .Line { at = p.step(.Grapheme, right, g).0 }
+            if at == p.caret { return .None }
+            p.erase(at)
+        }
+        .SelectAll => { p.move_to(p.text.len(), false); p.anchor = 0 }
+        .Copy => if lo < hi { return .Copy { text: p.selected() } }
+        .Cut => if lo < hi {
+            let text = p.selected()
+            p.swap(lo, hi, "")
+            return .Copy { text }
+        }
+        .Paste => return .Paste
+        .Undo => if (try p.undo.pop()).ok() is .Some(c) {
+            p.text = "${p.text[0..c.at]}${c.old}${p.text[c.at + c.new.len()..p.text.len()]}"
+            p.move_to(c.caret, false)
+            p.anchor = c.anchor
+            p.redo.push(move c)
+        }
+        .Redo => if (try p.redo.pop()).ok() is .Some(c) {
+            p.text = "${p.text[0..c.at]}${c.new}${p.text[c.at + c.old.len()..p.text.len()]}"
+            p.move_to(c.at + c.new.len(), false)
+            p.undo.push(move c)
+        }
+        .Pass => {}
+    }
+    .None
+}
+
+/// Removes what is between the caret and `to`. Letters removed one after the other are one change.
+priv fn Pad.erase(mut p: Pad, to: u64) {
+    let (lo, hi) = if to < p.caret { (to, p.caret) } else { (p.caret, to) }
+    let n = p.undo.len()
+    if p.grows && n > 0 && p.undo[n - 1].new.is_empty() && p.undo[n - 1].at == hi {
+        p.undo[n - 1].old = "${p.text[lo..hi]}${p.undo[n - 1].old}"
+        p.undo[n - 1].at = lo
+        p.trim_undo()
+        p.text = "${p.text[0..lo]}${p.text[hi..p.text.len()]}"
+        p.move_to(lo, false)
+    } else { p.swap(lo, hi, "") }
+    p.grows = true
+}
+
+/// Where one step leads, and whether that is the end of a row that goes on.
+priv fn Pad.step(p: Pad, unit: ui.CaretUnit, right: bool, g: Sheet) -> (u64, bool) {
+    if unit == .Line {
+        let rows = pad_rows(p.text, g.cols)
+        let r = rows[row_of(rows, p.caret, p.tail)]
+        return if right { (r.hi, r.soft) } else { (r.lo, false) }
+    }
+    (ui.edit_step(std.bytes.of_str(p.text), 0, p.text.len(), p.caret, right, unit), false)
+}
+
+priv fn Pad.climb(mut p: Pad, down: bool, by: Climb, extend: bool, g: Sheet) {
+    let rows = pad_rows(p.text, g.cols)
+    let r = row_of(rows, p.caret, p.tail)
+    let aim = p.aim ?? column_at(p.text, std.bytes.of_str(p.text), rows[r].lo, p.caret).to_f32()
+    let n: u64 = match by { .Row => 1, .Screen => (g.h(rows.len()) / PAD_LEAD).to_u64() - 1, .All => rows.len() }
+    // Past the first and the last row there is the text's own end.
+    if !down && r < n { p.move_to(0, extend); return }
+    if down && r + n >= rows.len() { p.move_to(p.text.len(), extend); return }
+    let to = rows[if down { r + n } else { r - n }]
+    let at = nearest(p.text, to, aim)
+    p.move_to(at, extend)
+    p.tail = to.soft && at == to.hi
+    p.aim = .Some(aim)
+}
+
+/// The place under a point, and whether that is the end of a row that goes on.
+priv fn Pad.under(p: Pad, x: f32, y: f32, g: Sheet) -> (u64, bool) {
+    let rows = pad_rows(p.text, g.cols)
+    let down = (y - PAD_Y + p.top) / PAD_LEAD
+    let r: u64 = if down <= 0.0 { 0 } else { down.to_u64() }
+    if r >= rows.len() { r = rows.len() - 1 }
+    let at = nearest(p.text, rows[r], (x - PAD_X) / g.adv)
+    (at, rows[r].soft && at == rows[r].hi)
+}
+
+/// What `clicks` clicks at a place select.
+priv fn Pad.around(p: Pad, at: u64, clicks: u32) -> (u64, u64) {
+    if clicks < 2 { return (at, at) }
+    let (lo, hi) = line_around(p.text, at)
+    if clicks > 2 { return (lo, if hi < p.text.len() { hi + 1 } else { hi }) }
+    let (a, b) = ui.edit_run(std.bytes.of_str(p.text), lo, hi - lo, at - lo)
+    (lo + a, lo + b)
+}
+
+priv fn Pad.press(mut p: Pad, x: f32, y: f32, clicks: u32, extend: bool, g: Sheet) {
+    let (at, tail) = p.under(x, y, g)
+    p.clicks = clicks
+    if extend {
+        p.move_to(at, true)
+        p.from = p.anchor
+        p.from_end = p.anchor
+        p.clicks = 1
+    } else {
+        let (lo, hi) = p.around(at, clicks)
+        p.from = lo
+        p.from_end = hi
+        p.move_to(hi, false)
+        p.anchor = lo
+    }
+    p.tail = tail && p.caret == at
+}
+
+priv fn Pad.drag(mut p: Pad, x: f32, y: f32, g: Sheet) {
+    let (at, tail) = p.under(x, y, g)
+    let (lo, hi) = p.around(at, p.clicks)
+    if lo < p.from { p.anchor = p.from_end; p.move_to(lo, true) } else {
+        p.anchor = p.from
+        p.move_to(if hi > p.from_end { hi } else { p.from_end }, true)
+    }
+    p.tail = tail && p.caret == at
+}
+
+/// How far down a row is drawn.
+pub fn Pad.row_y(p: Pad, r: u64) -> f32 { PAD_Y + r.to_f32() * PAD_LEAD - p.top }
+
+/// What a pad listens for.
+pub fn pad_mask() -> ui.InputMask {
+    ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel).with(.Wheel).with(.Key).with(.Text).with(.Composing).with(.Focus).with(.Blur)
+}
+
+/// What a key does in a pad, or `.None` for one that isn't about text.
+pub fn pad_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Stroke> {
+    if mods.cmd && key is .Home | .End { return .Some(.Climb { down: key is .End, by: .All, extend: mods.shift }) }
+    if key is .Up | .Down && !mods.ctrl { return .Some(.Climb { down: key is .Down, by: if mods.cmd && std.os.macos() { .All } else { .Row }, extend: mods.shift }) }
+    if key is .PageUp | .PageDown { return .Some(.Climb { down: key is .PageDown, by: .Screen, extend: mods.shift }) }
+    if !mods.cmd && !mods.ctrl {
+        if key is .Enter { return .Some(.Insert { text: "\n" }) }
+        if key is .Space { return .Some(.Insert { text: " " }) }
+    }
+    let edit = ui.edit_key(key, mods)
+    if edit == .Pass { .None } else { .Some(.Edit { key: edit }) }
+}
+
+/// Draws a pad and makes it one to write in.
+pub fn pad(p: Pad, g: Sheet, l: Look, key: str, label: str, hint: str, mut v: ui.View<Do>) needs { Pictures } {
+    let s = p.shown()
+    let bytes = std.bytes.of_str(s)
+    let rows = pad_rows(s, g.cols)
+    let h = g.h(rows.len())
+    let most = g.most(rows.len())
+    let top = std.num.clamp(p.top, 0.0, most)
+    let font = mono(PAD_PT)
+    let st = v.style(ui.Style { bg: .Some(l.canvas), clip_children: true })
+    v.stack(key, ui.Box { w: .Fixed(g.w), h: .Fixed(h), style: st }) { mut v =>
+        let first = (top / PAD_LEAD).to_u64()
+        let last = std.num.min(rows.len(), first + (h / PAD_LEAD).to_u64() + 2)
+        let (lo, hi) = p.selection()
+        let emoji: Vec<(f32, f32, str)> = []
+        if s.is_empty() { let _ = v.paint_text(hint, ui.PaintText { at: ui.Rect { x: PAD_X, y: PAD_Y + 1.0, w: g.w - PAD_X * 2.0, h: PAD_LEAD }, color: l.muted, font }) }
+        for r in first..last {
+            let row = rows[r]
+            let y = PAD_Y + r.to_f32() * PAD_LEAD - top
+            if p.composing.is_empty() && lo < hi && lo <= row.hi && hi > row.lo {
+                let x = column_at(s, bytes, row.lo, std.num.max(lo, row.lo)).to_f32()
+                let end = column_at(s, bytes, row.lo, std.num.min(hi, row.hi)).to_f32()
+                // A selected line end shows as well.
+                if hi > row.hi && !row.soft { end += 0.5 }
+                if end > x { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: PAD_X + x * g.adv, y, w: (end - x) * g.adv, h: PAD_LEAD }, fill: l.accent.with_alpha(0.3) }) }
+            }
+            pad_row(mut v, l, s, bytes, row, y, g, font, mut emoji)
+        }
+        let (r, col) = p.caret_at(g)
+        let x = PAD_X + std.num.min(col, g.cols).to_f32() * g.adv
+        let caret_y = PAD_Y + r.to_f32() * PAD_LEAD - top
+        if !p.composing.is_empty() {
+            let from = column_at(s, bytes, rows[r].lo, std.num.max(lo, rows[r].lo))
+            let to = column_at(s, bytes, rows[r].lo, std.num.min(lo + p.composing.len(), rows[r].hi))
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: PAD_X + from.to_f32() * g.adv, y: caret_y + PAD_LEAD - 2.0, w: (to - from).to_f32() * g.adv, h: 1.0 }, fill: l.fg })
+        }
+        if p.focused { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: caret_y + 1.0, w: 1.5, h: PAD_LEAD - 2.0 }, fill: l.fg }) }
+        if most > 0.0 {
+            let tall = h * h / (h + most)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: g.w - 9.0, y: 2.0 + (h - 4.0 - tall) * top / most, w: 6.0, h: tall }, fill: l.muted.with_alpha(0.5), radius: 3.0 })
+        }
+        for i in 0..emoji.len() {
+            place(mut v, i, emoji[i].0, emoji[i].1) { mut v =>
+                if Pictures.find("$EMOJI${emoji[i].2}") is .Some(pic) { v.image("p", ui.Size { w: 16.0, h: 16.0 }, pic.id); v.describe_image(emoji[i].2) }
+            }
+        }
+    }
+    let dragging = p.dragging
+    v.on_input_masked(pad_mask()) { move e =>
+        match e.kind {
+            .Down { button: .Left, clicks } => .Send(.Write { stroke: .Press { x: e.x, y: e.y, clicks, extend: e.mods.shift } })
+            .Move => if dragging { .Send(.Write { stroke: .Drag { x: e.x, y: e.y } }) } else { .Pass }
+            .Up { button: .Left } | .Cancel => if dragging { .Send(.Write { stroke: .Release }) } else { .Pass }
+            // At either end the page scrolls instead.
+            .Wheel { dy, .. } => if dy < 0.0 && top > 0.0 || dy > 0.0 && top < most { .Send(.Write { stroke: .Wheel { dy } }) } else { .Pass }
+            .Key { key, .. } => if pad_key(key, e.mods) is .Some(stroke) { .Send(.Write { stroke }) } else { .Pass }
+            .Text { text } => .Send(.Write { stroke: .Insert { text } })
+            .Composing { text, caret } => .Send(.Write { stroke: .Compose { text, caret } })
+            .Focus => .Send(.Write { stroke: .Focus { on: true } })
+            .Blur => .Send(.Write { stroke: .Focus { on: false } })
+            _ => .Pass
+        }
+    }
+    v.describe_label(label)
+}
+
+/// Paints one row. A wide character may come from another font, so each has a place of its own.
+priv fn pad_row(mut v: ui.View<Do>, l: Look, s: str, bytes: [u8], row: PadRow, y: f32, g: Sheet, font: ui.Font, mut emoji: Vec<(f32, f32, str)>) {
+    let from = row.lo
+    let from_col: u64 = 0
+    let col: u64 = 0
+    let i = row.lo
+    while i < row.hi {
+        let (next, n) = cell(s, bytes, i, col)
+        if n == 2 || s.byte(i) == '\t' {
+            paint_run(mut v, l, s[from..i], from_col, y, g, font)
+            if n == 2 && s.byte(i) != '\t' {
+                let parts = emoji_parts(s[i..next].clone())
+                if parts.len() == 1 && parts[0].1 { emoji.push((PAD_X + col.to_f32() * g.adv, y + 2.0, parts[0].0.clone())) } else { paint_run(mut v, l, s[i..next], col, y, g, font) }
+            }
+            from = next
+            from_col = col + n
+        }
+        col += n
+        i = next
+    }
+    paint_run(mut v, l, s[from..row.hi], from_col, y, g, font)
+}
+
+priv fn paint_run(mut v: ui.View<Do>, l: Look, s: str, col: u64, y: f32, g: Sheet, font: ui.Font) {
+    if s.is_empty() { return }
+    let _ = v.paint_text(s, ui.PaintText { at: ui.Rect { x: PAD_X + col.to_f32() * g.adv, y: y + 1.0, w: (patch.cells(s) + 1).to_f32() * g.adv, h: PAD_LEAD }, color: l.fg, font })
+}

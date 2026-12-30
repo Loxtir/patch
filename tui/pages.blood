@@ -17,6 +17,7 @@ pub fn main_lines(s: State, l: Look, w: u64) -> Vec<Line> {
         .Commit { repo, sha } => commit(s, l, w, repo, sha)
         .Releases { repo, page } => releases(s, l, w, repo, page)
         .Tickets { repo, pulls, search, page } => tickets(s, l, w, repo, pulls, search, page)
+        .NewIssue { .. } => [text_line("New issue", l.bold), Line.new(), text_line("Press o to write it on github.com, or use Patch on the desktop.", l.muted)]
         .Thread { repo, number, tab } => thread(s, l, w, repo, number, tab)
         .Actions { repo, workflow, page } => actions(s, l, w, repo, workflow, page)
         .Run { repo, id, job } => run_lines(s, l, w, repo, id, job)

@@ -71,6 +71,9 @@ pub fn link_mask() -> ui.InputMask { ui.InputMask.of(.Down).with(.Up) }
 pub fn cursor_on(w: ui.Scene<Do>) -> ui.PointerCursor {
     let .Some(node) = w.slab.v.decl.find(w.hovered()) else { return .Default }
     let want = link_mask().bits()
-    for m in w.slab.v.decl.marks { if m.node == node && m.input_mask == want { return .Pointer } }
+    for m in w.slab.v.decl.marks {
+        if m.node == node && m.input_mask == want { return .Pointer }
+        if m.node == node && m.input_mask == pad_mask().bits() { return .Text }
+    }
     .Default
 }

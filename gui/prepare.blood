@@ -44,6 +44,12 @@ pub fn App.prepare(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.Wi
                 made = a.keep_rows(move some)
             }
         }
+        .NewIssue { .. } => {
+            if a.draft.preview && a.draft.drawn is .Ready { doc } {
+                let laid = a.fresh("preview", doc, a.main_w() - 34.0, 14.0, mut r, w)
+                made = a.keep("preview", move laid)
+            }
+        }
         .Thread { repo, number, tab } => made = a.prepare_thread(repo, number, tab, mut r, w)
         .Run { repo, job, .. } => {
             if job != 0 && a.store.look(.Log { repo, job }) is .Some(.Log { lines }) {
