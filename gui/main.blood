@@ -283,6 +283,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 .Browse { url } => patch.browse(url)
                 .KeepTheme { mode } => {
                     theme_sync_until_ms = if mode == .Auto { a.now_ms + 1_500 } else { 0 }
+                    while watch_themes.try_recv() is .Ok(_) {}
                     let _ = watch_themes.try_send(mode == .Auto)
                     keep(theme_file(), mode.name())
                 }

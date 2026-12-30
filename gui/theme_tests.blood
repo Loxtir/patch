@@ -51,6 +51,8 @@ test "macOS only has AppleInterfaceStyle in its top-level plist dict while it is
         "<root><dict><key>AppleInterfaceStyle</key><string>Dark</string></dict></root>",
         "<plist version=\"1.0\"><array><string>Dark</string></array></plist>",
         "<plist version=\"1.0\"><dict><key>Other</key>",
+        "<plist version=\"1.0\"><dict><key>AppleInterfaceStyle</key><string>Dark</string>",
+        "<plist version=\"1.0\"><dict></array></plist>",
         "<plist version=\"1.0\"/>",
     ] {
         assert patch_gui.mac_plist_is_dark(bad) is .None

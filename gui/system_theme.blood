@@ -111,18 +111,20 @@ pub fn mac_plist_is_dark(src: str) -> Option<bool> {
     let scan = xml.Scanner.new()
     scan.push(std.bytes.of_str(src))
     scan.finish()
-    let depth: u64 = 0
+    let open: Vec<str> = []
     let in_plist = false
     let in_top_dict = false
     let saw_dict = false
     let reading_key = false
     let want_value = false
     let reading_val = false
+    let found: Option<bool> = .None
     let parts: Vec<str> = []
     loop {
         let step = scan.next() catch { _ => return .None }
         let .Token { token } = step else { break }
         let buf = scan.buffer()
+        let depth = open.len()
         match token.kind {
             .StartTag => {
                 let name = std.text.from_utf8_lossy(token.local(buf))
@@ -133,32 +135,35 @@ pub fn mac_plist_is_dark(src: str) -> Option<bool> {
                     in_top_dict = true
                 } else if depth == 2 && in_top_dict {
                     if want_value {
+                        want_value = false
                         if name == "string" {
-                            want_value = false
                             reading_val = true
                             parts.clear()
-                        } else {
-                            return .Some(false)
+                        } else if found is .None {
+                            found = .Some(false)
                         }
                     } else if name == "key" {
                         reading_key = true
                         parts.clear()
                     }
                 }
-                depth += 1
+                open.push(name)
             }
             .EmptyTag => {
                 let name = std.text.from_utf8_lossy(token.local(buf))
                 if depth == 1 && in_plist && !saw_dict && name == "dict" {
                     saw_dict = true
                 } else if depth == 2 && in_top_dict && want_value {
-                    return .Some(false)
+                    want_value = false
+                    if found is .None { found = .Some(false) }
                 }
             }
             .EndTag => {
-                if depth == 0 { return .None }
-                depth -= 1
-                if depth == 2 && in_top_dict {
+                let name = std.text.from_utf8_lossy(token.local(buf))
+                let .Ok(top) = try open.pop() else { return .None }
+                if top != name { return .None }
+                let after = open.len()
+                if after == 2 && in_top_dict {
                     if reading_key {
                         reading_key = false
                         want_value = std.text.join(parts, "") == "AppleInterfaceStyle"
@@ -166,14 +171,14 @@ pub fn mac_plist_is_dark(src: str) -> Option<bool> {
                     } else if reading_val {
                         reading_val = false
                         let val = std.text.join(parts, "")
-                        return .Some(std.text.ascii_lower_str(val.trim()) == "dark")
+                        if found is .None { found = .Some(std.text.ascii_lower_str(val.trim()) == "dark") }
                     }
-                } else if depth == 1 && in_top_dict {
+                } else if after == 1 && in_top_dict {
                     in_top_dict = false
                     want_value = false
                     reading_key = false
                     reading_val = false
-                } else if depth == 0 {
+                } else if after == 0 {
                     in_plist = false
                 }
             }
@@ -190,7 +195,8 @@ pub fn mac_plist_is_dark(src: str) -> Option<bool> {
             _ => {}
         }
     }
-    if saw_dict && depth == 0 { .Some(false) } else { .None }
+    if !saw_dict || open.len() != 0 { return .None }
+    .Some(found ?? false)
 }
 
 /// `reg query … /v AppsUseLightTheme`: a line with the value's name, its type and `0x0` or `0x1`.
