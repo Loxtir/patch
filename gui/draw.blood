@@ -97,8 +97,38 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
         search_field(mut v, l, "goto", "Search or jump to…", a.go_words, goto_w(room - restart_w), .GoTo)
         round_button(mut v, l, "Refresh", .Sync, true, .Plain { act: .Refresh })
         round_button(mut v, l, "Open on github.com", .LinkExternal, true, .Link { to: .Web { url: page_url(a) } })
-        round_button(mut v, l, "Theme", if a.dark { .Sun } else { .Moon }, true, .Plain { act: .Theme })
+        theme_button(a, l, mut v)
         account(a, l, mut v)
+    }
+}
+
+/// The theme that is on. It opens the choice of others.
+priv fn theme_button(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+    // A width of its own, as the account's has.
+    v.col("Theme", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .End }) { mut v =>
+        round_face(mut v, l, "open", if a.dark { .Moon } else { .Sun }, true)
+        on_act(mut v, .Pop { menu: .Theme })
+        v.describe_click_label("Theme: ${a.theme_mode.title()}")
+        if a.menu == .Theme { theme_menu(a, l, mut v) }
+    }
+}
+
+priv fn theme_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures } {
+    let st = menu_style(mut v, l)
+    v.col("theme_menu", ui.Box { w: .Fixed(180.0), pad: ui.Insets.all(8.0), style: st }) { mut v =>
+        let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+        for mode in [ThemeMode.Auto, .Light, .Dark] {
+            v.row(mode.name(), ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item }) { mut v =>
+                v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if mode == a.theme_mode { icon(mut v, .Check, 16.0, l.fg) } }
+                line(mut v, "name", mode.title(), regular(14.0), l.fg, .Fill)
+                match mode {
+                    .Auto => say(mut v, "System", regular(12.0), l.muted)
+                    .Light => icon(mut v, .Sun, 16.0, l.muted)
+                    .Dark => icon(mut v, .Moon, 16.0, l.muted)
+                }
+            }
+            on_act(mut v, .SetTheme { mode })
+        }
     }
 }
 
@@ -193,12 +223,17 @@ priv fn page_url(a: App) -> str {
 }
 
 pub fn round_button(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, on: bool, move press: Press) needs { Pictures } {
-    let st = v.style(ui.Style { hover_bg: if on { .Some(l.hover) } else { .None }, bg: .Some(ui.Color.clear()), radius: 6.0, opacity: if on { 1.0 } else { 0.4 } })
-    v.row(name, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, sign, 16.0, l.muted) }
+    round_face(mut v, l, name, sign, on)
     if on {
         on_press(mut v, move press)
         v.describe_click_label(name)
     }
+}
+
+/// How such a button looks.
+priv fn round_face(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, on: bool) needs { Pictures } {
+    let st = v.style(ui.Style { hover_bg: if on { .Some(l.hover) } else { .None }, bg: .Some(ui.Color.clear()), radius: 6.0, opacity: if on { 1.0 } else { 0.4 } })
+    v.row(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, sign, 16.0, l.muted) }
 }
 
 /// A box to type in, with a magnifier. Enter sends it.

@@ -1,0 +1,157 @@
+/// Whether the system is dark. The systems have no common way to say, so each is asked with its own
+/// tool, and every answer is read by a function that can be tried on any of them.
+namespace patch_gui
+
+/// How often a window looks whether the system's theme has changed.
+pub const THEME_EVERY_S: i64 = 2
+
+/// What the system looks like when it doesn't say.
+pub const DARK_BY_DEFAULT: bool = true
+
+/// What each tool may take. One that hangs mustn't keep the window from opening.
+priv const ASK_NS: u64 = 1_000_000_000
+
+/// The system's own theme.
+pub shareable service SystemTheme {
+    /// Nothing when the system doesn't say.
+    fn is_dark() -> Option<bool>
+}
+
+/// The system this runs on. `config` is where GTK keeps its settings.
+pub layer SystemTheme.Tools(move config: str): SystemTheme needs { std.sys.Process, std.sys.Fs } {
+    fn is_dark() -> Option<bool> {
+        match std.os.target() {
+            .MacOs => match ask(["defaults", "read", "-g", "AppleInterfaceStyle"]) {
+                .Said { status, out, err } => mac_is_dark(status, out, err)
+                _ => .None
+            }
+            .Windows => windows_is_dark(heard(["reg", "query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "AppsUseLightTheme"]))
+            _ => linux_is_dark(config)
+        }
+    }
+}
+
+/// Looks once more every `every_ns`, and sends what the system changed to since `known`. Ends when
+/// `stop` or `themes` closes.
+pub fn watch_theme(known: Option<bool>, every_ns: u64, stop: std.sync.Channel<()>, themes: std.sync.Channel<bool>) needs { SystemTheme } {
+    let last = known
+    // What was just looked up needn't be again.
+    let due = known is .None
+    loop {
+        if due && SystemTheme.is_dark() is .Some(dark) && last != .Some(dark) {
+            if themes.send(dark) is .Err(_) { return }
+            last = .Some(dark)
+        }
+        due = true
+        if stop.recv_timeout(every_ns) is .Err(.Closed) { return }
+    }
+}
+
+priv enum Reply {
+    /// There is no such program.
+    Missing
+    /// It didn't start, or took too long.
+    Silent
+    Said { status: std.sys.Exit, out: str, err: str }
+}
+
+priv fn ask(words: Vec<str>) -> Reply needs { std.sys.Process } {
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
+    cmd.timeout_ns = ASK_NS
+    let out = std.sys.run_bytes(cmd, 0) catch { e => return if e.kind == .NotFound { .Missing } else { .Silent } }
+    .Said { status: out.status, out: std.text.from_utf8_lossy(out.stdout), err: std.text.from_utf8_lossy(out.stderr) }
+}
+
+/// What a program says when all goes well, or else nothing.
+priv fn heard(words: Vec<str>) -> str needs { std.sys.Process } { ask(words).words() }
+
+priv fn Reply.words(r: Reply) -> str { if r is .Said { status: .Code(0), out, .. } { out.clone() } else { "" } }
+
+/// Desktops answer through their portal. Older ones have GNOME's settings, or only GTK's files.
+priv fn linux_is_dark(config: str) -> Option<bool> needs { std.sys.Process, std.sys.Fs } {
+    let name = "org.freedesktop.portal.Desktop"
+    let path = "/org/freedesktop/portal/desktop"
+    let portal = ask(["gdbus", "call", "--session", "--dest", name.clone(), "--object-path", path.clone(), "--method", "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme"])
+    if portal is .Missing { portal = ask(["busctl", "--user", "call", name, path, "org.freedesktop.portal.Settings", "Read", "ss", "org.freedesktop.appearance", "color-scheme"]) }
+    if portal_is_dark(portal.words()) is .Some(dark) { return .Some(dark) }
+
+    let scheme = ask(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"])
+    if !(scheme is .Missing) {
+        if gnome_is_dark(scheme.words()) is .Some(dark) { return .Some(dark) }
+        if gtk_theme_is_dark(heard(["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"])) is .Some(dark) { return .Some(dark) }
+    }
+
+    if config.is_empty() { return .None }
+    for v in ["gtk-3.0", "gtk-4.0"] {
+        let words: Option<str> = try std.sys.Fs.read_text(std.path.join(std.path.join(config, v), "settings.ini"))
+        if gtk_file_is_dark(words ?? "") is .Some(dark) { return .Some(dark) }
+    }
+    .None
+}
+
+/// `defaults read -g AppleInterfaceStyle`. The key is only there while macOS is dark.
+pub fn mac_is_dark(status: std.sys.Exit, out: str, err: str) -> Option<bool> {
+    match status {
+        .Code(0) => if std.text.ascii_lower_str(out.trim()) == "dark" { .Some(true) } else { .None }
+        .Code(_) => if std.text.ascii_lower_str(err).contains("does not exist") { .Some(false) } else { .None }
+        _ => .None
+    }
+}
+
+/// `reg query … /v AppsUseLightTheme`: a line with the value's name, its type and `0x0` or `0x1`.
+pub fn windows_is_dark(out: str) -> Option<bool> {
+    for row in std.text.lines(out) {
+        let words = std.text.split_whitespace(row)
+        if words.len() != 3 || words[0] != "AppsUseLightTheme" || words[1] != "REG_DWORD" || !words[2].starts_with("0x") { continue }
+        let n: Option<u64> = try std.num.parse_u64_radix(words[2][2..words[2].len()], 16)
+        if n is .Some(n) { return .Some(n == 0) }
+    }
+    .None
+}
+
+/// The portal's colour scheme: `(<<uint32 1>>,)` from `gdbus`, `v v u 1` from `busctl`. 1 is dark, 2
+/// is light, and 0 is no preference.
+pub fn portal_is_dark(out: str) -> Option<bool> {
+    let plain = out.clone()
+    for mark in ["(", ")", "<", ">", ","] { plain = std.text.replace(plain, mark, " ") }
+    let words = std.text.split_whitespace(plain)
+    for i in 1..words.len() {
+        if words[i - 1] != "uint32" && words[i - 1] != "u" { continue }
+        return match words[i] { "1" => .Some(true), "2" => .Some(false), _ => .None }
+    }
+    .None
+}
+
+/// GNOME's `color-scheme`. It is `'default'` until someone chooses.
+pub fn gnome_is_dark(out: str) -> Option<bool> {
+    match unquoted(out) { "prefer-dark" => .Some(true), "prefer-light" => .Some(false), _ => .None }
+}
+
+/// GNOME's `gtk-theme`, such as `'Adwaita-dark'`. Any other name is of a light theme.
+pub fn gtk_theme_is_dark(out: str) -> Option<bool> {
+    let name = std.text.ascii_lower_str(unquoted(out))
+    if name.is_empty() { return .None }
+    .Some(name.ends_with("dark") || name.contains("-dark") || name.contains(":dark"))
+}
+
+priv fn unquoted(s: str) -> str { std.text.trim_matches(s.trim(), "'").trim() }
+
+/// GTK's `settings.ini`. As GTK reads it, only `[Settings]` counts, and the last line of a key wins.
+pub fn gtk_file_is_dark(text: str) -> Option<bool> {
+    let found: Option<bool> = .None
+    let ours = false
+    for row in std.text.lines(text) {
+        let s = row.trim()
+        if s.starts_with("[") { ours = s == "[Settings]"; continue }
+        if !ours || s.starts_with("#") { continue }
+        let parts = s.split("=")
+        if parts.len() != 2 || parts[0].trim() != "gtk-application-prefer-dark-theme" { continue }
+        match std.text.ascii_lower_str(parts[1].trim()) {
+            "1" | "true" => found = .Some(true)
+            "0" | "false" => found = .Some(false)
+            _ => {}
+        }
+    }
+    found
+}

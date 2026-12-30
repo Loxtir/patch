@@ -14,7 +14,7 @@ fn board(s: Board, mut v: ui.View<patch_gui.Do>) {
         let l = patch_gui.Look.of(true, NOW)
         let plain = v.style(ui.Style {})
         v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            patch_gui.button(mut v, l, "theme", .None, "Theme", .None, .Plain, .Plain { act: .Theme })
+            patch_gui.button(mut v, l, "theme", .None, "Theme", .None, .Plain, .Plain { act: .Pop { menu: .Theme } })
             patch_gui.button(mut v, l, "raw", .None, "Raw", .None, .Small, .Link { to: .Web { url: "https://github.com/a/b/raw/x" } })
             patch_gui.round_button(mut v, l, "round", .Code, true, .Link { to: .Page { page: .Code { repo: repo(), rev: "", path: "" } } })
             patch_gui.round_button(mut v, l, "off", .Code, false, .Link { to: .Page { page: .Code { repo: repo(), rev: "", path: "" } } })
@@ -138,7 +138,7 @@ test "the left button does what a link does here, the middle one opens its addre
 
 test "the middle button does nothing without an address" {
     let d = open_board()
-    assert click(mut d, ["theme"], .Left) == [patch_gui.Do.Theme]
+    assert click(mut d, ["theme"], .Left) == [patch_gui.Do.Pop { menu: .Theme }]
     for name in ["theme", "off", "nowhere", "half", "late", "empty"] { assert click(mut d, [name.clone()], .Middle).len() == 0 }
     assert click(mut d, ["nowhere"], .Left).len() == 0
     assert click(mut d, ["half"], .Left) == [patch_gui.Do.Tick]
@@ -253,7 +253,7 @@ fn is_link(v: ui.View<patch_gui.Do>, ix: u64) -> bool {
 test "on every screen, what goes somewhere is a link and the rest is not" {
     let sha = patch.Page.Commit { repo: repo(), sha: "abcdef0123" }
     let pages: Vec<(patch.Page, patch_gui.Menu, u64)> = [
-        (.Code { repo: repo(), rev: "", path: "" }, .None, 40), (.Code { repo: repo(), rev: "", path: "" }, .Clone, 40), (.Code { repo: repo(), rev: "", path: "" }, .Refs, 40),
+        (.Code { repo: repo(), rev: "", path: "" }, .None, 40), (.Code { repo: repo(), rev: "", path: "" }, .Clone, 40), (.Code { repo: repo(), rev: "", path: "" }, .Refs, 40), (.Code { repo: repo(), rev: "", path: "" }, .Theme, 40),
         (.File { repo: repo(), rev: "", path: "src/x.rs" }, .None, 12), (.Commits { repo: repo(), rev: "", path: "y.rs", page: 2 }, .None, 11), (sha, .None, 9),
         (.Tickets { repo: repo(), pulls: true, search: "is:open", page: 2 }, .None, 13), (.Actions { repo: repo(), workflow: 5, page: 2 }, .None, 12),
         (.Tickets { repo: repo(), pulls: false, search: "is:open", page: 1 }, .None, 12),

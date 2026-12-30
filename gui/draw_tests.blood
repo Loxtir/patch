@@ -75,6 +75,9 @@ test "the top bar fits at every width the window can have" {
     for macos in [true, false] {
         for w in [patch_gui.MIN_W, 700.0, 780.0, 816.0, 820.0, 883.0, 884.0, 960.0, 1100.0, 1280.0] {
             assert is_tidy(bar(dashboard(), macos, w), w)
+            let open = dashboard()
+            open.act(.Pop { menu: .Theme })
+            assert bar(move open, macos, w) == bar(dashboard(), macos, w)
             for u in stages() {
                 let busy = app(long)
                 busy.update = u.clone()
