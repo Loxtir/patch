@@ -1,0 +1,156 @@
+/// What the end of an open pull request says about its checks, and about required ones that haven't reported.
+namespace patch_gui.merge_tests
+
+const NOW: i64 = 1_800_000_000
+const WAITS: str = "Expected — Waiting for status to be reported"
+const NAME: str = "fixture/validate"
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+fn check(name: str, state: patch.Check) -> patch.CheckRun {
+    patch.CheckRun { name: name.clone(), group: "", check: state, about: "", started: 0, ended: 0, run: 0, job: 0, url: "https://example.com/1" }
+}
+
+fn pull(merge_state: str, check: patch.Check = .None) -> patch.Pull {
+    patch.Pull {
+        head: "twice", base: "main", head_owner: "a", additions: 1, deletions: 1, files: 1, commits: 1, check, merged_by: "", merged_at: 0,
+        decision: "REVIEW_REQUIRED", mergeable: "MERGEABLE", reviewers: [], merge_state: merge_state.clone(), required_checks: [NAME.clone()],
+    }
+}
+
+/// The pull request with these checks, or before they have loaded.
+fn open(p: patch.Pull, checks: Option<Vec<patch.CheckRun>>, w: f32 = 1280.0, state: patch.TicketState = .Open, tab: patch.ThreadTab = .Talk, dark: bool = true) -> patch_gui.App {
+    let a = patch_gui.App.new(.Thread { repo: repo(), number: 7, tab }, dark, NOW)
+    a.w = w
+    a.h = 1600.0
+    loop {
+        let jobs = a.store.take_jobs()
+        if jobs.len() == 0 { break }
+        for q in jobs {
+            let x: Option<patch.Answer> = match q {
+                .Thread { .. } => .Some(.Thread { thread: patch.Thread { state, pull: .Some(p.clone()), ..patch_gui.thread_tests.pull() } })
+                .ReviewThreads { .. } => .Some(.ReviewThreads { threads: [] })
+                .PullChecks { .. } => if checks is .Some(list) { .Some(.Checks { checks: list.clone() }) } else { .None }
+                _ => .None
+            }
+            if x is .Some(found) { a.land(patch.Landed { key: q.key(), result: .Ok(found.clone()) }) }
+        }
+    }
+    a
+}
+
+fn show(a: patch_gui.App) -> ui.Scene<patch_gui.Do> { patch_gui.thread_tests.show(a) }
+
+fn says(s: ui.Scene<patch_gui.Do>, words: str) -> bool {
+    for i in 0..s.slab.v.decl.len() {
+        let at = s.slab.v.decl.text_at[i].to_u64()
+        let n = s.slab.v.decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(s.slab.v.decl.bytes.slice(at, at + n)) == words { return true }
+    }
+    false
+}
+
+fn merge() -> ui.Id { ui.key("root").child("page0").child("in").child("thread").child("cols").child("main").child("merge") }
+fn box() -> ui.Id { merge().child("box") }
+
+/// The colour behind the sign beside the box.
+fn sign_fill(s: ui.Scene<patch_gui.Do>) -> Option<ui.Color> {
+    let .Some(i) = s.slab.v.decl.find(merge().child("sign")) else { return .None }
+    s.slab.v.decl.styles[s.slab.v.decl.style[i.to_u64()].to_u64()].bg
+}
+
+test "a required check that hasn't reported is in the merge box" {
+    for state in [patch.TicketState.Open, .Draft] {
+        let s = show(open(pull("BLOCKED"), .Some([]), 1280.0, state))
+        for words in ["Some checks haven’t completed yet", "1 expected check", NAME, WAITS, "Required"] { assert says(s, words) }
+        assert !says(s, "All checks have passed")
+        assert s.rect_of(box().child("x0")) is .Some(_)
+    }
+}
+
+test "a required check that has reported is no longer expected" {
+    let s = show(open(pull("BLOCKED", .Passed), .Some([check("Fixture/Validate", .Passed), check("lint", .Passed)])))
+    for words in ["All checks have passed", "2 successful checks", "Fixture/Validate", "Required"] { assert says(s, words) }
+    assert !says(s, WAITS)
+    assert s.rect_of(box().child("x0")) is .None
+    // The one that a merge doesn't wait for is only counted.
+    assert s.rect_of(box().child("q0")) is .Some(_) && s.rect_of(box().child("q1")) is .None && !says(s, "lint")
+}
+
+test "an expected check counts beside the ones that reported" {
+    let s = show(open(pull("BLOCKED", .Passed), .Some([check("lint", .Passed)])))
+    assert says(s, "Some checks haven’t completed yet") && says(s, "1 expected, 1 successful checks") && says(s, WAITS)
+    let s = show(open(pull("BLOCKED", .Failed), .Some([check("lint", .Failed)])))
+    assert says(s, "Some checks were not successful") && says(s, "1 failing, 1 expected checks") && says(s, WAITS)
+}
+
+test "nothing is expected once GitHub would merge" {
+    let s = show(open(pull("CLEAN"), .Some([])))
+    assert says(s, "No conflicts with the base branch")
+    for words in ["Some checks haven’t completed yet", NAME, WAITS, "Required"] { assert !says(s, words) }
+}
+
+test "nothing is expected of a pull request that is over" {
+    for state in [patch.TicketState.Merged, .Closed] {
+        let s = show(open(pull("BLOCKED"), .Some([]), 1280.0, state))
+        assert s.rect_of(merge()) is .None && !says(s, WAITS)
+    }
+}
+
+test "checks that are still loading aren't called missing" {
+    // The commit has some, so the required one may be among them.
+    let s = show(open(pull("BLOCKED", .Passed), .None))
+    assert says(s, "No conflicts with the base branch") && !says(s, WAITS) && !says(s, "Some checks haven’t completed yet")
+    // It has none, and that is known before the list comes: the box doesn't change when it does.
+    let before = show(open(pull("BLOCKED"), .None))
+    let after = show(open(pull("BLOCKED"), .Some([])))
+    assert says(before, WAITS) && before.rect_of(box()) is .Some(_) && before.rect_of(box()) == after.rect_of(box())
+}
+
+test "the Checks tab has only what reported" {
+    let s = show(open(pull("BLOCKED"), .Some([]), 1280.0, .Open, .Checks))
+    assert says(s, "No checks") && says(s, "Nothing has run on the latest commit.")
+    for words in [NAME, WAITS, "Required", "1 expected check"] { assert !says(s, words) }
+}
+
+test "the sign is green only when no check is missing" {
+    let l = patch_gui.Look.of(true, NOW)
+    assert sign_fill(show(open(pull("BLOCKED"), .Some([])))) == .Some(l.warn)
+    assert sign_fill(show(open(pull("BLOCKED", .Passed), .Some([check("lint", .Passed)])))) == .Some(l.warn)
+    assert sign_fill(show(open(pull("BLOCKED", .Passed), .Some([check(NAME, .Running)])))) == .Some(l.warn)
+    assert sign_fill(show(open(pull("BLOCKED", .Failed), .Some([check("lint", .Failed)])))) == .Some(l.danger_fill)
+    assert sign_fill(show(open(pull("BLOCKED", .Passed), .Some([check(NAME, .Passed)])))) == .Some(l.success_fill)
+    assert sign_fill(show(open(pull("CLEAN"), .Some([])))) == .Some(l.success_fill)
+}
+
+test "a required check fits every width" {
+    let long = "build / a-required-check-with-a-very-long-name (ubuntu-latest, node 22, shard 1 of 12)"
+    for dark in [true, false] {
+        for w in [400.0f32, 457.0, 519.0, 560.0, 640.0, 979.0, 980.0, 1280.0] {
+            for name in [NAME, long.clone()] {
+                let p = pull("BLOCKED")
+                p.required_checks = [name.clone(), "lint"]
+                let s = show(open(p, .Some([check("lint", .Passed)]), w, .Open, .Talk, dark))
+                let .Some(frame) = s.rect_of(box()) else { assert false; return }
+                let end: f32 = 0.0
+                for key in ["x0", "q0"] {
+                    let row = box().child(key)
+                    let .Some(r) = s.rect_of(row) else { assert false; return }
+                    let .Some(n) = s.rect_of(row.child("w").child("n")) else { assert false; return }
+                    let .Some(about) = s.rect_of(row.child("w").child("a")) else { assert false; return }
+                    let .Some(pill) = s.rect_of(row.child("need")) else { assert false; return }
+                    // The rows follow each other, and all of a row is in it.
+                    assert r.y >= end && r.x >= frame.x && r.x + r.w <= frame.x + frame.w
+                    assert n.y >= r.y && about.y >= r.y && about.y + about.h <= r.y + r.h
+                    // Neither text runs into the pill, which is whole.
+                    assert n.x + n.w <= pill.x && about.x + about.w <= pill.x
+                    assert pill.w >= 60.0 && pill.x + pill.w <= r.x + r.w - 15.0
+                    // They are side by side, or one under the other.
+                    assert about.x >= n.x + n.w || about.y >= n.y + n.h
+                    end = r.y + r.h
+                }
+                assert end <= frame.y + frame.h
+            }
+        }
+    }
+}

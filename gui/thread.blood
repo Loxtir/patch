@@ -290,9 +290,17 @@ priv fn commit_event(l: Look, repo: patch.RepoId, i: u64, c: patch.Commit, mut v
 
 /// How the checks stand and whether it can merge, at the end of an open pull request.
 priv fn merge_box(a: App, l: Look, repo: patch.RepoId, number: u64, state: patch.TicketState, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let list: Vec<patch.CheckRun> = []
+    // A commit without a status has no checks, so there is nothing to wait for before saying what is missing.
+    let loaded = false
+    let known = p.check == .None
+    if a.store.look(.PullChecks { repo: repo.clone(), number }) is .Some(.Checks { checks: found }) { list = found.clone(); loaded = true; known = true }
+    let expected = if known { p.expected_checks(list) } else { [] }
+    let (good, bad, live, other) = patch.tally_checks(list)
     v.row("merge", ui.Box { gap: 16.0, align: .Start }) { mut v =>
-        let ok = p.check == .Passed || p.check == .None
-        let fill = if state == .Draft { if l.dark { rgb(0x656C76) } else { rgb(0x59636E) } } else if p.check == .Failed { l.danger_fill } else if ok { l.success_fill } else { l.warn }
+        let is_bad = if loaded { bad > 0 } else { p.check == .Failed }
+        let ok = if loaded { !is_bad && live == 0 && expected.len() == 0 } else { (p.check == .Passed || p.check == .None) && expected.len() == 0 }
+        let fill = if state == .Draft { if l.dark { rgb(0x656C76) } else { rgb(0x59636E) } } else if is_bad { l.danger_fill } else if ok { l.success_fill } else { l.warn }
         v.row("sign", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(fill), radius: 6.0 }) }) { mut v => icon(mut v, .GitMerge, 24.0, rgb(0xFFFFFF)) }
         v.col("box", ui.Box { style: frame(mut v, l) }) { mut v =>
             match p.decision {
@@ -301,12 +309,12 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, number: u64, state: patch
                 "REVIEW_REQUIRED" => merge_row(mut v, l, "d", .Alert, l.warn, "Review required", "At least one approving review is needed to merge.")
                 _ => {}
             }
-            if a.store.look(.PullChecks { repo: repo.clone(), number }) is .Some(.Checks { checks: list }) && list.len() > 0 {
-                let (good, bad, live, other) = patch.tally_checks(list)
-                let (sign, ink, title): (Icon, ui.Color, str) = if bad > 0 { (.XCircleFill, l.danger, "Some checks were not successful") } else if live > 0 { (.DotFill, l.warn, "Some checks haven’t completed yet") } else { (.CheckCircleFill, l.success, "All checks have passed") }
+            if list.len() > 0 || expected.len() > 0 {
+                let (sign, ink, title): (Icon, ui.Color, str) = if bad > 0 { (.XCircleFill, l.danger, "Some checks were not successful") } else if live > 0 || expected.len() > 0 { (.DotFill, l.warn, "Some checks haven’t completed yet") } else { (.CheckCircleFill, l.success, "All checks have passed") }
                 rule(mut v, "r1", l.border)
-                merge_row(mut v, l, "c", sign, ink, title, patch.checks_words(good, bad, live, other))
+                merge_row(mut v, l, "c", sign, ink, title, patch.checks_words(good, bad, live, other, expected.len()))
                 on_link(mut v, .Page { page: .Thread { repo: repo.clone(), number, tab: .Checks } })
+                required_checks(a, l, repo, p, list, expected, mut v)
             }
             rule(mut v, "r2", l.border)
             match p.mergeable {
@@ -316,6 +324,52 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, number: u64, state: patch
             }
         }
     }
+}
+
+/// The checks a merge waits for: the ones that haven't reported, then the rest as they stand.
+priv fn required_checks(a: App, l: Look, repo: patch.RepoId, p: patch.Pull, list: Vec<patch.CheckRun>, expected: Vec<str>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    for i in 0..expected.len() {
+        required_row(a, l, "x$i", .DotFill, l.warn, expected[i], "Expected — Waiting for status to be reported", false, mut v)
+    }
+    for i in 0..list.len() {
+        let c = list[i]
+        if !patch.is_check_required(c, p.required_checks) { continue }
+        let (sign, ink) = check_sign(l, c.check)
+        required_row(a, l, "q$i", sign, ink, c.name, check_about(c), true, mut v)
+        on_link(mut v, check_link(repo, c))
+    }
+}
+
+/// What a check says goes beside its name, or under it where there is no room.
+priv fn required_row(a: App, l: Look, key: str, sign: Icon, ink: ui.Color, name: str, about: str, is_link: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let word = "Required"
+    // The box beside the sign, less the padding, the icon, the pill and the gaps between them.
+    let room = a.main_w() - 56.0 - 32.0 - 20.0 - 24.0 - (v.measure_text(word, medium(12.0)) + 14.0)
+    let fits = wide(mut v, name, bold(14.0)) + 8.0 + wide(mut v, about, regular(14.0)) + 2.0 <= room
+    rule(mut v, "r-$key", l.border)
+    let st = v.style(ui.Style { bg: .Some(l.inset), hover_bg: .Some(if is_link { l.hover } else { l.inset }) })
+    v.row(key, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0), style: st }) { mut v =>
+        v.row("sign", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v => icon(mut v, sign, 16.0, ink) }
+        if fits {
+            v.row("w", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                line(mut v, "n", name, bold(14.0), l.fg, .Hug)
+                line(mut v, "a", about, regular(14.0), l.muted, .Fill)
+            }
+        } else {
+            v.col("w", ui.Box { w: .Fixed(room), gap: 2.0 }) { mut v =>
+                line(mut v, "n", name, bold(14.0), l.fg, .Fill)
+                prose(mut v, "a", about, regular(14.0), l.muted, room)
+            }
+        }
+        outline_pill(mut v, "need", word, l.fg, l.border)
+    }
+}
+
+priv fn check_about(c: patch.CheckRun) -> str { if c.about.is_empty() { c.check.word() } else { c.about.clone() } }
+
+/// A check from Actions opens its job here, and any other the page it gives.
+priv fn check_link(repo: patch.RepoId, c: patch.CheckRun) -> Link {
+    if c.run != 0 { .Page { page: .Run { repo: repo.clone(), id: c.run, job: c.job } } } else { .Web { url: c.url.clone() } }
 }
 
 priv fn merge_row(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, ink: ui.Color, title: str, about: str) needs { Pictures, Targets } {
@@ -431,11 +485,11 @@ priv fn checks(a: App, l: Look, repo: patch.RepoId, number: u64, mut v: ui.View<
                     let (sign, ink) = check_sign(l, c.check)
                     icon(mut v, sign, 16.0, ink)
                     say(mut v, c.name, bold(14.0), l.fg)
-                    line(mut v, "a", if c.about.is_empty() { c.check.word() } else { c.about }, regular(14.0), l.muted, .Fill)
+                    line(mut v, "a", check_about(c), regular(14.0), l.muted, .Fill)
                     if c.ended > c.started && c.started > 0 { say(mut v, patch.duration(c.ended - c.started), regular(12.0), l.muted) }
                     icon(mut v, if c.run != 0 { .ChevronRight } else { .LinkExternal }, 16.0, l.muted)
                 }
-                on_link(mut v, if c.run != 0 { Link.Page { page: .Run { repo: repo.clone(), id: c.run, job: c.job } } } else { Link.Web { url: c.url.clone() } })
+                on_link(mut v, check_link(repo, c))
             }
         }
     }

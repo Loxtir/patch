@@ -352,6 +352,10 @@ pub struct Pull {
     pub decision: str
     pub mergeable: str
     pub reviewers: Vec<Reviewer>
+    /// GitHub's `mergeStateStatus` (`CLEAN`, `BLOCKED`, `BEHIND`, `DIRTY`, `UNSTABLE`, `HAS_HOOKS`, `UNKNOWN`), or empty.
+    pub merge_state: str = ""
+    /// Required status check context names from the base branch's protection rules and active rulesets.
+    pub required_checks: Vec<str> = []
 }
 
 /// `state` is none while the review is only requested.
@@ -383,6 +387,10 @@ pub struct CheckRun {
     pub run: u64
     pub job: u64
     pub url: str
+    /// Whether GitHub considers this check required for the pull request.
+    pub required: bool = false
+    /// Whether `required` came explicitly from GitHub's `isRequired` field.
+    pub required_known: bool = false
 }
 
 pub struct Workflow { pub id: u64, pub name: str, pub path: str, pub is_on: bool }

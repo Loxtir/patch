@@ -38,14 +38,58 @@ pub fn tally_checks(list: Vec<CheckRun>) -> (u64, u64, u64, u64) {
     (good, bad, live, other)
 }
 
-/// `1 failing, 2 in progress, 14 successful checks`.
-pub fn checks_words(good: u64, bad: u64, live: u64, other: u64) -> str {
+/// Required status check context names that have not yet reported among `reported`.
+/// Matched ASCII case-insensitively against `CheckRun.name`, preserving order and original casing.
+/// Checks explicitly marked `isRequired: false` do not satisfy a required context of the same name,
+/// and a full 100-context page is treated as potentially truncated rather than missing checks.
+pub fn expected_checks(required: Vec<str>, reported: Vec<CheckRun>) -> Vec<str> {
+    if reported.len() >= 100 { return [] }
+    let have: Set<str> = Set.new()
+    for c in reported {
+        if !c.name.is_empty() && (!c.required_known || c.required) {
+            let _ = have.insert(std.text.ascii_lower_str(c.name))
+        }
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for name in required {
+        if name.is_empty() { continue }
+        let low = std.text.ascii_lower_str(name)
+        if !have.contains(low) && seen.insert(low) { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Required status checks that are still expected (not yet reported) for this pull request.
+/// Returns `[]` when GitHub reports `merge_state == "CLEAN"` (all merge requirements satisfied).
+pub fn Pull.expected_checks(p: Pull, reported: Vec<CheckRun>) -> Vec<str> {
+    if p.merge_state == "CLEAN" { return [] }
+    expected_checks(p.required_checks, reported)
+}
+
+/// Whether a reported check is required for the pull request, trusting GitHub's explicit
+/// `isRequired` flag when present and falling back to context-name matching otherwise.
+pub fn is_check_required(check: CheckRun, required: Vec<str>) -> bool {
+    if check.required_known { return check.required }
+    if check.required { return true }
+    if check.name.is_empty() { return false }
+    let low = std.text.ascii_lower_str(check.name)
+    for name in required {
+        if !name.is_empty() && std.text.ascii_lower_str(name) == low { return true }
+    }
+    false
+}
+
+/// `1 failing, 2 in progress, 1 expected, 14 successful checks`.
+pub fn checks_words(good: u64, bad: u64, live: u64, other: u64, expected: u64 = 0) -> str {
     let parts: Vec<str> = []
     if bad > 0 { parts.push("$bad failing") }
     if live > 0 { parts.push("$live in progress") }
+    if expected > 0 { parts.push("$expected expected") }
     if other > 0 { parts.push("$other skipped or neutral") }
     if good > 0 { parts.push("$good successful") }
-    let n = good + bad + live + other
+    let n = good + bad + live + other + expected
+    if n == 0 { return "0 checks" }
     "${std.text.join(parts, ", ")} ${if n == 1 { "check" } else { "checks" }}"
 }
 
