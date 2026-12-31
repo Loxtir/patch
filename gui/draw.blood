@@ -80,7 +80,7 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
     let room = v.width() - left
     // The way to restart keeps its whole width, which the search field gives up.
     let restart = if room >= 800.0 && a.update is .Ready { version } { "Restart to use $version" } else { "" }
-    let restart_w: f32 = if restart.is_empty() { 0.0 } else { std.f32.ceil(v.measure_text(restart, medium(12.0))) + 20.0 }
+    let restart_w: f32 = if restart.is_empty() { 0.0 } else { std.f32.ceil(button_w(mut v, .None, restart, .None, .SmallPrimary)) }
     let bg = v.style(ui.Style { bg: .Some(l.inset) })
     let pad = ui.Insets { left, right: 16.0, top: 0.0, bottom: 0.0, specified: true }
     v.row("top", ui.Box { h: .Fixed(h), gap: 8.0, align: .Center, pad, style: bg }) { mut v =>

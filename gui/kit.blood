@@ -337,6 +337,33 @@ pub fn button(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, label: 
     if label.is_empty() { v.describe_click_label(key) }
 }
 
+priv const BUTTON_GAP: f32 = 8.0
+
+priv fn ButtonKind.is_small(k: ButtonKind) -> bool { k == .Small || k == .SmallPrimary }
+
+priv fn button_font(kind: ButtonKind) -> ui.Font { medium(if kind.is_small() { 12.0 } else { 14.0 }) }
+
+priv fn button_side(label: str, kind: ButtonKind) -> f32 { if label.is_empty() { 7.0 } else if kind.is_small() { 8.0 } else { 12.0 } }
+
+/// How wide a button is that has the room it needs, in the fonts of this system. What a menu hangs
+/// from needs this: the toolkit makes room for whatever floats in a box, so one that hugs would grow
+/// to its menu's width. A border takes no room.
+pub fn button_w(mut v: ui.View<Do>, sign: Option<Icon>, label: str, tail: Option<Icon>, kind: ButtonKind) -> f32 needs { Pictures } {
+    let w = button_side(label, kind) * 2.0
+    let parts: u64 = 0
+    for x in [sign, tail] { if x is .Some(i) { w += v.measure_text(i.text(), ui.Font.sized(16.0, ICONS)); parts += 1 } }
+    if !label.is_empty() {
+        let font = button_font(kind)
+        let side = std.f32.round(font.size_pt * 1.2)
+        for p in parts_of(label, font, Lean.of(label)) {
+            w += if p.emoji { side } else { v.measure_text(p.text, ui.Font { face: p.face, ..font }) }
+        }
+        parts += 1
+    }
+    if parts > 1 { w += (parts - 1).to_f32() * BUTTON_GAP }
+    w
+}
+
 /// How a button looks. One that is off can't be pressed yet.
 pub fn button_face(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, label: str, tail: Option<Icon>, kind: ButtonKind, on: bool) needs { Pictures, Targets } {
     let (bg, hover, ink, edge) = match kind {
@@ -344,16 +371,16 @@ pub fn button_face(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, la
         .Ghost => (ui.Color.clear(), l.hover, l.muted, ui.Color.clear())
         .Plain | .Small => (l.button, l.button_hover, l.fg, l.border)
     }
-    let small = kind == .Small || kind == .SmallPrimary
-    let side: f32 = if label.is_empty() { 7.0 } else if small { 8.0 } else { 12.0 }
+    let side = button_side(label, kind)
     let st = v.style(ui.Style {
         bg: .Some(bg), hover_bg: .Some(if on { hover } else { bg }), opacity: if on { 1.0 } else { 0.5 }, border: .Some(edge), border_w: if kind == .Ghost { 0.0 } else { 1.0 }, radius: 6.0,
         pad: ui.Insets.xy(side, 0.0),
     })
     let sign_ink = if kind == .Primary || kind == .SmallPrimary { ink } else { l.muted }
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(if small { 28.0 } else { 32.0 }), gap: 8.0, align: .Center, justify: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(if kind.is_small() { 28.0 } else { 32.0 }), gap: BUTTON_GAP, align: .Center, justify: .Center, style: st }) { mut v =>
         if sign is .Some(i) { icon(mut v, i, 16.0, sign_ink) }
-        if !label.is_empty() { say(mut v, label, medium(if small { 12.0 } else { 14.0 }), ink) }
+        // One line, whatever the room: a second one would push the first out of the button.
+        if !label.is_empty() { line(mut v, "label", label, button_font(kind), ink, .Hug) }
         if tail is .Some(i) { icon(mut v, i, 16.0, sign_ink) }
     }
 }
