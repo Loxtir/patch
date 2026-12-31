@@ -133,6 +133,8 @@ test "Wave-1 parity between Page.wants (minus Me) and Page.prefetch_wants across
     let cases: Vec<(patch.Page, Vec<str>)> = [
         (.Home { search: "" }, ["my-repos"]),
         (.Home { search: "cli" }, ["find-repos cli"]),
+        (.Notifications {}, ["notifications1 false false"]),
+        (.Notifications { filter: .Participating, repo: "a/b", page: 2 }, ["notifications2 false true"]),
         (.Code { repo: r.clone(), rev: "", path: "" }, ["repo a/b", "dir a/b :", "readme a/b :", "contributors a/b"]),
         (.Code { repo: r.clone(), rev: "dev", path: "src" }, ["repo a/b", "dir a/b dev:src", "paths a/b dev"]),
         (.File { repo: r.clone(), rev: "", path: "x.rs" }, ["repo a/b", "blob a/b :x.rs", "latest0 a/b :x.rs\n", "paths a/b "]),
@@ -195,6 +197,9 @@ layer MockGitHub(seen: std.sync.Channel<str>, move body: str): patch.GitHub {
             }
             .Rest { path, .. } => "GET $path"
             .Post { path, .. } => "POST $path"
+            .Patch { path, .. } => "PATCH $path"
+            .Put { path, .. } => "PUT $path"
+            .Delete { path, .. } => "DELETE $path"
         }
         let _ = seen.try_send(desc)
         std.bytes.of_str(body)

@@ -13,6 +13,9 @@ layer Saying(sent: std.sync.Channel<str>, move answer: Result<str, patch.ApiErro
             .Graph { query, .. } => query.clone()
             .Rest { path, .. } => "GET $path"
             .Post { path, body, accept } => "POST $path $body$accept"
+            .Patch { path, body, accept } => "PATCH $path $body$accept"
+            .Put { path, body, accept } => "PUT $path $body$accept"
+            .Delete { path, accept } => "DELETE $path $accept"
         }
         let _ = sent.try_send(words)
         match answer {

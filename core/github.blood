@@ -20,6 +20,12 @@ pub enum Request {
     Rest { path: str, accept: str, head: bool }
     /// Sends `body`, which is JSON. `accept` as in `Rest`.
     Post { path: str, body: str, accept: str }
+    /// Sends a `PATCH` request; `body` is JSON (or empty for a bodiless PATCH).
+    Patch { path: str, body: str, accept: str }
+    /// Sends a `PUT` request; `body` is JSON (or empty for a bodiless PUT).
+    Put { path: str, body: str, accept: str }
+    /// Sends a `DELETE` request.
+    Delete { path: str, accept: str }
 }
 
 @derive(Eq, Show)
@@ -162,7 +168,11 @@ pub layer GitHub.CliWithOverride(move program: str, override: AuthOverride, move
 }
 
 priv fn send_gh(program: str, r: Request, move env: Option<Vec<str>>, secret: Option<str>) -> Vec<u8> needs { std.sys.Process } fails { ApiError } {
-    if r is .Post { body, .. } { return post_gh(program, r, body, move env, secret)? }
+    match r {
+        .Post { body, .. } | .Patch { body, .. } | .Put { body, .. } => return post_gh(program, r, body, move env, secret)?
+        .Delete { .. } => return post_gh(program, r, "", move env, secret)?
+        _ => {}
+    }
     let out = run_gh(program, r, true, env.clone())?
     // Versions of `gh` from before the flag don't need it.
     if !(out.status is .Code(0)) && std.text.from_utf8_lossy(out.stderr).contains("unknown flag") { out = run_gh(program, r, false, move env)? }
@@ -192,10 +202,12 @@ priv fn post_gh(program: str, r: Request, body: str, move env: Option<Vec<str>>,
     cmd.env = move env
     cmd.timeout_ns = 60_000_000_000
     let gh = std.sys.spawn_stdin(cmd) catch { e => fail not_run(e) }
-    let wrote = try gh.write_all(std.bytes.of_str(body))
-    if wrote is .Err(e) && !(e.kind is .BrokenPipe) {
-        gh.abort()
-        fail not_run(e)
+    if !body.is_empty() {
+        let wrote = try gh.write_all(std.bytes.of_str(body))
+        if wrote is .Err(e) && !(e.kind is .BrokenPipe) {
+            gh.abort()
+            fail not_run(e)
+        }
     }
     // When `gh` stopped reading, its complaint says why.
     gh.close_stdin()
@@ -257,6 +269,41 @@ pub fn gh_args(r: Request) -> Vec<str> {
             }
             args.push("--input")
             args.push("-")
+        }
+        .Patch { path, body, accept } => {
+            args.push("--method")
+            args.push("PATCH")
+            args.push(path.clone())
+            if !accept.is_empty() {
+                args.push("-H")
+                args.push("Accept: $accept")
+            }
+            if !body.is_empty() {
+                args.push("--input")
+                args.push("-")
+            }
+        }
+        .Put { path, body, accept } => {
+            args.push("--method")
+            args.push("PUT")
+            args.push(path.clone())
+            if !accept.is_empty() {
+                args.push("-H")
+                args.push("Accept: $accept")
+            }
+            if !body.is_empty() {
+                args.push("--input")
+                args.push("-")
+            }
+        }
+        .Delete { path, accept } => {
+            args.push("--method")
+            args.push("DELETE")
+            args.push(path.clone())
+            if !accept.is_empty() {
+                args.push("-H")
+                args.push("Accept: $accept")
+            }
         }
     }
     args

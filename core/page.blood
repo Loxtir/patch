@@ -7,6 +7,8 @@ pub enum ThreadTab { Talk, Commits, Checks, Files }
 @derive(Eq, Hash)
 pub enum Page {
     Home { search: str }
+    /// GitHub notifications inbox. `repo` is an optional client-side `owner/name` filter.
+    Notifications { filter: NotificationFilter = .Unread, repo: str = "", page: u64 = 1 }
     /// A folder. `rev` empty means the default branch.
     Code { repo: RepoId, rev: str, path: str }
     File { repo: RepoId, rev: str, path: str }
@@ -24,9 +26,27 @@ pub enum Page {
 
 pub fn Page.repo(p: Page) -> Option<RepoId> {
     match p {
-        .Home { .. } => .None
+        .Home { .. } | .Notifications { .. } => .None
         .Code { repo, .. } | .File { repo, .. } | .Commits { repo, .. } | .Commit { repo, .. } | .Releases { repo, .. } | .Tickets { repo, .. }
             | .NewIssue { repo } | .Thread { repo, .. } | .Actions { repo, .. } | .Run { repo, .. } => .Some(repo.clone())
+    }
+}
+
+/// Short human-readable title for the page.
+pub fn Page.title(p: Page) -> str {
+    match p {
+        .Home { search } => if search.is_empty() { "Home" } else { "Search: $search" }
+        .Notifications { .. } => "Notifications"
+        .Code { repo, .. } => repo.slug()
+        .File { repo, path, .. } => if path.is_empty() { repo.slug() } else { "${base_name(path)} · ${repo.slug()}" }
+        .Commits { repo, .. } => "Commits · ${repo.slug()}"
+        .Commit { repo, sha } => "Commit ${short_sha(sha)} · ${repo.slug()}"
+        .Releases { repo, .. } => "Releases · ${repo.slug()}"
+        .Tickets { repo, pulls, .. } => "${if pulls { "Pull requests" } else { "Issues" }} · ${repo.slug()}"
+        .NewIssue { repo } => "New issue · ${repo.slug()}"
+        .Thread { repo, number, .. } => "#$number · ${repo.slug()}"
+        .Actions { repo, .. } => "Actions · ${repo.slug()}"
+        .Run { repo, id, .. } => "Run #$id · ${repo.slug()}"
     }
 }
 
@@ -38,6 +58,21 @@ pub fn Page.url(p: Page) -> str {
             let q = ""
             std.url.encode_component(mut q, search)
             "$site/search?type=repositories&q=$q"
+        }
+        .Notifications { filter, repo, page } => {
+            let parts: Vec<str> = []
+            match filter {
+                .Unread => {}
+                .Participating => parts.push("participating=1")
+                .All => parts.push("all=1")
+            }
+            if !repo.is_empty() {
+                let r = ""
+                std.url.encode_component(mut r, repo)
+                parts.push("repo=$r")
+            }
+            if page > 1 { parts.push("page=$page") }
+            if parts.len() == 0 { "$site/notifications" } else { "$site/notifications?${std.text.join(parts, "&")}" }
         }
         .Code { repo, rev, path } => {
             if rev.is_empty() && path.is_empty() { return "$site/${repo.slug()}" }
@@ -189,12 +224,70 @@ pub fn decoded(s: str) -> str {
     out
 }
 
+priv fn query_of(s: str) -> str {
+    let q = s.find("?") catch { _ => return "" }
+    let rest = s[(q + 1)..s.len()].clone()
+    let hash = rest.find("#") catch { _ => return rest }
+    rest[0..hash].clone()
+}
+
+priv fn read_notifications_address(p: Vec<str>, query: str) -> Option<Page> {
+    let filter: NotificationFilter = .Unread
+    if p.len() == 2 {
+        if p[1] == "participating" { filter = .Participating } else { return .None }
+    } else if p.len() != 1 {
+        return .None
+    }
+    let repo = ""
+    let page: u64 = 1
+    if !query.is_empty() {
+        for pair in query.split("&") {
+            if pair.is_empty() { continue }
+            let eq = pair.find("=") catch { _ => pair.len() }
+            let k = decoded(pair[0..eq].clone())
+            let v = if eq < pair.len() { decoded(pair[(eq + 1)..pair.len()].clone()) } else { "" }
+            match k {
+                "all" => if v == "1" || v == "true" { filter = .All }
+                "participating" => if v == "1" || v == "true" { filter = .Participating }
+                "repo" => if RepoId.parse(v) is .Some(r) { repo = r.slug() }
+                "page" => {
+                    let n = std.num.parse_u64(v) ?? 0
+                    if n >= 1 { page = n }
+                }
+                "query" => {
+                    let low = std.text.ascii_lower_str(v)
+                    if low.contains("reason:participating") { filter = .Participating }
+                    else if low.contains("is:all") || low.contains("is:read") { filter = .All }
+                    for tok in v.split(" ") {
+                        if tok.starts_with("repo:") {
+                            if RepoId.parse(tok[5..tok.len()]) is .Some(r) { repo = r.slug() }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    .Some(.Notifications { filter, repo, page })
+}
+
+/// Parses a GitHub web address (such as `https://github.com/notifications` or `https://github.com/a/b/issues/1`) into a `Page`.
+pub fn Page.parse(url: str) -> Option<Page> {
+    let s = url.trim()
+    if s.starts_with("https://github.com/") { return read_address(s[19..s.len()].clone()) }
+    if s.starts_with("http://github.com/") { return read_address(s[18..s.len()].clone()) }
+    if s.starts_with("github.com/") { return read_address(s[11..s.len()].clone()) }
+    if s.starts_with("/") { return read_address(s[1..s.len()].clone()) }
+    .None
+}
+
 /// Reads an address after `https://github.com/`.
 priv fn read_address(tail: str) -> Option<Page> {
     let p = [decoded(x) for x in without_query(tail).split("/") if !x.is_empty()]
+    if p.len() >= 1 && p[0] == "notifications" { return read_notifications_address(p, query_of(tail)) }
     if p.len() < 2 { return .None }
     match p[0] {
-        "orgs" | "settings" | "marketplace" | "apps" | "features" | "topics" | "sponsors" | "users" | "search" | "login" | "about" | "notifications" => return .None
+        "orgs" | "settings" | "marketplace" | "apps" | "features" | "topics" | "sponsors" | "users" | "search" | "login" | "about" => return .None
         _ => {}
     }
     let repo = RepoId { owner: p[0].clone(), name: p[1].clone() }
@@ -246,6 +339,7 @@ pub fn Page.typed(words: str) -> Option<Page> {
     let s = words.trim()
     if s.starts_with("https://github.com/") || s.starts_with("http://github.com/") { return Page.Home { search: "" }.follow(s) }
     if s.starts_with("github.com/") { return read_address(s[11..s.len()].clone()) }
+    if s == "notifications" || s == "notifications/participating" || s.starts_with("notifications?") { return read_address(s.clone()) }
     if s.split("/").len() > 2 && !s.contains(" ") { return read_address(s.clone()) }
     let parts = s.split("#")
     let .Some(repo) = RepoId.parse(parts[0]) else { return .None }
@@ -260,6 +354,10 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
     if p.repo() is .Some(repo) { out.push(.Repo { repo }) }
     match p {
         .Home { search } => out.push(if search.is_empty() { Query.MyRepos } else { .FindRepos { text: search.clone() } })
+        .Notifications { filter, page, .. } => {
+            let p_num = if page == 0 { 1 } else { page }
+            out.push(.Notifications { all: filter.all_flag(), participating: filter.participating_flag(), page: p_num })
+        }
         .Code { repo, rev, path } => {
             out.push(.Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
             if path.is_empty() {

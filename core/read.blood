@@ -545,3 +545,59 @@ priv fn read_blob(body: [u8], path: str) -> Blob {
     if is_cut { lines.truncate(MAX_LINES) }
     Blob { size, lines, is_binary: false, hash: std.enc.hex_32(std.crypto.sha256(body)), is_cut }
 }
+
+priv fn is_hex_sha(s: str) -> bool {
+    if s.len() < 4 || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn url_last_two_segments(url: str) -> (str, str) {
+    let end: u64 = 0
+    while end < url.len() && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    let bare = url[0..end].clone()
+    let segs = [s.clone() for s in bare.split("/") if !s.is_empty()]
+    if segs.len() < 2 { return ("", "") }
+    (segs[segs.len() - 2].clone(), segs[segs.len() - 1].clone())
+}
+
+priv fn read_notification_repo(v: std.json.Value) -> RepoId {
+    let owner = text(v, "repository.owner.login")
+    let name = text(v, "repository.name")
+    if !owner.is_empty() && !name.is_empty() { return RepoId { owner, name } }
+    RepoId.parse(text(v, "repository.full_name")) ?? RepoId { owner, name }
+}
+
+/// Parses one notification thread object from GitHub REST `GET /notifications`.
+pub fn read_notification(v: std.json.Value) -> Notification {
+    let kind = NotificationSubjectKind.parse(text(v, "subject.type"))
+    let subject_url = text(v, "subject.url")
+    let (prev_seg, last_seg) = url_last_two_segments(subject_url)
+    let subject_number: u64 = match kind {
+        .Issue => if prev_seg == "issues" { std.num.parse_u64(last_seg) ?? 0 } else { 0 }
+        .PullRequest => if prev_seg == "pulls" || prev_seg == "pull" { std.num.parse_u64(last_seg) ?? 0 } else { 0 }
+        .Discussion => if prev_seg == "discussions" { std.num.parse_u64(last_seg) ?? 0 } else { 0 }
+        _ => 0
+    }
+    let subject_sha: str = match kind {
+        .Commit => if prev_seg == "commits" && is_hex_sha(last_seg) { last_seg } else { "" }
+        _ => ""
+    }
+    Notification {
+        id: text(v, "id"),
+        repo: read_notification_repo(v),
+        title: text(v, "subject.title"),
+        subject_kind: kind,
+        subject_number,
+        subject_sha,
+        subject_url,
+        reason: text(v, "reason"),
+        unread: flag(v, "unread"),
+        updated_at: epoch(text(v, "updated_at")),
+    }
+}

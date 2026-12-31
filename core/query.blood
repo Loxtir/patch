@@ -45,6 +45,8 @@ pub enum Query {
     Log { repo: RepoId, job: u64 }
     /// An avatar, or an image in a document.
     Picture { url: str }
+    /// GitHub notifications inbox.
+    Notifications { all: bool = false, participating: bool = false, page: u64 = 1 }
 }
 
 pub enum Answer {
@@ -77,6 +79,7 @@ pub enum Answer {
     Annotations { notes: Vec<Annotation> }
     Log { lines: Vec<LogLine> }
     Picture { bytes: Vec<u8> }
+    Notifications { items: Vec<Notification>, has_more: bool }
 }
 
 /// Names the question; equal questions share an answer.
@@ -113,16 +116,25 @@ pub fn Query.key(q: Query) -> str {
         .Annotations { repo, job, .. } => "annotations ${repo.slug()} $job"
         .Log { repo, job } => "log ${repo.slug()} $job"
         .Picture { url } => "picture $url"
+        .Notifications { all, participating, page } => "notifications${if page == 0 { 1 } else { page }} $all $participating"
     }
 }
 
-/// How long app-wide metadata (`Me` and `Repo`) stays fresh before revisiting or refocusing asks again.
+/// How long app-wide metadata (`Me`, `Repo`, and `Notifications`) stays fresh before revisiting or refocusing asks again.
 pub const APP_STALE_MS: u64 = 60_000
+
+/// How many notifications each REST page asks GitHub for.
+pub const NOTIFICATIONS_PER_PAGE: u64 = 50
+
+/// The lightweight unread notifications query shared by the top-bar indicator and the Unread inbox view.
+pub fn unread_notifications_query() -> Query {
+    .Notifications { all: false, participating: false, page: 1 }
+}
 
 /// How long an answer stays fresh before revisiting or refocusing asks again.
 pub fn Query.stale_time_ms(q: Query) -> u64 {
     match q {
-        .Me | .Repo { .. } => APP_STALE_MS
+        .Me | .Repo { .. } | .Notifications { .. } => APP_STALE_MS
         _ => 0
     }
 }
@@ -449,6 +461,18 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             }
             .Picture { bytes }
         }
+        .Notifications { all, participating, page } => {
+            let p = if page == 0 { 1 } else { page }
+            let path = "notifications?all=$all&participating=$participating&per_page=$NOTIFICATIONS_PER_PAGE&page=$p"
+            let body = GitHub.send(.Rest { path, accept: "", head: true }) catch { e => fail format_notifications_error(e) }
+            let whole = std.text.from_utf8_lossy(body)
+            let (head, rest_of) = if whole.starts_with("HTTP/") { split_head(whole) } else { ("", whole) }
+            let v = std.json.Value.parse(rest_of) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
+            if !v.is_array() { fail .Refused { why: "GitHub's answer couldn't be read." } }
+            let items = each(v, "") { n => read_notification(n) }
+            let has_more = has_next_page(head) || (head.is_empty() && items.len() == NOTIFICATIONS_PER_PAGE)
+            .Notifications { items, has_more }
+        }
     }
 }
 
@@ -473,6 +497,17 @@ priv fn split_head(whole: str) -> (str, str) {
     if (try whole.find("\r\n\r\n")).ok() is .Some(i) { return (whole[0..i].clone(), whole[(i + 4)..whole.len()].clone()) }
     if (try whole.find("\n\n")).ok() is .Some(i) { return (whole[0..i].clone(), whole[(i + 2)..whole.len()].clone()) }
     ("", whole.clone())
+}
+
+/// Whether a `Link` response header advertises a next page (`rel="next"`).
+pub fn has_next_page(head: str) -> bool {
+    for line in head.split("\n") {
+        let low = std.text.ascii_lower_str(line.trim())
+        if low.starts_with("link:") && (low.contains("rel=\"next\"") || low.contains("rel='next'")) {
+            return true
+        }
+    }
+    false
 }
 
 /// The last page a `Link` header names, or 1.

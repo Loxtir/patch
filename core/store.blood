@@ -123,7 +123,12 @@ pub struct Landed { pub key: str, pub result: Result<Answer, ApiError>, pub disk
 /// More than this and the least recently wanted inactive answers go.
 priv const ROOM: u64 = 240
 
-priv fn is_app_stale_key(key: str) -> bool { key == "me" || key.starts_with("repo ") }
+priv fn is_notifications_key(key: str) -> bool {
+    let p = key.split(" ")
+    p.len() == 3 && p[0].starts_with("notifications")
+}
+
+priv fn is_app_stale_key(key: str) -> bool { key == "me" || key.starts_with("repo ") || is_notifications_key(key) }
 
 pub fn Store.new() -> Store {
     Store {
@@ -1052,6 +1057,142 @@ pub fn Store.apply_thread_state(
     hit
 }
 
+/// Invalidates all cached `Notifications` queries (disk, prefetch, in-flight, and in-memory
+/// freshness) while keeping existing in-memory answers visible until the next background refresh.
+pub fn Store.invalidate_notifications(mut s: Store) {
+    s.cancel_disk_saves_if { key => is_notifications_key(key) }
+    let old: Vec<(str, Asked)> = []
+    s.asked.for_each { key, a =>
+        if is_notifications_key(key) { old.push((key.clone(), a)) }
+    }
+    let old_disk: Vec<str> = []
+    s.disk.for_each { key, _ =>
+        if is_notifications_key(key) { old_disk.push(key.clone()) }
+    }
+    for key in old_disk {
+        let _ = s.disk.remove(key)
+        s.disk_deletes.push(key.clone())
+    }
+    s.disk_loads = [q.clone() for q in s.disk_loads if !is_notifications_key(q.key())]
+    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if !is_notifications_key(q.key())]
+    for key in s.prefetch_inflight.items_view() {
+        if is_notifications_key(key) { let _ = s.prefetch_stale.insert(key.clone()) }
+    }
+    for o in old {
+        let _ = s.retrying.remove(o.0)
+        if o.1.on_disk { s.disk_deletes.push(o.0.clone()) }
+        if o.1.loading {
+            s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
+        } else if s.answers.contains(o.0) {
+            let unused_since: Option<u64> = if s.active.contains(o.0) { .None } else { o.1.unused_since }
+            s.asked.insert(o.0.clone(), Asked { loading: false, used: o.1.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since, retries: 0, on_disk: false })
+        } else {
+            let _ = s.errors.remove(o.0)
+            let _ = s.asked.remove(o.0)
+            let _ = s.hydrated.remove(o.0)
+        }
+    }
+}
+
+/// Optimistically marks the notification `id` as read (`unread = false`) across all cached
+/// `Notifications` answers and invalidates notification caches for background reconciliation.
+pub fn Store.mark_notification_read(mut s: Store, id: str) -> bool {
+    if id.is_empty() { return false }
+    let keys: Vec<str> = []
+    s.answers.for_each { key, _ =>
+        if is_notifications_key(key) { keys.push(key.clone()) }
+    }
+    let updated = false
+    for key in move keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let (next, hit): (Answer, bool) = match move ans {
+            .Notifications { items, has_more } => {
+                let h = false
+                let out: Vec<Notification> = []
+                for n in move items {
+                    if n.id == id && n.unread {
+                        n.unread = false
+                        h = true
+                    }
+                    out.push(move n)
+                }
+                (.Notifications { items: move out, has_more }, h)
+            }
+            other => (move other, false)
+        }
+        s.answers.insert(move key, move next)
+        if hit { updated = true }
+    }
+    s.invalidate_notifications()
+    updated
+}
+
+/// Optimistically removes notification `id` from all cached `Notifications` answers (for Done or
+/// Unsubscribe actions) and invalidates notification caches for background reconciliation.
+pub fn Store.remove_notification(mut s: Store, id: str) -> bool {
+    if id.is_empty() { return false }
+    let keys: Vec<str> = []
+    s.answers.for_each { key, _ =>
+        if is_notifications_key(key) { keys.push(key.clone()) }
+    }
+    let removed = false
+    for key in move keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let (next, hit): (Answer, bool) = match move ans {
+            .Notifications { items, has_more } => {
+                let h = false
+                let out: Vec<Notification> = []
+                for n in move items {
+                    if n.id == id {
+                        h = true
+                    } else {
+                        out.push(move n)
+                    }
+                }
+                (.Notifications { items: move out, has_more }, h)
+            }
+            other => (move other, false)
+        }
+        s.answers.insert(move key, move next)
+        if hit { removed = true }
+    }
+    s.invalidate_notifications()
+    removed
+}
+
+/// Optimistically marks every cached notification as read (`unread = false`) across all cached
+/// `Notifications` answers and invalidates notification caches for background reconciliation.
+/// Returns the number of cached notification entries flipped from unread to read.
+pub fn Store.mark_all_notifications_read(mut s: Store) -> u64 {
+    let keys: Vec<str> = []
+    s.answers.for_each { key, _ =>
+        if is_notifications_key(key) { keys.push(key.clone()) }
+    }
+    let flipped: u64 = 0
+    for key in move keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let (next, count): (Answer, u64) = match move ans {
+            .Notifications { items, has_more } => {
+                let c: u64 = 0
+                let out: Vec<Notification> = []
+                for n in move items {
+                    if n.unread {
+                        n.unread = false
+                        c += 1
+                    }
+                    out.push(move n)
+                }
+                (.Notifications { items: move out, has_more }, c)
+            }
+            other => (move other, 0)
+        }
+        s.answers.insert(move key, move next)
+        flipped += count
+    }
+    s.invalidate_notifications()
+    flipped
+}
+
 priv fn patch_event_reactions(move events: Vec<Event>, subject_id: str, reactions: Vec<Reaction>) -> (Vec<Event>, bool) {
     let out: Vec<Event> = []
     let hit = false
@@ -1370,6 +1511,33 @@ pub fn Store.run_jobs(s: Store, repo: RepoId, id: u64) -> Option<view Vec<Job>> 
 pub fn Store.run_artifacts(s: Store, repo: RepoId, id: u64) -> Option<view Vec<Artifact>> {
     let .Some(a) = s.look(.RunArtifacts { repo: repo.clone(), id }) else { return .None }
     if a is .RunArtifacts { artifacts } { .Some(artifacts) } else { .None }
+}
+
+pub fn Store.notifications(s: Store, all: bool, participating: bool, page: u64) -> Option<view Vec<Notification>> {
+    let p = if page == 0 { 1 } else { page }
+    let .Some(a) = s.look(.Notifications { all, participating, page: p }) else { return .None }
+    if a is .Notifications { items, .. } { .Some(items) } else { .None }
+}
+
+pub fn Store.notifications_has_more(s: Store, all: bool, participating: bool, page: u64) -> bool {
+    let p = if page == 0 { 1 } else { page }
+    let .Some(a) = s.look(.Notifications { all, participating, page: p }) else { return false }
+    if a is .Notifications { has_more, .. } { has_more } else { false }
+}
+
+/// Number of unread notifications currently known from the cached unread inbox page.
+pub fn Store.unread_notification_count(s: Store) -> u64 {
+    let .Some(items) = s.notifications(false, false, 1) else { return 0 }
+    let n: u64 = 0
+    for item in items {
+        if item.unread { n += 1 }
+    }
+    n
+}
+
+/// Whether the cached unread inbox page indicates additional unread notifications beyond page 1.
+pub fn Store.has_more_unread_notifications(s: Store) -> bool {
+    s.notifications_has_more(false, false, 1)
 }
 
 /// Whether `key` belongs to the repository `slug` (matching the full `owner/name` token).
