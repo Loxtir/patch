@@ -5,6 +5,8 @@ namespace patch_gui
 /// of. An SVG's text comes beside them, with the part of its own coordinates that shows.
 pub struct Art {
     pub url: str = ""
+    /// The `account_gen` of the store it was asked for in.
+    pub gen: u64 = 0
     pub w: u32 = 0
     pub h: u32 = 0
     pub pw: u32 = 0
@@ -21,18 +23,19 @@ pub struct Art {
 priv const MOST: u32 = 1400
 
 /// One worker; `dir` is where it keeps avatars. An address that can't be shown comes back empty, so it isn't asked for again.
-pub fn paint_worker(dir: str, jobs: std.sync.Channel<str>, out: std.sync.Channel<Art>) needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
-    while (try jobs.recv()).ok() is .Some(url) {
-        let art = Art { url: url.clone() }
+pub fn paint_worker(dir: str, jobs: std.sync.Channel<(str, u64)>, out: std.sync.Channel<Art>) needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
+    while (try jobs.recv()).ok() is .Some(job) {
+        let (url, gen) = move job
+        let art = Art { url: url.clone(), gen }
         if url.starts_with(EMOJI) {
-            if emoji_art(url[EMOJI.len()..url.len()].clone()) is .Some(got) { art = Art { url, ..got } }
+            if emoji_art(url[EMOJI.len()..url.len()].clone()) is .Some(got) { art = Art { url, gen, ..got } }
             let _ = out.send(move art)
             continue
         }
         // Avatars are on every page and rarely change, so they are kept for a week.
         let kept = if url.starts_with(AVATARS) { std.path.join(dir, file_name(url[AVATARS.len()..url.len()].clone())) } else { "" }
         if !kept.is_empty() && fresh(kept) && (try std.sys.Fs.read(kept)) is .Ok(bytes) && decode(bytes) is .Some(got) {
-            let _ = out.send(Art { url, ..got })
+            let _ = out.send(Art { url, gen, ..got })
             continue
         }
         let q = patch.Query.Picture { url: sized(url) }
@@ -40,7 +43,7 @@ pub fn paint_worker(dir: str, jobs: std.sync.Channel<str>, out: std.sync.Channel
         if result is .Ok(.Picture { bytes }) {
             if decode(bytes) is .Some(got) {
                 if !kept.is_empty() { let _ = try std.sys.Fs.write(kept, bytes) }
-                art = Art { url, ..got }
+                art = Art { url, gen, ..got }
             }
         }
         let _ = out.send(move art)

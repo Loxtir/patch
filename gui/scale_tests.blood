@@ -141,6 +141,7 @@ fn patch_gui.App.measured(mut a: patch_gui.App) {
 test "zooming forgets what was measured, is remembered, and leaves the menu open" {
     let a = app()
     a.act(.Pop { menu: .App })
+    a.chores.clear()
     let steps: Vec<(patch_gui.Do, u64)> = [(.ZoomIn, 110), (.ZoomIn, 125), (.ZoomOut, 110), (.ZoomReset, 100), (.ZoomOut, 90), (.SetScale { scale: at(160) }, 160)]
     for x in steps {
         a.measured()

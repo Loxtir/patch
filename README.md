@@ -49,6 +49,11 @@ menu has the buttons under Zoom, Patch remembers the choice, and `--zoom 125` pi
 | Zoom out | `⌘ -` or `⌃ -` | `Ctrl -` |
 | Back to 100% | `⌘ 0` or `⌃ 0` | `Ctrl 0` |
 
+When the GitHub CLI has more than one account, or `GH_TOKEN` or `GITHUB_TOKEN` is set, the account's menu lists them under
+Account. The choice is Patch's own: it never runs `gh auth switch` or writes to `gh`'s files, so terminals keep the account
+they use. Patch remembers the name in `patch/account` in the config folder, and reads the token from `gh` each time it starts.
+Choosing the account tagged `default` follows `gh` again, also when `gh auth switch` changes it.
+
 Pages can load before you open them. The account's menu has the choice under Prefetch, and Patch remembers it:
 
 | Prefetch | What loads ahead of time |

@@ -151,7 +151,7 @@ pub fn App.create(mut a: App) {
     }
     a.draft.sending = true
     a.draft.error = ""
-    a.menu = .None
+    a.set_menu(.None)
     let id = a.run(.Create { issue })
     a.draft.create_id = id
 }

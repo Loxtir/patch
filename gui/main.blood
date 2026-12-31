@@ -71,6 +71,38 @@ priv fn kept_scale() -> Scale needs { std.sys.Env, std.sys.Fs } {
     Scale.parse(words ?? "")
 }
 
+/// Where the account that was chosen in Patch is remembered: its name, and nothing to sign in with.
+priv fn account_file() -> str needs { std.sys.Env } { std.path.join(std.path.join(std.sys.config_dir() ?? std.sys.temp_dir(), "patch"), "account") }
+
+priv fn kept_account() -> str needs { std.sys.Env, std.sys.Fs } {
+    let words: Option<str> = try std.sys.Fs.read_text(account_file())
+    let login = (words ?? "").trim()
+    if patch.is_valid_login(login) { login } else { "" }
+}
+
+/// Remembers an account, or with none that Patch follows `gh`.
+priv fn keep_account(login: str) needs { std.sys.Env, std.sys.Fs } {
+    if login.is_empty() { let _ = try std.sys.Fs.remove(account_file()) } else { keep(account_file(), login) }
+}
+
+/// Signs in as the account that was chosen before. One that is gone, or whose token can't be read,
+/// is forgotten, and Patch follows `gh` again.
+priv fn open_access(gh: str, env: Vec<(str, str)>, auth: patch.AuthOverride) -> Access needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let config = patch.read_gh_config()
+    let pinned = kept_account()
+    if pinned.is_empty() { return Access { config } }
+    let error = ""
+    if config.has_account(pinned) {
+        let token: Result<str, patch.ApiError> = try patch.resolve_account_token_with_env(gh, pinned, env)
+        match move token {
+            .Ok(tok) => { auth.set(.Some(tok)); return Access { config, pinned } }
+            .Err(e) => error = e.message()
+        }
+    }
+    keep_account("")
+    Access { config, error }
+}
+
 /// Writes a choice where the next start finds it.
 priv fn keep(at: str, choice: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.make_dir_all(std.path.parent(at) ?? "")
@@ -94,7 +126,11 @@ pub fn main() -> u8 {
         let flags = read_flags(args, kept_theme(), kept_scale())
         let gh = patch.find_gh()
         let icons = save_icons()
-        provide { patch.GitHub.Cli(move gh) } { run(flags, icons) }
+        let env = patch.capture_env()
+        let auth = patch.AuthOverride.new()
+        defer patch.AuthOverride.release(move auth)
+        let access = open_access(gh, env, auth)
+        provide { patch.GitHub.CliWithOverride(gh.clone(), auth, env.clone()) } { run(flags, icons, gh, env, access, auth) }
     }
 }
 
@@ -104,7 +140,7 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_00
 /// How often the window sweeps unused cached entries while any exist.
 priv const GC_SWEEP_EVERY_S: i64 = 15
 
-priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+priv fn run(flags: Flags, icons: str, gh: str, env: Vec<(str, str)>, access: Access, auth: patch.AuthOverride) -> u8 needs { std.os.Libc, patch.GitHub, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let jobs = std.sync.Channel.new<(patch.Query, u64)>(0)
     defer std.sync.Channel.release(move jobs)
     let landed = std.sync.Channel.new<patch.Landed>(0)
@@ -115,7 +151,7 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
     defer std.sync.Channel.release(move links)
     let wishes = std.sync.Channel.new<str>(0)
     defer std.sync.Channel.release(move wishes)
-    let wanted = std.sync.Channel.new<str>(0)
+    let wanted = std.sync.Channel.new<(str, u64)>(0)
     defer std.sync.Channel.release(move wanted)
     let art = std.sync.Channel.new<Art>(0)
     defer std.sync.Channel.release(move art)
@@ -131,6 +167,10 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
     defer std.sync.Channel.release(move themes)
     let watch_themes = std.sync.Channel.new<bool>(4)
     defer std.sync.Channel.release(move watch_themes)
+    let auth_req = std.sync.Channel.new<AuthReq>(0)
+    defer std.sync.Channel.release(move auth_req)
+    let auth_res = std.sync.Channel.new<AuthRes>(0)
+    defer std.sync.Channel.release(move auth_res)
     let status: u8 = 0
     let config = std.sys.config_dir() ?? ""
     // Known before the window opens, so that it opens in the right theme. A chosen one doesn't wait.
@@ -147,6 +187,8 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
         for _ in 0..WORKERS { let t = fork { patch.work_cached(cache_dir.clone(), jobs, landed) { => {} } }; tasks.push_linear(move t) }
         for _ in 0..PAINTERS { let t = fork { paint_worker(avatars, wanted, art) }; tasks.push_linear(move t) }
         for _ in 0..RUNNERS { let t = fork { run_errands(errands, reports) }; tasks.push_linear(move t) }
+        let t = fork { auth_worker(gh.clone(), env.clone(), auth_req, auth_res) }
+        tasks.push_linear(move t)
         if flags.shot.is_empty() {
             for _ in 0..PREFETCH_WORKERS { let t = fork { patch.work_cached(cache_dir.clone(), ahead, landed) { => {} } }; tasks.push_linear(move t) }
             let t = fork { patch.keep_updated(site, bucket, ask_update, news) }
@@ -155,7 +197,7 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
             let t = fork { provide { SystemTheme.Tools(config.clone()) } { watch_theme(system, auto, THEME_EVERY_S.to_u64() * 1_000_000_000, watch_themes, themes) } }
             tasks.push_linear(move t)
         }
-        status = window(flags.clone(), system ?? DARK_BY_DEFAULT, icons, kept_prefetch(), cache_dir, jobs, landed, ahead, links, wishes, wanted, art, ask_update, news, errands, reports, themes, watch_themes)
+        status = window(flags.clone(), system ?? DARK_BY_DEFAULT, icons, kept_prefetch(), cache_dir, jobs, landed, ahead, links, wishes, wanted, art, ask_update, news, errands, reports, themes, watch_themes, access, auth, auth_req, auth_res)
         // A cancelled task still waits for its `gh`, and nobody is waiting for the answer.
         std.os.exit(status)
         jobs.close()
@@ -163,6 +205,7 @@ priv fn run(flags: Flags, icons: str) -> u8 needs { std.os.Libc, patch.GitHub, u
         wanted.close()
         ask_update.close()
         errands.close()
+        auth_req.close()
         news.close()
         watch_themes.close()
         Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.cancel<(), std.tasks.NoError>(move t) }
@@ -233,14 +276,24 @@ priv fn sync_disk(mut a: App, mut disk: patch.DiskCache) needs { std.sys.Fs } {
 /// The window's own thread: draw, take what has arrived, ask for what is missing.
 priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: PrefetchMode, cache_dir: str, jobs: std.sync.Channel<(patch.Query, u64)>, landed: std.sync.Channel<patch.Landed>,
     ahead: std.sync.Channel<(patch.Query, u64)>, links: std.sync.Channel<Targets.Note>, wishes: std.sync.Channel<str>,
-    wanted: std.sync.Channel<str>, art: std.sync.Channel<Art>, ask_update: std.sync.Channel<()>, news: std.sync.Channel<patch.UpdateStatus>,
-    errands: std.sync.Channel<Errand>, reports: std.sync.Channel<Report>, themes: std.sync.Channel<bool>, watch_themes: std.sync.Channel<bool>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    wanted: std.sync.Channel<(str, u64)>, art: std.sync.Channel<Art>, ask_update: std.sync.Channel<()>, news: std.sync.Channel<patch.UpdateStatus>,
+    errands: std.sync.Channel<Errand>, reports: std.sync.Channel<Report>, themes: std.sync.Channel<bool>, watch_themes: std.sync.Channel<bool>,
+    access: Access, auth: patch.AuthOverride, auth_req: std.sync.Channel<AuthReq>, auth_res: std.sync.Channel<AuthRes>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     // A picture of a page asks for that page and nothing else, without touching the persistent cache.
     let ahead_of_time = flags.shot.is_empty()
     let wall_ms = patch.wall_now_ms()
     let disk = if ahead_of_time { patch.DiskCache.open(cache_dir, wall_ms) } else { patch.DiskCache.disabled() }
+    // What another account saw doesn't show, not even until GitHub says who this is.
+    let expected = access.expected()
+    if !expected.is_empty() && !same_login(disk.account, expected) {
+        disk.clear_account()
+        let _ = disk.set_account(expected)
+    }
     let account = disk.account.clone()
     let a = App.new_with_disk(flags.page.clone(), system_dark, now(), now_ms(), disk.seed_entries(), wall_ms)
+    a.auth = access.config.clone()
+    a.auth_pinned = access.pinned.clone()
+    a.auth_error = access.error.clone()
     a.wear(flags.theme)
     a.prefetch_mode = prefetch
     a.scale = flags.scale
@@ -268,6 +321,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     let painting: u64 = 0
     let quiet: u64 = 0
     let theme_sync_until_ms: u64 = 0
+    // The number of the last token that was asked for. Others come too late.
+    let auth_id: u64 = 0
     let caret: Option<ui.Rect> = .None
     let zoom = Zoom.new()
     if !a.scale.is_default() {
@@ -289,7 +344,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 sh.on_change { info => .Window { w: info.w, h: info.h, focused: info.focused } }
                 // Answers come from other threads, retries wait on monotonic backoff, and a pointer that
                 // rests on a link sends nothing by itself.
-                if s.store.flying > 0 || s.store.prefetch_flying > 0 || s.prefetcher.is_counting() || s.store.next_retry_ms() is .Some(_) || s.running > 0 || painting > 0 || s.update.is_busy() || s.now_ms < theme_sync_until_ms || !flags.shot.is_empty() {
+                if s.store.flying > 0 || s.store.prefetch_flying > 0 || s.prefetcher.is_counting() || s.store.next_retry_ms() is .Some(_) || s.running > 0 || painting > 0 || s.update.is_busy() || !s.auth_switching.is_empty() || s.now_ms < theme_sync_until_ms || !flags.shot.is_empty() {
                     sh.every("net", std.time.millis(40), .Tick)
                 }
                 // Evict inactive cached entries after gcTime without spinning when nothing awaits GC.
@@ -320,6 +375,26 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             a.act(.SystemTheme { dark })
             if a.dark != was { changed = true }
         }
+        while move (auth_res.try_recv()) is .Ok(x) {
+            let AuthRes { id, login, result } = move x
+            if id != auth_id { continue }
+            a.auth_switching = ""
+            changed = true
+            match move result {
+                .Ok(tok) => {
+                    a.auth_error = ""
+                    // The chosen account's token was read again, and it is the one GitHub refused.
+                    if same_login(login, a.auth_pinned) && auth.get() is .Some(old) && old == tok { continue }
+                    auth.set(.Some(tok))
+                    a.auth_pinned = login.clone()
+                    keep_account(login)
+                    change_account(mut r, mut a, mut disk, mut asked, mut account, login, .None)
+                    painting -= drop_queued(mut a, jobs, ahead, wanted, errands)
+                }
+                // Whoever was signed in still is.
+                .Err(e) => a.auth_error = e.message()
+            }
+        }
         while move (landed.try_recv()) is .Ok(x) {
             if x.gen != a.store.account_gen {
                 a.store.land(move x, a.now_ms)
@@ -327,11 +402,9 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             }
             if x.key == "me" {
                 if x.result is .Ok(.Me { me }) && !me.login.is_empty() {
-                    if !account.is_empty() && account != me.login {
-                        let _ = disk.set_account(me.login)
-                        account = me.login.clone()
-                        a.recall(errands)
-                        a.reset_for_account_switch(.Some(.Me { me: me.clone() }))
+                    if !account.is_empty() && !same_login(account, me.login) {
+                        change_account(mut r, mut a, mut disk, mut asked, mut account, me.login, .Some(.Me { me: me.clone() }))
+                        painting -= drop_queued(mut a, jobs, ahead, wanted, errands)
                         changed = true
                         continue
                     }
@@ -341,10 +414,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                     }
                 } else if x.result is .Err(.SignedOut) {
                     if !account.is_empty() || disk.len() > 0 || a.store.has_any_cached() {
-                        disk.clear_account()
-                        account = ""
-                        a.recall(errands)
-                        a.reset_for_account_switch(.None)
+                        change_account(mut r, mut a, mut disk, mut asked, mut account, "", .None)
+                        painting -= drop_queued(mut a, jobs, ahead, wanted, errands)
                         changed = true
                         continue
                     }
@@ -362,24 +433,21 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         if hydrate_disk(mut a, disk) { changed = true }
         sync_disk(mut a, mut disk)
         disk.flush()
-        for e in move a.take_errands() { let _ = errands.try_send(move e) }
-        let gen = a.store.account_gen
-        for q in move a.store.take_jobs() { let _ = jobs.try_send((move q, gen)) }
         while move (wishes.try_recv()) is .Ok(url) {
-            if asked.insert(url.clone()) { let _ = wanted.try_send(url); painting += 1 }
+            if asked.insert(url.clone()) { let _ = wanted.try_send((url, a.store.account_gen)); painting += 1 }
         }
         // The window has room for 256 pictures, so a new page starts without the old ones.
         if a.visit != visit && painting == 0 && a.pictures.len() > PICTURES {
             visit = a.visit
-            let old = std.mem.replace(mut a.pictures, Map.new())
-            let _ = r.with_window(ui.app.MAIN) { mut w => old.for_each { _, p => if !p.id.is_none() { w.release_image(p.id) } } }
-            asked.clear()
+            drop_pictures(mut r, mut a, mut asked)
             changed = true
         }
         let _ = r.with_window(ui.app.MAIN) { mut w =>
             while move (art.try_recv()) is .Ok(x) {
                 painting -= 1
-                let Art { url, w: aw, h: ah, pw, ph, rgba, texts, vb_x, vb_y, vb_w, vb_h } = move x
+                // Asked for as another account, which may see more pictures than this one, or fewer.
+                if x.gen != a.store.account_gen { continue }
+                let Art { url, w: aw, h: ah, pw, ph, rgba, texts, vb_x, vb_y, vb_w, vb_h, .. } = move x
                 let id = if aw == 0 { ui.ImageId.none() } else { w.upload_image(rgba, pw.to_u64(), ph.to_u64()) }
                 let words = texts.clone()
                 measure_texts(mut texts, w, ruler.scripts)
@@ -413,8 +481,51 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 }
                 .Top { offset } => { scroll_to(mut r, a.visit, offset); changed = true }
                 .Reveal { id } => { reveal(mut r, a.visit, id); changed = true }
+                .RefreshAuth => {
+                    let config = patch.read_gh_config()
+                    let signed_out = a.store.error(.Me) is .Some(e) && e is .SignedOut
+                    let change = auth_change(a.auth, config, a.auth_pinned, account, signed_out)
+                    if config != a.auth { a.auth = config; changed = true }
+                    match move change {
+                        .None => {}
+                        .Follow { login } => {
+                            if !a.auth_pinned.is_empty() {
+                                // Its token may be on the way once more.
+                                if same_login(a.auth_switching, a.auth_pinned) { auth_id += 1; a.auth_switching = "" }
+                                auth.set(.None)
+                                a.auth_pinned = ""
+                                keep_account("")
+                            }
+                            change_account(mut r, mut a, mut disk, mut asked, mut account, login, .None)
+                            painting -= drop_queued(mut a, jobs, ahead, wanted, errands)
+                            changed = true
+                        }
+                        .Renew => if a.auth_switching.is_empty() {
+                            auth_id += 1
+                            a.auth_switching = a.auth_pinned.clone()
+                            let _ = auth_req.try_send(AuthReq { id: auth_id, login: a.auth_pinned.clone() })
+                            changed = true
+                        }
+                    }
+                }
+                .SwitchAccount { login } => {
+                    auth_id += 1
+                    if login.is_empty() {
+                        auth.set(.None)
+                        a.auth_pinned = ""
+                        a.auth_switching = ""
+                        keep_account("")
+                        change_account(mut r, mut a, mut disk, mut asked, mut account, own_login(a.auth), .None)
+                        painting -= drop_queued(mut a, jobs, ahead, wanted, errands)
+                    } else { let _ = auth_req.try_send(AuthReq { id: auth_id, login }) }
+                    changed = true
+                }
             }
         }
+        // After the chores: one of them may have found another account, which these would be sent as.
+        for e in move a.take_errands() { let _ = errands.try_send(move e) }
+        let gen = a.store.account_gen
+        for q in move a.store.take_jobs() { let _ = jobs.try_send((move q, gen)) }
         if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to(mut r, a.visit, flags.down); flags.down = 0.0; changed = true }
         if measure(mut r, mut a) { changed = true }
         // Last, when it is known how far the page is scrolled and what it still waits for.
@@ -431,7 +542,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         }
         if changed { r.invalidate(ui.app.MAIN) }
         if !flags.shot.is_empty() {
-            quiet = if changed || a.store.flying > 0 || a.store.next_retry_ms() is .Some(_) || a.running > 0 || painting > 0 { 0 } else { quiet + 1 }
+            quiet = if changed || a.store.flying > 0 || a.store.next_retry_ms() is .Some(_) || a.running > 0 || painting > 0 || !a.auth_switching.is_empty() { 0 } else { quiet + 1 }
             if quiet == 6 {
                 let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.screenshot(flags.shot) }
                 return 0
@@ -440,6 +551,34 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     }
     disk.flush()
     if r.has_open_error(ui.app.MAIN) { 2 } else { 0 }
+}
+
+/// Goes over to another account, in the window and on disk. `login` is empty when nobody is signed in,
+/// or when it isn't known yet who is; `me` as in `App.reset_for_account_switch`.
+priv fn change_account(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut disk: patch.DiskCache, mut asked: Set<str>, mut account: str, login: str, me: Option<patch.Answer>) needs { ui.WindowHost, std.sys.Fs } {
+    disk.clear_account()
+    let _ = disk.set_account(login)
+    account = login.clone()
+    drop_pictures(mut r, mut a, mut asked)
+    a.reset_for_account_switch(me)
+}
+
+/// Lets go of all pictures, and of which ones couldn't be shown.
+priv fn drop_pictures(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut asked: Set<str>) needs { ui.WindowHost } {
+    let old = std.mem.replace(mut a.pictures, Map.new())
+    let _ = r.with_window(ui.app.MAIN) { mut w => old.for_each { _, p => if !p.id.is_none() { w.release_image(p.id) } } }
+    asked.clear()
+}
+
+/// Takes back what no worker has started on, so that it isn't sent as an account it wasn't meant for.
+/// Returns how many of those were pictures.
+priv fn drop_queued(mut a: App, jobs: std.sync.Channel<(patch.Query, u64)>, ahead: std.sync.Channel<(patch.Query, u64)>, wanted: std.sync.Channel<(str, u64)>, errands: std.sync.Channel<Errand>) -> u64 {
+    while move (jobs.try_recv()) is .Ok(_) {}
+    while move (ahead.try_recv()) is .Ok(_) {}
+    while move (errands.try_recv()) is .Ok(_) { if a.running > 0 { a.running -= 1 } }
+    let pictures: u64 = 0
+    while move (wanted.try_recv()) is .Ok(_) { pictures += 1 }
+    pictures
 }
 
 /// The scrolling part of the window, on the page that is shown.

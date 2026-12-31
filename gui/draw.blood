@@ -180,7 +180,7 @@ priv fn account(a: App, l: Look, bar_h: f32, mut v: ui.View<Do>) needs { Picture
     }
 }
 
-/// Who is signed in, which version this is, the zoom, what is loaded ahead of time, and updates.
+/// Who is signed in, which version this is, the choice of accounts, the zoom, what is loaded ahead of time, and updates.
 /// What doesn't fit in `room` scrolls.
 priv fn app_menu(a: App, l: Look, room: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let st = menu_style(mut v, l)
@@ -192,6 +192,10 @@ priv fn app_menu(a: App, l: Look, room: f32, mut v: ui.View<Do>) needs { Picture
                 if a.store.look(.Me) is .Some(.Me { me }) {
                     avatar(mut v, l, "pic", me, 32.0)
                     name = me.login.clone()
+                } else if a.store.error(.Me) is .None && !a.active_account().is_empty() {
+                    // Right after a switch, before GitHub answers.
+                    v.row("pic", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v => icon(mut v, .Person, 16.0, l.muted) }
+                    name = a.active_account()
                 }
                 v.col("names", ui.Box {}) { mut v =>
                     line(mut v, "name", name, bold(14.0), l.fg, .Fill)
@@ -199,6 +203,10 @@ priv fn app_menu(a: App, l: Look, room: f32, mut v: ui.View<Do>) needs { Picture
                 }
             }
             rule(mut v, "r", l.soft)
+            if a.has_accounts() {
+                account_choice(a, l, mut v)
+                rule(mut v, "r1", l.soft)
+            }
             zoom_choice(a, l, mut v)
             rule(mut v, "r2", l.soft)
             prefetch_choice(a, l, mut v)
@@ -224,8 +232,41 @@ priv fn app_menu(a: App, l: Look, room: f32, mut v: ui.View<Do>) needs { Picture
     }
 }
 
-/// How large everything is, between the ways to change it. It comes first, where it is still in the
-/// window at the largest zoom.
+/// The GitHub CLI's accounts, to choose the one that Patch uses. Where the environment has a token,
+/// that is a choice too.
+priv fn account_choice(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.col("account", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            line(mut v, "name", "Account", bold(12.0), l.muted, .Fill)
+            if !a.auth_switching.is_empty() { line(mut v, "busy", "Switching…", regular(12.0), l.muted, .Hug) }
+        }
+        // Apart from the title, as an account can have any name.
+        v.col("logins", ui.Box { gap: 4.0 }) { mut v =>
+            if !a.auth.env_var.is_empty() { account_row(mut v, l, "@env", "Environment (${a.auth.env_var})", a.auth_pinned.is_empty(), false, "") }
+            for login in a.auth.accounts {
+                let own = a.is_gh_default(login)
+                account_row(mut v, l, login, login, a.is_account_on(login), own, if own { "" } else { login })
+            }
+        }
+        if !a.auth_error.is_empty() { prose(mut v, "auth_err", a.auth_error, regular(12.0), l.danger, 228.0) }
+    }
+}
+
+/// One choice: `to` is the account a click switches to, or nothing for the one `gh` uses.
+priv fn account_row(mut v: ui.View<Do>, l: Look, key: str, name: str, on: bool, own: bool, to: str) needs { Pictures, Targets } {
+    let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    v.row(key, ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item }) { mut v =>
+        v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if on { icon(mut v, .Check, 16.0, l.fg) } }
+        line(mut v, "name", name, regular(14.0), l.fg, .Fill)
+        if own { line(mut v, "own", "default", regular(12.0), l.muted, .Hug) }
+    }
+    on_act(mut v, .SwitchAccount { login: to.clone() })
+    v.describe_label(name)
+    v.describe_radio(on)
+}
+
+/// How large everything is, between the ways to change it. It comes before the longer lists, where it
+/// is soon in reach at the largest zoom.
 priv fn zoom_choice(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("zoom", ui.Box { h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
         line(mut v, "title", "Zoom", bold(12.0), l.muted, .Fill)

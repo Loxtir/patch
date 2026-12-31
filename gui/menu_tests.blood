@@ -135,6 +135,9 @@ fn cases() -> Vec<Case> {
 fn Desk.open(mut d: Desk, c: Case) needs { std.r#test.Asserts } {
     d.click(c.button)
     assert d.a.menu == c.menu && d.find(c.panel) is .Some(_)
+    // The account's menu looks at `gh`'s accounts, and only as it opens.
+    if c.menu == .App { assert d.a.chores.len() == 1 && d.a.chores[0] is .RefreshAuth }
+    d.a.chores.clear()
 }
 
 /// Whether everything is as it was before a menu opened.

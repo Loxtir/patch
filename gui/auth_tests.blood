@@ -1,0 +1,271 @@
+/// Choosing one of the GitHub CLI's accounts, and noticing when `gh` itself changes them.
+namespace patch_gui.auth_tests
+
+const MENU: str = "top/me/app_menu"
+const ROWS: str = "top/me/app_menu/in/account/logins"
+const LONG: str = "an-account-with-the-longest-name-of-all"
+
+fn config(accounts: Vec<str>, gh_default: str, env_var: str = "") -> patch.GhConfig {
+    patch.GhConfig { accounts: accounts.clone(), gh_default: gh_default.clone(), env_var: env_var.clone() }
+}
+
+fn two() -> patch.GhConfig { config(["mona", "hubot"], "mona") }
+
+/// A window with the account's menu open.
+fn menu(auth: patch.GhConfig, pinned: str, w: f32 = 1280.0, h: f32 = 900.0) -> patch_gui.menu_tests.Desk needs { std.r#test.Asserts } {
+    let d = patch_gui.menu_tests.open_at(patch_gui.menu_tests.front(), w, h)
+    d.a.auth = auth.clone()
+    d.a.auth_pinned = pinned.clone()
+    d.click("top/me/open")
+    assert d.a.menu == .App
+    d.a.chores.clear()
+    d
+}
+
+/// The rows with a check mark, and those tagged as `gh`'s own, by key.
+fn marks(d: patch_gui.menu_tests.Desk, keys: Vec<str>) -> (Vec<str>, Vec<str>) needs { std.r#test.Asserts } {
+    let on: Vec<str> = []
+    let own: Vec<str> = []
+    for k in keys {
+        // An empty column is no taller than nothing, and one with a check mark is as tall as that.
+        if d.box("$ROWS/$k/tick").h > 0.0 { on.push(k.clone()) }
+        if d.find("$ROWS/$k/own") is .Some(_) { own.push(k.clone()) }
+    }
+    (on, own)
+}
+
+/// What a click on a row asks the main loop for. The switch stays under way.
+fn asks(mut d: patch_gui.menu_tests.Desk, key: str) -> Option<str> needs { std.r#test.Asserts } {
+    d.a.chores.clear()
+    d.click("$ROWS/$key")
+    assert d.a.menu == .App && d.a.chores.len() <= 1
+    if d.a.chores.len() == 0 { return .None }
+    if d.a.chores[0] is .SwitchAccount { login } { return .Some(login.clone()) }
+    assert false
+    .None
+}
+
+test "accounts are only listed when there is a choice" {
+    for c in [config([], ""), config(["mona"], "mona")] { assert menu(c, "").find("$MENU/in/account") is .None }
+    for x in [(two(), ""), (config(["mona"], "mona"), "mona"), (config([], "", "GH_TOKEN"), ""), (config(["mona"], "mona", "GITHUB_TOKEN"), "")] {
+        let d = menu(x.0, x.1)
+        assert d.find("$MENU/in/account/title/name") is .Some(_)
+        // Under who is signed in, above the zoom.
+        assert d.box("$MENU/in/who").y < d.box("$MENU/in/account").y && d.box("$MENU/in/account").y < d.box("$MENU/in/zoom").y
+        assert (d.find("$ROWS/@env") is .Some(_)) == !x.0.env_var.is_empty()
+    }
+}
+
+test "the account in use is checked, and the one gh uses is tagged" {
+    let keys: Vec<str> = ["mona", "hubot"]
+    assert marks(menu(two(), ""), keys) == (["mona"], ["mona"])
+    assert marks(menu(two(), "hubot"), keys) == (["hubot"], ["mona"])
+    // GitHub's logins are the same in any case.
+    assert marks(menu(config(["Mona", "hubot"], "mONA"), "HUBOT"), ["Mona", "hubot"]) == (["hubot"], ["Mona"])
+    // Without a default it is whoever GitHub says.
+    assert marks(menu(config(["mona", "hubot"], ""), ""), keys) == (["mona"], [])
+    // A token in the environment comes before `gh`'s own account, which then is nobody's default.
+    let all: Vec<str> = ["@env", "mona", "hubot"]
+    assert marks(menu(config(["mona", "hubot"], "mona", "GH_TOKEN"), ""), all) == (["@env"], [])
+    assert marks(menu(config(["mona", "hubot"], "mona", "GH_TOKEN"), "mona"), all) == (["mona"], [])
+}
+
+test "a click on an account asks for it once, and one on the account in use for nothing" {
+    let d = menu(two(), "")
+    d.a.auth_error = "No luck"
+    assert asks(mut d, "mona") is .None && d.a.auth_switching == "" && d.find("$MENU/in/account/title/busy") is .None
+    assert asks(mut d, "hubot") == .Some("hubot") && d.a.auth_switching == "hubot" && d.a.auth_error == ""
+    assert d.find("$MENU/in/account/title/busy") is .Some(_)
+    // Nothing changes until the main loop has the token, and nothing else is asked for.
+    assert d.a.auth_pinned == "" && marks(d, ["mona", "hubot"]).0 == ["mona"]
+    for k in ["hubot", "mona"] { assert asks(mut d, k) is .None && d.a.auth_switching == "hubot" }
+
+    // `gh`'s own account isn't chosen: Patch follows it again.
+    let d = menu(two(), "Hubot")
+    assert asks(mut d, "hubot") is .None && d.a.auth_switching == ""
+    assert asks(mut d, "mona") == .Some("") && d.a.auth_switching == "default"
+}
+
+test "accounts can be used in place of a token in the environment, and back" {
+    let auth = config(["mona", "hubot"], "mona", "GITHUB_TOKEN")
+    let d = menu(auth, "")
+    assert asks(mut d, "@env") is .None
+    // Not `gh`'s default, as `gh` uses the token too.
+    assert asks(mut d, "mona") == .Some("mona") && d.a.auth_switching == "mona"
+    let d = menu(auth, "mona")
+    assert asks(mut d, "mona") is .None
+    assert asks(mut d, "@env") == .Some("") && d.a.auth_switching == "default"
+}
+
+/// How many times the app asked for a look at `gh`'s accounts.
+fn looks(a: patch_gui.App) -> u64 {
+    let n: u64 = 0
+    for c in a.chores { if c is .RefreshAuth { n += 1 } }
+    n
+}
+
+test "opening the menu and coming back to the window look at gh's accounts" {
+    let a = patch_gui.App.new(patch_gui.menu_tests.front(), true, 0)
+    a.act(.Pop { menu: .App })
+    assert looks(a) == 1
+    a.act(.Pop { menu: .App })
+    a.act(.Pop { menu: .Theme })
+    assert looks(a) == 1 && a.menu == .Theme
+    // The window's first focus is that of the start, which has just looked.
+    for x in [(true, 1u64), (true, 1), (false, 1), (true, 2), (false, 2), (true, 3)] {
+        // No time passes, so all but the first come too soon to ask GitHub again.
+        a.act(.Window { w: 1280.0, h: 900.0, focused: x.0 })
+        assert looks(a) == x.1
+    }
+    assert a.visit_epoch == 2
+}
+
+test "why a switch failed shows until the menu closes" {
+    for close in [patch_gui.Do.Pop { menu: .App }, .Dismiss, .Shut, .Go { page: .Home { search: "" } }] {
+        let d = menu(two(), "")
+        d.a.auth_error = "no oauth token found for github.com account hubot"
+        d.show()
+        let (err, panel) = (d.box("$MENU/in/account/auth_err"), d.box(MENU))
+        assert err.h > 0.0 && err.x >= panel.x && err.x + err.w <= panel.x + panel.w && err.y + err.h <= d.box("$MENU/in/zoom").y
+        d.a.act(close.clone())
+        assert d.a.menu != .App && d.a.auth_error == ""
+    }
+    // One from before the menu opened is still there to read.
+    let d = patch_gui.menu_tests.open_at(patch_gui.menu_tests.front(), 1280.0, 900.0)
+    d.a.auth = two()
+    d.a.auth_error = "No luck"
+    d.click("top/me/open")
+    assert d.find("$MENU/in/account/auth_err") is .Some(_)
+}
+
+test "long names, many accounts and an error stay inside the menu, in any window" {
+    assert LONG.len() == 39 && patch.is_valid_login(LONG)
+    for size in [(1280.0f32, 900.0f32, 100u64), (640.0, 400.0, 100), (400.0, 250.0, 160)] {
+        for env in ["", "GITHUB_TOKEN"] {
+            let d = menu(config([LONG, "title", "b", "c", "d", "e"], LONG, env), "", size.0, size.1)
+            d.a.scale = patch_gui.Scale { pct: size.2 }
+            d.a.auth_switching = "b"
+            d.a.auth_error = "The GitHub CLI is signed out. Run gh auth login in a terminal, then try again."
+            d.show()
+            let panel = d.box(MENU)
+            assert panel.w == 260.0 && panel.x >= 0.0 && panel.x + panel.w <= size.0 && panel.y + panel.h <= size.1
+            let keys: Vec<str> = [LONG, "title", "b", "e"]
+            if !env.is_empty() { keys.push("@env") }
+            for k in keys {
+                let row = d.reach("$ROWS/$k")
+                assert row.h == 32.0 && row.x >= panel.x + 12.0 && row.x + row.w <= panel.x + panel.w - 12.0
+                let name = d.box("$ROWS/$k/name")
+                assert name.w > 0.0 && name.h <= 20.0 && name.x + name.w <= row.x + row.w - 8.0
+                if d.find("$ROWS/$k/own") is .Some(tag) { assert name.x + name.w <= tag.x && tag.x + tag.w <= row.x + row.w - 8.0 }
+            }
+            let _ = d.reach("$MENU/in/account/title")
+            let _ = d.reach("$MENU/in/check")
+        }
+    }
+}
+
+test "the name on top is right as soon as the account changes" {
+    let a = patch_gui.App.new(patch_gui.menu_tests.front(), true, 0)
+    assert a.active_account() == ""
+    a.auth = two()
+    assert a.active_account() == "mona"
+    // It could be anyone's token.
+    a.auth.env_var = "GH_TOKEN"
+    assert a.active_account() == ""
+    a.land(patch.Landed { key: "me", result: .Ok(.Me { me: patch_gui.menu_tests.person("octocat") }) })
+    assert a.active_account() == "octocat"
+    a.auth_pinned = "hubot"
+    assert a.active_account() == "hubot"
+}
+
+test "a change of gh's own account is followed" {
+    let (mona, hubot, nobody) = (two(), config(["mona", "hubot"], "hubot"), config([], ""))
+    assert patch_gui.auth_change(mona, mona, "", "mona", false) == .None
+    assert patch_gui.auth_change(mona, config(["Mona", "hubot"], "MONA"), "", "mona", false) == .None
+    // `gh auth switch`, also before GitHub said who this is.
+    assert patch_gui.auth_change(mona, hubot, "", "mona", false) == .Follow { login: "hubot" }
+    assert patch_gui.auth_change(mona, hubot, "", "", false) == .Follow { login: "hubot" }
+    // Patch has noticed already.
+    assert patch_gui.auth_change(mona, hubot, "", "hubot", false) == .None
+    // `gh auth logout`, of one account and of the last.
+    assert patch_gui.auth_change(mona, config(["hubot"], "hubot"), "", "mona", false) == .Follow { login: "hubot" }
+    assert patch_gui.auth_change(mona, nobody, "", "mona", false) == .Follow { login: "" }
+    assert patch_gui.auth_change(nobody, nobody, "", "", true) == .None
+    // `gh auth login`, after a logout and after GitHub refused the token.
+    assert patch_gui.auth_change(nobody, mona, "", "", true) == .Follow { login: "mona" }
+    assert patch_gui.auth_change(mona, mona, "", "", true) == .Follow { login: "mona" }
+    // `gh` keeps the name of an account that was renamed, or has no file that Patch can read.
+    assert patch_gui.auth_change(mona, mona, "", "monalisa", false) == .None
+    assert patch_gui.auth_change(nobody, nobody, "", "mona", false) == .None
+    // With a token in the environment, `gh`'s own account doesn't matter.
+    assert patch_gui.auth_change(config(["mona"], "mona", "GH_TOKEN"), config(["hubot"], "hubot", "GH_TOKEN"), "", "mona", false) == .None
+}
+
+test "an account chosen in Patch stays until it is signed out of" {
+    let (mona, hubot) = (two(), config(["mona", "hubot"], "hubot"))
+    assert patch_gui.auth_change(mona, hubot, "mona", "mona", false) == .None
+    assert patch_gui.auth_change(hubot, mona, "HUBOT", "hubot", false) == .None
+    assert patch_gui.auth_change(mona, config(["mona"], "mona"), "hubot", "hubot", false) == .Follow { login: "mona" }
+    assert patch_gui.auth_change(mona, config([], ""), "hubot", "hubot", false) == .Follow { login: "" }
+    assert patch_gui.auth_change(mona, config(["mona"], "mona", "GH_TOKEN"), "hubot", "hubot", false) == .Follow { login: "" }
+    // Its token was refused: `gh auth login` may have brought another.
+    assert patch_gui.auth_change(mona, mona, "hubot", "", true) == .Renew
+}
+
+test "the first answers to expect are the chosen account's, or those of gh's own" {
+    assert patch_gui.Access { config: two() }.expected() == "mona"
+    assert patch_gui.Access { config: two(), pinned: "hubot" }.expected() == "hubot"
+    assert patch_gui.Access { config: config(["mona"], "mona", "GH_TOKEN") }.expected() == ""
+    assert patch_gui.Access { config: config(["mona"], "mona", "GH_TOKEN"), pinned: "mona" }.expected() == "mona"
+}
+
+test "another account starts without the last one's answers, draft and errands" {
+    let form = patch_gui.menu_tests.form()
+    let d = patch_gui.menu_tests.open_at(form, 1280.0, 900.0)
+    d.a.act(.Type { field: .Title, text: "A secret" })
+    d.a.act(.Label { name: "bug" })
+    d.a.act(.Create)
+    assert d.a.draft.sending && d.a.errands.len() == 1 && d.a.running == 1
+    let (sent, gen) = (d.a.draft.create_id, d.a.store.account_gen)
+    d.a.laid.insert("page", patch_gui.Laid { w: 1.0, h: 1.0, marks: [], has_images: false })
+    d.a.reset_for_account_switch(.None)
+    assert d.a.page == form && d.a.store.account_gen == gen + 1 && d.a.laid.len() == 0 && d.a.rows.len() == 0
+    assert d.a.errands.len() == 0 && d.a.running == 0
+    // An empty form for the same repository, that can be sent.
+    assert d.a.draft.title == "" && d.a.draft.labels.len() == 0 && !d.a.draft.sending && d.a.draft.repo == .Some(patch_gui.menu_tests.repo())
+    assert d.a.store.look(.Me) is .None && d.a.store.repo(patch_gui.menu_tests.repo()) is .None
+    // Late answers of the last account are nobody's.
+    d.a.land(patch.Landed { key: "me", result: .Ok(.Me { me: patch_gui.menu_tests.person("mona") }), gen })
+    assert d.a.store.look(.Me) is .None
+    d.a.act(.Type { field: .Title, text: "Mine" })
+    d.a.report(patch_gui.Report { id: sent, outcome: .Created { repo: patch_gui.menu_tests.repo(), result: .Ok(7) } })
+    assert d.a.page == form && d.a.draft.title == "Mine"
+    // The page asks for everything again, but not for who this is when that is known.
+    let keys = [q.key() for q in d.a.store.take_jobs()]
+    assert keys.contains("me") && keys.contains(patch.Query.Repo { repo: patch_gui.menu_tests.repo() }.key())
+    d.a.reset_for_account_switch(.Some(.Me { me: patch_gui.menu_tests.person("hubot") }))
+    assert d.a.active_account() == "hubot" && !([q.key() for q in d.a.store.take_jobs()]).contains("me")
+}
+
+test "the worker answers every request with its number and name" {
+    if !std.os.windows() {
+        provide { std.sys.Host } {
+            // One program that says what it was asked, and one that only fails, in place of `gh`.
+            for gh in ["/bin/echo", "false"] {
+                let reqs = std.sync.Channel.new<patch_gui.AuthReq>(0)
+                defer std.sync.Channel.release(move reqs)
+                let out = std.sync.Channel.new<patch_gui.AuthRes>(0)
+                defer std.sync.Channel.release(move out)
+                let _ = reqs.try_send(patch_gui.AuthReq { id: 1, login: "mona" })
+                let _ = reqs.try_send(patch_gui.AuthReq { id: 2, login: "hubot" })
+                reqs.close()
+                patch_gui.auth_worker(gh, [("PATH", "/usr/bin:/bin")], reqs, out)
+                for want in [(1u64, "mona"), (2, "hubot")] {
+                    let .Ok(x) = out.try_recv() else { assert false; return }
+                    assert x.id == want.0 && x.login == want.1
+                    if gh == "false" { assert x.result is .Err(_) } else { assert x.result is .Ok(said) && said.ends_with("--user ${want.1}") }
+                }
+            }
+        }
+    }
+}
