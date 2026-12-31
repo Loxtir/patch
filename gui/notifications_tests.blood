@@ -455,6 +455,109 @@ test "what GitHub refuses comes back, and says why" {
     }
 }
 
+test "what fails while GitHub is out of reach is back as it was" {
+    for x in [("Done", "DELETE", "Couldn't mark the notification as done"), ("Unsubscribe", "PUT", "Couldn't unsubscribe"), ("Mark as read", "PATCH", "Couldn't mark the notification as read")] {
+        // It is all there is in the inbox, so without it that would look empty.
+        let d = open(.Notifications {}, [mixed()[0].clone()])
+        d.click(row_id(d, "11", "acts/${x.0}"))
+        assert d.has_row("11") == (x.0 == "Mark as read") && d.a.unread_notifications() == 0
+        assert d.a.store.unread_notification_count() == 1
+        d.fault = .Some(.Refused { why: "Nobody there." })
+        let asked = d.asked
+        assert d.serve(x.1, .Offline).len() == 1 && d.asked > asked
+        assert d.has_row("11") && d.has_id(row_id(d, "11", "open/unread/dot")) && !d.says("All caught up!")
+        assert d.says(x.2)
+        assert d.click_label(d.id("top/Notifications")) == "Notifications, 1 unread"
+        // What GitHub did stays done, also when it can't be asked for the list.
+        d.click(row_id(d, "11", "acts/${x.0}"))
+        let _ = d.serve()
+        assert d.has_row("11") == (x.0 == "Mark as read") && d.a.unread_notifications() == 0 && d.a.inbox.error.is_empty()
+    }
+}
+
+test "one that came in while all were marked stays unread without a new list" {
+    let d = open(everything(), mixed())
+    d.click(d.id("main/head/all"))
+    d.has.push(note("14", blood(), "Just now", .Issue, "mention", true, 0))
+    d.a.act(.Refresh)
+    d.load()
+    d.fault = .Some(.Refused { why: "Nobody there." })
+    assert d.serve().len() == 1 && !d.a.inbox.marking_all_read
+    assert d.has_id(row_id(d, "14", "open/unread/dot")) && d.a.unread_notifications() == 1
+    for id in ROWS { assert d.has_row(id) && !d.has_id(row_id(d, id, "open/unread/dot")) }
+}
+
+fn no_scope() -> patch.ApiError { patch.format_notifications_error(.Refused { why: "Resource not accessible (HTTP 403)" }) }
+fn looks(a: patch_gui.App) -> u64 { let n: u64 = 0; for c in a.chores { if c is .RefreshAuth { n += 1 } }; n }
+
+test "a chosen account's token without permission is read again" {
+    let gh = patch.GhConfig { accounts: ["mona", "hubot"], gh_default: "mona" }
+    // The list is refused, or only what is done with it.
+    for is_list in [true, false] {
+        for pinned in ["", "hubot"] {
+            let d = open(everything(), mixed())
+            d.a.auth = gh.clone()
+            d.a.auth_pinned = pinned.clone()
+            if is_list { d.fault = .Some(no_scope()); d.a.act(.Refresh); d.load() }
+            else { d.click(row_id(d, "11", "acts/Done")); let _ = d.serve("DELETE", .Refused { why: "Forbidden (HTTP 403)" }) }
+            // `gh`'s own token is `gh`'s business.
+            assert d.a.auth_token_refused == !pinned.is_empty() && d.has_row("11")
+            // That GitHub knows who this is doesn't make the token any better.
+            d.a.land(patch.Landed { key: "me", result: .Ok(.Me { me: patch.Actor { login: "hubot", avatar: "" } }), gen: d.a.store.account_gen })
+            assert d.a.auth_token_refused == !pinned.is_empty()
+            d.a.chores.clear()
+            d.a.act(.Refresh)
+            assert looks(d.a) == (if pinned.is_empty() { 0 } else { 1 })
+            assert d.a.look_again(gh.clone(), "") == (if pinned.is_empty() { patch_gui.AuthChange.None } else { .Renew })
+            // It was good enough after all.
+            d.fault = .None
+            d.load()
+            d.a.act(.Notice { act: .Done, id: "21" })
+            let _ = d.serve()
+            assert !d.a.auth_token_refused
+            d.a.auth_pinned = "hubot"
+            d.a.note_scope(no_scope())
+            d.a.reset_for_account_switch(.None)
+            assert !d.a.auth_token_refused && !d.a.auth_scope_refused
+        }
+    }
+    // Another refusal says nothing about the token.
+    let d = open(everything(), mixed())
+    d.a.auth_pinned = "hubot"
+    d.click(row_id(d, "11", "acts/Done"))
+    let _ = d.serve("DELETE")
+    assert !d.a.auth_token_refused
+}
+
+test "how to get permission depends on whose token it is" {
+    let a = patch_gui.App.new(everything(), true, NOW)
+    a.auth = patch.GhConfig { accounts: ["mona", "hubot"], gh_default: "mona" }
+    let plain = a.notifications_why(no_scope())
+    assert plain.contains("Run `gh auth refresh -s notifications`") && !plain.contains("switch")
+    // `gh auth refresh` is only about the account that `gh` acts for.
+    a.auth_pinned = "Mona"
+    assert a.notifications_why(no_scope()).contains("for Mona ") && !a.notifications_why(no_scope()).contains("switch")
+    a.auth_pinned = "hubot"
+    assert a.notifications_why(no_scope()).contains("Run `gh auth switch -u hubot` and then `gh auth refresh -s notifications`")
+    // A token of the environment isn't used for a chosen account, and `gh` can't change it.
+    a.auth.env_var = "GH_TOKEN"
+    assert a.notifications_why(no_scope()).contains("hubot") && !a.notifications_why(no_scope()).contains("GH_TOKEN")
+    a.auth_pinned = ""
+    let env = a.notifications_why(no_scope())
+    assert env.contains("GH_TOKEN") && env.contains("`notifications` scope") && !env.contains("gh auth")
+    assert a.notifications_why(.Offline) == patch.ApiError.Offline.message()
+    // Both places that say it do so.
+    let d = open(everything(), mixed())
+    d.a.auth.env_var = "GH_TOKEN"
+    d.click(row_id(d, "11", "acts/Done"))
+    let _ = d.serve("DELETE", no_scope())
+    assert d.a.inbox.why == env
+    let e = open(everything(), mixed(), 1280.0, false, .Some(no_scope()))
+    e.a.auth.env_var = "GH_TOKEN"
+    e.show()
+    assert e.words(e.id("main/failed")).any { x => x.contains("GH_TOKEN") }
+}
+
 test "unsubscribing that only half worked says which half" {
     let d = open(everything(), mixed())
     d.click(row_id(d, "11", "acts/Unsubscribe"))

@@ -205,6 +205,8 @@ test "Query.Notifications Link header pagination, raw fallback, and 403 missing 
     // 403 / missing notifications scope produces an actionable message
     let (_, res_403) = run_query(.Notifications {}, .Err(.Refused { why: "Resource not accessible by integration (HTTP 403)" }))
     assert res_403 is .Err(.Refused { why }) && why.contains("gh auth refresh -s notifications")
+    assert res_403 is .Err(e) && e.lacks_notifications_scope()
+    for other in [patch.ApiError.SignedOut, .Offline, .Refused { why: "Validation Failed (HTTP 422)" }] { assert !patch.format_notifications_error(other).lacks_notifications_scope() }
 
     // 401 stays .SignedOut
     let (_, res_401) = run_query(.Notifications {}, .Err(.SignedOut))
@@ -258,7 +260,7 @@ test "Store notifications caching, 60s freshness, optimistic updates, and accoun
         result: .Ok(.Notifications { items: [n1.clone(), n2.clone(), n3.clone()], has_more: false }),
     }, 61_500)
 
-    // Optimistic mark_notification_read updates both Unread and All caches immediately
+    // mark_notification_read updates both Unread and All caches immediately
     assert s.mark_notification_read("1001")
     assert s.unread_notification_count() == 1
     if s.notifications(true, false, 1) is .Some(all_items) {
@@ -266,11 +268,11 @@ test "Store notifications caching, 60s freshness, optimistic updates, and accoun
     } else {
         assert false
     }
-    // Invalidated by optimistic mutation: next sync triggers background reconciliation
+    // Invalidated by the mutation: next sync triggers background reconciliation
     s.sync([q_unread.clone()], 4, 62_000)
     assert s.take_jobs().len() == 1
 
-    // Optimistic remove_notification removes from both caches (for Done / Unsubscribe)
+    // remove_notification removes from both caches (for Done / Unsubscribe)
     // Even if a request was in-flight before remove, mark stale so old response is discarded
     assert s.remove_notification("1002")
     assert s.unread_notification_count() == 0
@@ -286,7 +288,7 @@ test "Store notifications caching, 60s freshness, optimistic updates, and accoun
     }, 62_100)
     assert s.unread_notification_count() == 0
 
-    // Optimistic mark_all_notifications_read flips every remaining unread item
+    // mark_all_notifications_read flips every remaining unread item, or those up to a time
     s.sync([q_unread.clone()], 5, 62_200)
     let _ = s.take_jobs()
     s.land(patch.Landed {
@@ -294,7 +296,10 @@ test "Store notifications caching, 60s freshness, optimistic updates, and accoun
         result: .Ok(.Notifications { items: [n1.clone(), n2.clone()], has_more: false }),
     }, 62_300)
     assert s.unread_notification_count() == 2
-    assert s.mark_all_notifications_read() == 2
+    assert s.mark_all_notifications_read(99) == 0 && s.unread_notification_count() == 2
+    assert s.mark_all_notifications_read(100) == 1 && s.unread_notification_count() == 1
+    assert s.notifications(false, false, 1) is .Some(left) && !left[0].unread && left[1].unread
+    assert s.mark_all_notifications_read() == 1
     assert s.unread_notification_count() == 0
 
     // Account switch completely clears notifications and rejects stale old-account landings!
@@ -455,4 +460,3 @@ test "GitHub.Cli executes PATCH, DELETE, and PUT with stdin cleanly" {
         }
     }
 }
-

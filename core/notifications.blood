@@ -12,13 +12,20 @@ pub fn is_valid_notification_id(id: str) -> bool {
     true
 }
 
+/// Why GitHub refused, once it is known to be for want of permission. It is about `gh`'s own account;
+/// whoever knows of another one can tell by `lacks_notifications_scope` and say it better.
+const NO_NOTIFICATIONS_SCOPE: str = "Your GitHub CLI token doesn't have permission to access notifications. Run `gh auth refresh -s notifications` in a terminal, then try again."
+
+/// Whether `format_notifications_error` found that the token may not be used for notifications.
+pub fn ApiError.lacks_notifications_scope(e: ApiError) -> bool { e is .Refused { why } && why == NO_NOTIFICATIONS_SCOPE }
+
 /// Turns a 403 / missing-scope refusal on a notifications endpoint into an actionable message.
 pub fn format_notifications_error(e: ApiError) -> ApiError {
     match e {
         .Refused { why } => {
             let low = std.text.ascii_lower_str(why)
             if low.contains("403") || low.contains("forbidden") || low.contains("scope") || low.contains("resource not accessible") {
-                .Refused { why: "Your GitHub CLI token doesn't have permission to access notifications. Run `gh auth refresh -s notifications` in a terminal, then try again." }
+                .Refused { why: NO_NOTIFICATIONS_SCOPE }
             } else {
                 .Refused { why: why.clone() }
             }

@@ -82,6 +82,13 @@ test "every link in a document has a whole address" {
     assert talk.resolve_url("mailto:a@example.com") == "mailto:a@example.com"
     assert file.resolve_url("javascript:alert(1)") == ""
     assert talk.resolve_url("ftp://example.com/x") == ""
+    // The link's own query counts, and not also the one that the page's address has.
+    let inbox = patch.Page.Notifications { filter: .All, page: 2 }
+    assert talk.resolve_url("/notifications?all=1") == "https://github.com/notifications?all=1"
+    assert talk.resolve_url("/notifications?all=1#top") == "https://github.com/notifications?all=1#top"
+    assert talk.resolve_url("/notifications") == "https://github.com/notifications"
+    assert inbox.resolve_url("?participating=1") == "https://github.com/notifications?participating=1"
+    assert talk.resolve_url("/a/b/issues?q=is%3Aopen") == "https://github.com/a/b/issues?q=is%3Aopen"
     assert talk.resolve_url("notes.md") == "" && talk.resolve_url("") == ""
 }
 

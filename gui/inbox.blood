@@ -1,4 +1,5 @@
 /// The inbox: what is done with notifications. It shows at once, and GitHub hears of it from a worker.
+/// The store only changes once GitHub did it, so what fails is back as it was, also without a new list.
 /// `notifications.blood` draws it.
 namespace patch_gui
 
@@ -89,9 +90,9 @@ pub fn App.act_on_notification(mut a: App, act: NoticeAct, id: str) {
     a.inbox.forget_error()
     a.inbox.busy.push(NoticeJob { id: id.clone(), act })
     match act {
-        .Read => { let _ = a.store.mark_notification_read(id); let _ = a.run(.MarkNotificationRead { id: id.clone() }) }
-        .Done => { let _ = a.store.remove_notification(id); let _ = a.run(.MarkNotificationDone { id: id.clone() }) }
-        .Unsubscribe => { let _ = a.store.remove_notification(id); let _ = a.run(.UnsubscribeNotification { id: id.clone() }) }
+        .Read => { let _ = a.run(.MarkNotificationRead { id: id.clone() }) }
+        .Done => { let _ = a.run(.MarkNotificationDone { id: id.clone() }) }
+        .Unsubscribe => { let _ = a.run(.UnsubscribeNotification { id: id.clone() }) }
     }
 }
 
@@ -103,7 +104,6 @@ pub fn App.mark_all_notifications_read(mut a: App) {
     a.inbox.forget_error()
     a.inbox.marking_all_read = true
     a.inbox.read_until = newest
-    let _ = a.store.mark_all_notifications_read()
     let last_read_at = if newest > 0 { std.time.format_rfc3339(std.time.Timestamp { ns: newest * 1_000_000_000 }) } else { "" }
     let _ = a.run(.MarkAllNotificationsRead { last_read_at })
 }
@@ -122,8 +122,10 @@ pub fn run_unsubscribe(id: str) -> Outcome needs { patch.GitHub } {
 pub fn App.report_notification(mut a: App, act: NoticeAct, id: str, move result: Result<(), patch.ApiError>, is_ignored: bool = false) {
     a.inbox.busy.retain { x => x.id != id }
     match move result {
-        // Again, for a list that came in between and was written before this was done.
-        .Ok(_) => { let _ = if act == .Read { a.store.mark_notification_read(id) } else { a.store.remove_notification(id) } }
+        .Ok(_) => {
+            a.clear_scope()
+            let _ = if act == .Read { a.store.mark_notification_read(id) } else { a.store.remove_notification(id) }
+        }
         .Err(e) => a.fail_inbox(match act {
             .Read => "Couldn't mark the notification as read"
             .Done => "Couldn't mark the notification as done"
@@ -134,10 +136,12 @@ pub fn App.report_notification(mut a: App, act: NoticeAct, id: str, move result:
 }
 
 pub fn App.report_all_read(mut a: App, move result: Result<(), patch.ApiError>) {
+    let until = a.inbox.read_until
     a.inbox.marking_all_read = false
     a.inbox.read_until = 0
     match move result {
-        .Ok(_) => { let _ = a.store.mark_all_notifications_read() }
+        // One that came in meanwhile is newer, and stays unread.
+        .Ok(_) => { a.clear_scope(); let _ = a.store.mark_all_notifications_read(until) }
         .Err(e) => a.fail_inbox("Couldn't mark all as read", e)
     }
     a.renew_inbox()
@@ -146,7 +150,8 @@ pub fn App.report_all_read(mut a: App, move result: Result<(), patch.ApiError>) 
 /// GitHub may have done it all the same, so its own word counts from here.
 priv fn App.fail_inbox(mut a: App, error: str, e: patch.ApiError) {
     a.inbox.error = error.clone()
-    a.inbox.why = e.message()
+    a.inbox.why = a.notifications_why(e)
+    a.note_scope(e)
     a.store.invalidate_notifications()
 }
 

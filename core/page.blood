@@ -130,15 +130,22 @@ pub fn Page.resolve_url(from: Page, href: str) -> str {
     if href.starts_with("https://") || href.starts_with("http://") || href.starts_with("mailto:") { return href.clone() }
     if href.starts_with("//") { return "https:$href" }
     if has_scheme(href) { return "" }
-    if is_section(href) || href.starts_with("?") { return "${from.url()}$href" }
+    if is_section(href) { return "${from.url()}$href" }
+    // A query takes the place of the one that the page's address has.
+    if href.starts_with("?") { return "${bare_address(from)}$href" }
     if from.follow(href) is .Some(page) {
-        // A page's own address drops query and section, so put them back on.
+        // A page's own address drops the section and writes a query of its own, so put the link's back on.
         let at: u64 = 0
         while at < href.len() && href.byte(at) != '?' && href.byte(at) != '#' { at += 1 }
-        return if at == 0 { page.url() } else { "${page.url()}${href[at..href.len()]}" }
+        if at == 0 { return page.url() }
+        let tail = href[at..href.len()].clone()
+        return if tail.starts_with("?") { "${bare_address(page)}$tail" } else { "${page.url()}$tail" }
     }
     if href.starts_with("/") { "https://github.com$href" } else { "" }
 }
+
+/// A page's address without its query.
+priv fn bare_address(p: Page) -> str { without_query(p.url()) }
 
 fn has_scheme(href: str) -> bool {
     for i in 0..href.len() {

@@ -71,11 +71,11 @@ priv fn inbox(a: App, l: Look, filter: patch.NotificationFilter, repo: str, page
     if !repo.is_empty() { v.row("only", ui.Box {}) { mut v => repo_chip(l, filter, repo, page, a.inbox_w(), mut v) } }
     if !a.inbox.error.is_empty() { banner(mut v, l, a.inbox.error, a.inbox.why, .Some(.CloseInboxError)) }
     let .Some(all) = items else {
-        if a.store.error(q) is .Some(e) { unloaded(mut v, l, e.message()) } else { bones(mut v, l, "bones", 10) }
+        if a.store.error(q) is .Some(e) { unloaded(mut v, l, a.notifications_why(e)) } else { bones(mut v, l, "bones", 10) }
         return
     }
     // What was there before stays, so it says that it is old.
-    if a.store.error(q) is .Some(e) { v.col("old", ui.Box {}) { mut v => banner(mut v, l, "Couldn't refresh notifications", e.message()) } }
+    if a.store.error(q) is .Some(e) { v.col("old", ui.Box {}) { mut v => banner(mut v, l, "Couldn't refresh notifications", a.notifications_why(e)) } }
     let list = patch.filter_notifications_by_repo(all, repo)
     let more = a.store.notifications_has_more(filter.all_flag(), filter.participating_flag(), page)
     if list.len() > 0 {

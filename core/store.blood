@@ -1094,7 +1094,7 @@ pub fn Store.invalidate_notifications(mut s: Store) {
     }
 }
 
-/// Optimistically marks the notification `id` as read (`unread = false`) across all cached
+/// Marks the notification `id` as read (`unread = false`) across all cached
 /// `Notifications` answers and invalidates notification caches for background reconciliation.
 pub fn Store.mark_notification_read(mut s: Store, id: str) -> bool {
     if id.is_empty() { return false }
@@ -1127,7 +1127,7 @@ pub fn Store.mark_notification_read(mut s: Store, id: str) -> bool {
     updated
 }
 
-/// Optimistically removes notification `id` from all cached `Notifications` answers (for Done or
+/// Removes notification `id` from all cached `Notifications` answers (for Done or
 /// Unsubscribe actions) and invalidates notification caches for background reconciliation.
 pub fn Store.remove_notification(mut s: Store, id: str) -> bool {
     if id.is_empty() { return false }
@@ -1160,10 +1160,11 @@ pub fn Store.remove_notification(mut s: Store, id: str) -> bool {
     removed
 }
 
-/// Optimistically marks every cached notification as read (`unread = false`) across all cached
-/// `Notifications` answers and invalidates notification caches for background reconciliation.
+/// Marks every cached notification that was updated at `until` or before as read (`unread = false`)
+/// across all cached `Notifications` answers, or all of them when `until` is 0, and invalidates
+/// notification caches for background reconciliation.
 /// Returns the number of cached notification entries flipped from unread to read.
-pub fn Store.mark_all_notifications_read(mut s: Store) -> u64 {
+pub fn Store.mark_all_notifications_read(mut s: Store, until: i64 = 0) -> u64 {
     let keys: Vec<str> = []
     s.answers.for_each { key, _ =>
         if is_notifications_key(key) { keys.push(key.clone()) }
@@ -1176,7 +1177,7 @@ pub fn Store.mark_all_notifications_read(mut s: Store) -> u64 {
                 let c: u64 = 0
                 let out: Vec<Notification> = []
                 for n in move items {
-                    if n.unread {
+                    if n.unread && (until == 0 || n.updated_at <= until) {
                         n.unread = false
                         c += 1
                     }
