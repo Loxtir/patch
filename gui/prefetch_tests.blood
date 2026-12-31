@@ -53,6 +53,7 @@ fn Desk.fill(mut d: Desk) {
             let x: Result<patch.Answer, patch.ApiError> = match q {
                 .Me => .Ok(.Me { me: patch.Actor { login: "mona", avatar: "" } })
                 .MyRepos => .Ok(repos(40))
+                .Notifications { .. } => .Ok(.Notifications { items: [], has_more: false })
                 _ => .Err(.NotFound)
             }
             d.a.land(patch.Landed { key: q.key(), result: move x })
@@ -156,8 +157,9 @@ fn Desk.on_screen(d: Desk) -> Vec<patch.Page> {
 
 test "links report themselves under the control that is clicked, and links to this page don't" {
     let d = desk(.Hover, 1280.0)
-    assert d.frame.visit == 0 && d.frame.targets.len() == 40
-    for i in 0..40 { assert d.frame.targets[i].target == .Page { page: code(i) } && d.w.rect_of(d.frame.targets[i].id) is .Some(_) }
+    // The bell on the top bar comes first.
+    assert d.frame.visit == 0 && d.frame.targets.len() == 41 && d.frame.targets[0].target == .Page { page: .Notifications {} } && d.frame.targets[0].rule == .Force { mode: .Hover }
+    for i in 0..40 { assert d.frame.targets[i + 1].target == .Page { page: code(i) } && d.w.rect_of(d.frame.targets[i + 1].id) is .Some(_) }
 
     // The tabs are links with things in them, and one leads to where the app is.
     d.a.act(.Go { page: code(1) })
@@ -229,7 +231,7 @@ test "the draws that find a click's handler leave the links alone" {
             std.sync.Channel.release(move notes)
         }
     }
-    assert d.frame.targets.len() == 40 && d.frame.count == before
+    assert d.frame.targets.len() == 41 && d.frame.count == before
 }
 
 test "without prefetching nothing is loaded, wherever the pointer, the keyboard or the page is" {
@@ -783,6 +785,7 @@ fn screen_desk(page: patch.Page, mode: patch_gui.PrefetchMode, file_words: str) 
                 .Readme { .. } => .Some(.Page { doc: patch.Doc.from_html("") })
                 .Commits { .. } => .Some(.Commits { commits: [sample_commit("abcdef0123")], more: false })
                 .Contributors { .. } => .Some(.People { people: [mona()], total: 1 })
+                .Notifications { .. } => .Some(.Notifications { items: [], has_more: false })
                 _ => .None
             }
             if ans is .Some(x) { a.land(patch.Landed { key: q.key(), result: .Ok(x) }) }

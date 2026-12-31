@@ -3,7 +3,7 @@
 # Patch
 
 A desktop GitHub client, written in [Blood](https://blood-lang.org) with nothing but its own
-packages. It shows code, issues, pull requests with their diffs, and Actions runs.
+packages. It shows code, issues, pull requests with their diffs, Actions runs, and your notifications.
 
 Install it from [patch.smr.gg](https://patch.smr.gg). It signs in through the [GitHub CLI](https://cli.github.com), so
 run `gh auth login` once.

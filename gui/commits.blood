@@ -35,7 +35,7 @@ pub fn commits_link(a: App, repo: patch.RepoId, rev: str, path: str, page: u64) 
 /// The two links under a list that goes on.
 pub fn pager(mut v: ui.View<Do>, l: Look, page: u64, more: bool, back: str, on: str, to: u64 -> Link from { to }) needs { Pictures, Targets } {
     if page <= 1 && !more { return }
-    v.row("pager", ui.Box { gap: 8.0, justify: .Center, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+    v.row("pager", ui.Box { gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
         if page > 1 { button(mut v, l, "back", .Some(.ChevronLeft), back, .None, .Ghost, .Link { to: to(page - 1) }) }
         say(mut v, "Page $page", regular(14.0), l.muted)
         if more { button(mut v, l, "on", .None, on, .Some(.ChevronRight), .Ghost, .Link { to: to(page + 1) }) }

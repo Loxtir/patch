@@ -49,7 +49,7 @@ priv fn page(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     }
     match a.page {
         .Home { search } => home(a, l, search, mut v)
-        .Notifications { .. } => {}
+        .Notifications { filter, repo, page } => notifications(a, l, filter, repo, page, mut v)
         .Code { repo, rev, path } => if path.is_empty() { front(a, l, repo, rev, mut v) } else { folder(a, l, repo, rev, path, mut v) }
         .File { repo, rev, path } => file(a, l, repo, rev, path, mut v)
         .Commits { repo, rev, path, page } => commits(a, l, repo, rev, path, page, mut v)
@@ -75,12 +75,12 @@ pub fn top_bar_chrome(macos: bool, scale: Scale) -> (f32, f32) {
 
 /// With less room than this, the top bar leaves the search field to the dashboard, and then the two
 /// buttons that have a key or a menu of the page's own. Only a zoomed window is ever that narrow.
-pub const GOTO_ROOM: f32 = 520.0
-pub const PAGE_BUTTONS_ROOM: f32 = 420.0
+pub const GOTO_ROOM: f32 = 540.0
+pub const PAGE_BUTTONS_ROOM: f32 = 460.0
 
 /// How wide the top bar's search field is when the bar has `room` from its first button to the
 /// window's edge. It gives way on narrow windows, so that the buttons after it stay inside.
-pub fn goto_w(room: f32) -> f32 { std.num.clamp(room - 436.0, 120.0, 300.0) }
+pub fn goto_w(room: f32) -> f32 { std.num.clamp(room - 476.0, 96.0, 300.0) }
 
 /// Moves around, takes you somewhere by name, and holds what is about the app and not the page.
 pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
@@ -104,7 +104,7 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
             link(mut v, "owner", repo.owner, regular(14.0), l.fg, l.accent, .Hug, .Both { act: .Go { page: .Home { search: "user:${repo.owner}" } }, url: "https://github.com/${repo.owner}" })
             say(mut v, "/", regular(14.0), l.muted)
             link(mut v, "name", repo.name, bold(14.0), l.fg, l.accent, .Hug, .Page { page: .Code { repo: repo.clone(), rev: "", path: "" } })
-        } else { say(mut v, "Dashboard", bold(14.0), l.fg) }
+        } else { say(mut v, if a.page is .Notifications { .. } { a.page.title() } else { "Dashboard" }, bold(14.0), l.fg) }
         v.space()
         // Narrower than this, they would squeeze out the page's name.
         if room >= 800.0 {
@@ -124,9 +124,28 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
             round_button(mut v, l, "Refresh", .Sync, true, .Plain { act: .Refresh })
             round_button(mut v, l, "Open on github.com", .LinkExternal, true, .Link { to: .Web { url: page_url(a) } })
         }
+        if !a.is_signed_out() { bell(a, l, mut v) }
         theme_button(a, l, mut v)
         account(a, l, h, mut v)
     }
+}
+
+/// The way to the inbox, with a dot while something in it is unread.
+priv fn bell(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let n = a.unread_notifications()
+    let st = v.style(ui.Style { hover_bg: .Some(l.hover), bg: .Some(ui.Color.clear()), radius: 6.0 })
+    v.stack("Notifications", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: st }) { mut v =>
+        v.row("sign", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v => icon(mut v, .Bell, 16.0, l.muted) }
+        if n > 0 {
+            let dot = v.style(ui.Style { bg: .Some(l.accent), border: .Some(l.inset), border_w: 1.5, radius: 5.5 })
+            v.col("news", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 17.0, top: 5.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), style: dot })
+            }
+        }
+    }
+    // Every page asks for what it leads to, so it takes no place among the links that load by being there.
+    on_link(mut v, .Page { page: .Notifications {}, prefetch: .Force { mode: .Hover } })
+    v.describe_click_label(if n > 0 { "Notifications, ${a.unread_words()} unread" } else { "Notifications" })
 }
 
 /// The theme that is on. It opens the choice of others.

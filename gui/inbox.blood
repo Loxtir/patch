@@ -1,0 +1,154 @@
+/// The inbox: what is done with notifications. It shows at once, and GitHub hears of it from a worker.
+/// `notifications.blood` draws it.
+namespace patch_gui
+
+/// What can be done with one notification.
+@derive(Copy, Eq, Show)
+pub enum NoticeAct { Read, Done, Unsubscribe }
+
+/// Something that is on its way to be done with the notification `id`.
+@derive(Eq, Show)
+pub struct NoticeJob { pub id: str, pub act: NoticeAct }
+
+pub struct Inbox {
+    /// What GitHub hasn't answered for yet, at most one for each notification.
+    pub busy: Vec<NoticeJob> = []
+    pub marking_all_read: bool = false
+    /// When the newest notification was updated that `marking_all_read` is about, or 0 for all there are.
+    pub read_until: i64 = 0
+    /// What went wrong the last time, and why.
+    pub error: str = ""
+    pub why: str = ""
+}
+
+pub fn Inbox.forget_error(mut b: Inbox) { b.error = ""; b.why = "" }
+
+/// Whether something is on its way to be done with a notification.
+pub fn Inbox.is_busy(b: Inbox, id: str) -> bool { b.busy.any { x => x.id == id } }
+
+/// A notification as it will be once GitHub has answered for what is on its way, or nothing when it
+/// will be gone. A list that GitHub wrote before that may still have it as it was.
+pub fn Inbox.shown(b: Inbox, n: patch.Notification) -> Option<patch.Notification> {
+    let out = n.clone()
+    if b.marking_all_read && (b.read_until == 0 || n.updated_at <= b.read_until) { out.unread = false }
+    for x in b.busy {
+        if x.id != n.id { continue }
+        match x.act {
+            .Read => out.unread = false
+            .Done | .Unsubscribe => return .None
+        }
+    }
+    .Some(out)
+}
+
+/// A page of the inbox as it shows, once it has loaded.
+pub fn App.shown_notifications(a: App, filter: patch.NotificationFilter, page: u64) -> Option<Vec<patch.Notification>> {
+    let .Some(items) = a.store.notifications(filter.all_flag(), filter.participating_flag(), page) else { return .None }
+    let out: Vec<patch.Notification> = []
+    for n in items { if a.inbox.shown(n) is .Some(x) { out.push(x) } }
+    .Some(out)
+}
+
+/// How many notifications are unread, as far as the first page of those says.
+pub fn App.unread_notifications(a: App) -> u64 {
+    let .Some(items) = a.shown_notifications(.Unread, 1) else { return 0 }
+    let n: u64 = 0
+    for x in items { if x.unread { n += 1 } }
+    n
+}
+
+/// The same for a person to read: `50+` when there are more pages.
+pub fn App.unread_words(a: App) -> str { "${a.unread_notifications()}${if a.store.has_more_unread_notifications() { "+" } else { "" }}" }
+
+/// Whether anything known of is unread, on the page that is shown or on the first one of all unread.
+pub fn App.has_unread(a: App) -> bool {
+    if a.unread_notifications() > 0 { return true }
+    let .Notifications { filter, page, .. } = a.page else { return false }
+    a.shown_notifications(filter, page) is .Some(items) && items.any { x => x.unread }
+}
+
+/// When the newest notification that is known of was updated, or 0.
+priv fn App.newest_notification(a: App) -> i64 {
+    let newest: i64 = 0
+    if a.store.notifications(false, false, 1) is .Some(items) { for n in items { newest = std.num.max(newest, n.updated_at) } }
+    if a.page is .Notifications { filter, page, .. } && a.store.notifications(filter.all_flag(), filter.participating_flag(), page) is .Some(items) {
+        for n in items { newest = std.num.max(newest, n.updated_at) }
+    }
+    newest
+}
+
+/// Opens what a notification is about: in Patch, or in the browser when Patch has no page for it.
+pub fn App.open_notification(mut a: App, n: patch.Notification) {
+    if n.unread { a.act_on_notification(.Read, n.id) }
+    if n.target_page() is .Some(page) { a.go(page) } else { a.chores.push(.Browse { url: n.web_url() }) }
+}
+
+/// Does something with one notification, unless something is already being done with it.
+pub fn App.act_on_notification(mut a: App, act: NoticeAct, id: str) {
+    if id.is_empty() || a.inbox.is_busy(id) { return }
+    a.inbox.forget_error()
+    a.inbox.busy.push(NoticeJob { id: id.clone(), act })
+    match act {
+        .Read => { let _ = a.store.mark_notification_read(id); let _ = a.run(.MarkNotificationRead { id: id.clone() }) }
+        .Done => { let _ = a.store.remove_notification(id); let _ = a.run(.MarkNotificationDone { id: id.clone() }) }
+        .Unsubscribe => { let _ = a.store.remove_notification(id); let _ = a.run(.UnsubscribeNotification { id: id.clone() }) }
+    }
+}
+
+/// Marks everything up to the newest notification that is known of, so that one which comes in
+/// meanwhile stays unread.
+pub fn App.mark_all_notifications_read(mut a: App) {
+    if a.inbox.marking_all_read || !a.has_unread() { return }
+    let newest = a.newest_notification()
+    a.inbox.forget_error()
+    a.inbox.marking_all_read = true
+    a.inbox.read_until = newest
+    let _ = a.store.mark_all_notifications_read()
+    let last_read_at = if newest > 0 { std.time.format_rfc3339(std.time.Timestamp { ns: newest * 1_000_000_000 }) } else { "" }
+    let _ = a.run(.MarkAllNotificationsRead { last_read_at })
+}
+
+/// Ignoring a notification only stops new ones, so the one that is there is marked as done too.
+pub fn run_unsubscribe(id: str) -> Outcome needs { patch.GitHub } {
+    let ignored: Result<(), patch.ApiError> = try patch.unsubscribe_notification(id)
+    if ignored is .Err(e) { return .NotificationUnsubscribed { id: id.clone(), is_ignored: false, result: .Err(e.clone()) } }
+    let cleared: Result<(), patch.ApiError> = try patch.mark_notification_done(id)
+    // Gone already is as good.
+    if cleared is .Err(.NotFound) { cleared = .Ok(()) }
+    .NotificationUnsubscribed { id: id.clone(), is_ignored: true, result: move cleared }
+}
+
+/// Takes what came of `act` on one notification. `is_ignored` is as in `Outcome.NotificationUnsubscribed`.
+pub fn App.report_notification(mut a: App, act: NoticeAct, id: str, move result: Result<(), patch.ApiError>, is_ignored: bool = false) {
+    a.inbox.busy.retain { x => x.id != id }
+    match move result {
+        // Again, for a list that came in between and was written before this was done.
+        .Ok(_) => { let _ = if act == .Read { a.store.mark_notification_read(id) } else { a.store.remove_notification(id) } }
+        .Err(e) => a.fail_inbox(match act {
+            .Read => "Couldn't mark the notification as read"
+            .Done => "Couldn't mark the notification as done"
+            .Unsubscribe => if is_ignored { "Unsubscribed, but the notification couldn't be marked as done" } else { "Couldn't unsubscribe" }
+        }, e)
+    }
+    a.renew_inbox()
+}
+
+pub fn App.report_all_read(mut a: App, move result: Result<(), patch.ApiError>) {
+    a.inbox.marking_all_read = false
+    a.inbox.read_until = 0
+    match move result {
+        .Ok(_) => { let _ = a.store.mark_all_notifications_read() }
+        .Err(e) => a.fail_inbox("Couldn't mark all as read", e)
+    }
+    a.renew_inbox()
+}
+
+/// GitHub may have done it all the same, so its own word counts from here.
+priv fn App.fail_inbox(mut a: App, error: str, e: patch.ApiError) {
+    a.inbox.error = error.clone()
+    a.inbox.why = e.message()
+    a.store.invalidate_notifications()
+}
+
+/// Asks for the inbox again once nothing is on its way, so that a row of clicks asks only once.
+priv fn App.renew_inbox(mut a: App) { if a.inbox.busy.is_empty() && !a.inbox.marking_all_read { a.ask() } }

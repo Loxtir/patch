@@ -111,6 +111,7 @@ pub fn on_link(mut v: ui.View<Do>, move to: Link, hold: Option<Hold> = .None) ne
             .Page { page, .. } => .Some(page.clone())
             .Both { act: .Go { page }, .. } => .Some(page.clone())
             .Both { act: .Follow { href }, .. } => Targets.follow(href)
+            .Both { act: .OpenNotification { item }, .. } => item.target_page()
             _ => .None
         }
     }
