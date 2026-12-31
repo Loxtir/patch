@@ -1,0 +1,87 @@
+/// The bar beside a page that is longer than its window: it shows where on the page the window is, and
+/// takes the page along when it is dragged.
+namespace patch_gui
+
+/// How wide it is for the pointer, and to the eye.
+pub const BAR_W: f32 = 14.0
+priv const BAR_THUMB_W: f32 = 8.0
+/// A very long page still leaves something to take hold of.
+priv const BAR_LEAST: f32 = 32.0
+
+/// Where the part of the window that scrolls is, how far it can scroll, and where the thumb is in it. That
+/// is in whole points, as the window is drawn again whenever it changes. Without `most` there is no bar.
+@derive(Copy, Eq)
+pub struct Bar { pub x: f32 = 0.0, pub y: f32 = 0.0, pub h: f32 = 0.0, pub most: f32 = 0.0, pub at: f32 = 0.0 }
+
+/// What the pointer does with it, `y` points below its top.
+@derive(Copy, Eq)
+pub enum Pull { Press { y: f32 }, Drag { y: f32 }, Drop }
+
+/// How tall the thumb is: as much of the bar as the window shows of the page.
+pub fn Bar.thumb(b: Bar) -> f32 { std.num.min(std.num.max(std.f32.floor(b.h * b.h / (b.h + b.most)), BAR_LEAST), b.h) }
+
+/// How far the page is scrolled with the top of the thumb at `at`.
+pub fn Bar.offset(b: Bar, at: f32) -> f32 {
+    let room = b.h - b.thumb()
+    if !(room > 0.0) { return 0.0 }
+    std.num.clamp(at / room, 0.0, 1.0) * b.most
+}
+
+/// Learns where the bar and its thumb belong. True when it has to be drawn again for that.
+pub fn App.see_bar(mut a: App, w: ui.Scene<Do>) -> bool {
+    let id = pane(a.visit)
+    let b = Bar {}
+    if w.rect_of(id) is .Some(r) && content_h(w, id) is .Some(most) && most > 0.0 && r.h > BAR_LEAST {
+        b = Bar { x: r.x + r.w - BAR_W, y: r.y, h: r.h, most }
+        b.at = std.f32.floor(std.num.clamp(shown_scroll(w, id) / most, 0.0, 1.0) * (b.h - b.thumb()) + 0.5)
+    }
+    // The window takes a press back without a word when what was pressed is gone.
+    if w.eph.input_grip is .None || b.most == 0.0 { a.bar_grip = .None }
+    let is_new = b != a.bar
+    a.bar = b
+    is_new
+}
+
+/// Beside the thumb, a press brings the middle of it there. Either way it is dragged from then on.
+pub fn App.pull(mut a: App, p: Pull) {
+    match p {
+        .Press { y } => {
+            let on = y - a.bar.at
+            let is_on = on >= 0.0 && on < a.bar.thumb()
+            a.bar_grip = .Some(if is_on { on } else { a.bar.thumb() / 2.0 })
+            if !is_on { a.pull(.Drag { y }) }
+        }
+        .Drag { y } => if a.bar_grip is .Some(on) { a.chores.push(.Top { offset: a.bar.offset(y - on) }) }
+        .Drop => a.bar_grip = .None
+    }
+}
+
+/// Draws it over the page's margin. The backdrop and the menus come later, and so are above it.
+pub fn scrollbar(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let b = a.bar
+    if b.most <= 0.0 { return }
+    let is_held = a.bar_grip is .Some(_)
+    // Without a height of its own nothing makes room for it.
+    v.col("scrollbar", ui.Box { w: .Fill, h: .Fixed(0.0) }) { mut v =>
+        place(mut v, 0, b.x, b.y) { mut v =>
+            v.stack("track", ui.Box { w: .Fixed(BAR_W), h: .Fixed(b.h), style: raised(mut v, true) }) { mut v =>
+                place(mut v, 0, (BAR_W - BAR_THUMB_W) / 2.0, b.at) { mut v =>
+                    let st = v.style(ui.Style { bg: .Some(l.muted.with_alpha(if is_held { 0.8 } else { 0.4 })), hover_bg: .Some(l.muted.with_alpha(if is_held { 0.8 } else { 0.6 })), radius: BAR_THUMB_W / 2.0 })
+                    v.rect("thumb", ui.Box { w: .Fixed(BAR_THUMB_W), h: .Fixed(b.thumb()), style: st })
+                }
+            }
+            // Every move of the pointer has the window draw again, so they are only asked for while it is held.
+            let mask = ui.InputMask.of(.Down).with(.Up).with(.Cancel)
+            v.on_input_masked(if is_held { mask.with(.Move) } else { mask }) { move e =>
+                match e.kind {
+                    .Down { button: .Left, .. } => .Send(.Pull { pull: .Press { y: e.y } })
+                    .Down { .. } => .Take
+                    .Move => .Send(.Pull { pull: .Drag { y: e.y } })
+                    .Up { button: .Left } | .Cancel => .Send(.Pull { pull: .Drop })
+                    _ => .Pass
+                }
+            }
+            v.decorative()
+        }
+    }
+}

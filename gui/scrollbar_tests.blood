@@ -1,0 +1,81 @@
+namespace patch_gui.scrollbar_tests
+
+/// The form of a new issue in a window `h` points high, after what the main loop does.
+fn open(h: f32) -> patch_gui.new_issue_tests.Desk {
+    let d = patch_gui.new_issue_tests.open_on(patch_gui.new_issue_tests.form(), 1280.0, .Mine)
+    d.w = ui.Scene.open<patch_gui.Do>(4096, 1280.0, h)
+    d.w.prefer(.Instant)
+    d.a.h = h
+    d.load()
+    settle(mut d)
+    d
+}
+
+fn shown(d: patch_gui.new_issue_tests.Desk) -> f32 { patch_gui.shown_scroll(d.w, patch_gui.pane(d.a.visit)) }
+
+/// Scrolls as asked, and learns where the thumb is then.
+fn settle(mut d: patch_gui.new_issue_tests.Desk) {
+    for c in move std.mem.take(mut d.a.chores) {
+        if c is .Top { offset } { let _ = d.w.eph.scroll_by(patch_gui.pane(d.a.visit), offset - shown(d), d.a.bar.most, d.w.now_ns) }
+    }
+    if d.a.see_bar(d.w) { d.w.invalidate(); d.show() }
+}
+
+fn put(mut d: patch_gui.new_issue_tests.Desk, ev: ui.Input) { d.put(ev, .Left); settle(mut d) }
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+test "only a page that scrolls has a bar, and its thumb is as long as what shows" {
+    let d = open(400.0)
+    let b = d.a.bar
+    assert b.most > 0.0 && b.at == 0.0 && b.x + patch_gui.BAR_W == 1280.0 && b.y + b.h == 400.0
+    assert std.f32.abs(b.thumb() / b.h - b.h / (b.h + b.most)) < 0.02
+    assert open(1600.0).a.bar.most == 0.0
+    // It never gets too small to take hold of.
+    assert patch_gui.Bar { h: 400.0, most: 1_000_000.0 }.thumb() == 32.0
+}
+
+test "dragging the thumb takes the page along, also beside the bar, until it is let go" {
+    let d = open(400.0)
+    let b = d.a.bar
+    let (x, y) = (b.x + 7.0, b.y + 5.0)
+    let room = b.h - b.thumb()
+    put(mut d, .Move { x, y })
+    put(mut d, .Down { x, y })
+    assert shown(d) == 0.0 && d.a.bar_grip is .Some(_)
+    put(mut d, .Move { x: 300.0, y: y + room / 2.0 })
+    assert near(shown(d), b.most / 2.0) && d.a.bar.at > 0.0
+    put(mut d, .Move { x, y: 5_000.0 })
+    assert near(shown(d), b.most) && d.a.bar.at == room
+    put(mut d, .Move { x, y })
+    assert shown(d) == 0.0
+    put(mut d, .Up { x, y })
+    assert d.a.bar_grip is .None
+    put(mut d, .Move { x, y: y + 50.0 })
+    assert shown(d) == 0.0
+}
+
+test "a press beside the thumb goes there, and the wheel over the bar scrolls the page" {
+    let d = open(400.0)
+    let b = d.a.bar
+    let (x, y) = (b.x + 7.0, b.y + b.h - 2.0)
+    put(mut d, .Move { x, y })
+    put(mut d, .Down { x, y })
+    put(mut d, .Up { x, y })
+    assert near(shown(d), b.most) && d.a.page == patch_gui.new_issue_tests.form()
+    put(mut d, .Wheel { x, y, dx: 0.0, dy: -20.0 })
+    assert near(shown(d), b.most - 20.0) && d.a.bar.at < b.h - b.thumb()
+}
+
+test "a menu is above the bar" {
+    let d = open(400.0)
+    d.a.act(.Pop { menu: .Theme })
+    d.w.invalidate()
+    d.show()
+    settle(mut d)
+    let b = d.a.bar
+    put(mut d, .Move { x: b.x + 7.0, y: b.y + b.h - 2.0 })
+    put(mut d, .Down { x: b.x + 7.0, y: b.y + b.h - 2.0 })
+    put(mut d, .Up { x: b.x + 7.0, y: b.y + b.h - 2.0 })
+    assert shown(d) == 0.0 && d.a.menu == .None && d.a.bar_grip is .None
+}

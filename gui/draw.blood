@@ -21,6 +21,7 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
     if a.page is .NewIssue { repo } && a.is_form_drawn(repo) { v.key(.Enter, ui.Mods { cmd: true }, .Create) }
     if a.page is .Thread { .. } && a.focused_pad() is .Some(target) { v.key(.Enter, ui.Mods { cmd: true }, if target == .Edit { .SaveEdit } else { .Comment }) }
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        scrollbar(a, l, mut v)
         if a.is_floating() { backdrop(mut v) }
         if a.autoscroll is .Some(s) { autoscroll_sign(mut v, l, s) }
         top_bar(a, l, std.os.macos(), mut v)
