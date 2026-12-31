@@ -101,9 +101,15 @@ pub fn App.settle_pads(mut a: App) {
 
 /// Where a pad is in the window.
 pub fn App.pad_id(a: App, target: PadTarget) -> ui.Id {
+    let box = a.write_id(target)
+    if box.is_none() { box } else { box.child(target.label()) }
+}
+
+/// Where the box is that a pad is in, with its tabs.
+pub fn App.write_id(a: App, target: PadTarget) -> ui.Id {
     let main_ = a.thread_id().child("cols").child("main")
     let at = match target {
-        .NewIssue => return a.in_form("Description")
+        .NewIssue => return a.in_form("write")
         .Reply => main_.child("compose").child("box")
         .Edit => match a.spot(a.edit.id) {
             .None => return ui.Id.none()
@@ -112,7 +118,7 @@ pub fn App.pad_id(a: App, target: PadTarget) -> ui.Id {
             .Inner { k, i } => main_.child("t$k").child("open").child("b$i").child("edit")
         }
     }
-    at.child("write").child(target.label())
+    at.child("write")
 }
 
 priv fn App.thread_id(a: App) -> ui.Id { ui.key("root").child("page${a.visit}").child("in").child("thread") }
@@ -133,9 +139,15 @@ pub fn App.focused_pad(a: App) -> Option<PadTarget> {
     .None
 }
 
+/// Whether what is written in a pad is on its way, and stays as it is.
+pub fn App.is_locked(a: App, target: PadTarget) -> bool {
+    match target { .NewIssue => a.draft.sending, .Reply => a.compose.sending != .None, .Edit => a.edit.sending }
+}
+
 /// Takes the keyboard from a pad.
 priv fn App.let_go(mut a: App, target: PadTarget) {
     if !a.writing(target).body.focused { return }
+    a.mention = MentionState {}
     let g = a.sheet(target)
     let w = a.swap_writing(target, Writing {})
     let _ = w.body.take(.Focus { on: false }, g, false)
@@ -167,11 +179,16 @@ pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
     if stroke is .Press { .. } && !a.writing(target).body.focused { a.write(target, .Focus { on: true }) }
     if stroke is .Focus { on: true } { for other in PADS { if other != target { a.let_go(other) } } }
     let g = a.sheet(target)
+    let locked = a.is_locked(target)
+    let was = mention_at(a.writing(target).body, locked)
+    let typed = stroke is .Insert { text } && text.ends_with("@")
+    if stroke is .Focus { on } && on != a.writing(target).body.focused { a.mention = MentionState {} }
     let ask = match target {
-        .NewIssue => a.draft.text.body.take(move stroke, g, a.draft.sending)
-        .Reply => a.compose.text.body.take(move stroke, g, a.compose.sending != .None)
-        .Edit => a.edit.text.body.take(move stroke, g, a.edit.sending)
+        .NewIssue => a.draft.text.body.take(move stroke, g, locked)
+        .Reply => a.compose.text.body.take(move stroke, g, locked)
+        .Edit => a.edit.text.body.take(move stroke, g, locked)
     }
+    a.follow_mention(target, was, typed)
     match move ask {
         .None => {}
         .Copy { text } => a.chores.push(.Copy { text })
@@ -550,6 +567,7 @@ priv fn App.doubt(mut a: App, at: Place, state_changed: bool) {
 /// The text was sent. Its pad keeps the keyboard, and the thread its composer.
 priv fn App.clear_reply(mut a: App) {
     let focused = a.compose.text.body.focused
+    a.mention = MentionState {}
     a.compose.text = a.new_writing(Pad { focused })
     let _ = a.laid.remove(PadTarget.Reply.paper())
 }

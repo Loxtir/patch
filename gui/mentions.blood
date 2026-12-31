@@ -1,0 +1,327 @@
+/// Naming someone with `@` in a pad: whether the caret is in a name, who it may be, and the list of
+/// them under it. Everyone in it is known already, so that it opens at once.
+namespace patch_gui
+
+/// The `@` at byte `at`, and what is typed of the name up to `end`, which is the caret.
+@derive(Eq, Show)
+pub struct MentionQuery { pub at: u64, pub end: u64, pub query: str }
+
+/// Someone to mention, and their part in the thread. That is empty for everyone else.
+pub struct MentionPerson { pub actor: patch.Actor, pub hint: str }
+
+/// What a person did with the list.
+pub struct MentionState {
+    /// The row that Enter takes.
+    pub selected: u64 = 0
+    /// The `@` whose list was closed. It stays closed until another one is written.
+    pub dismissed_at: Option<(PadTarget, u64)> = .None
+}
+
+/// Who can be chosen for the name at the caret of a pad. There is always someone.
+pub struct Mentions { pub target: PadTarget, pub query: MentionQuery, pub people: Vec<MentionPerson> }
+
+/// The longest name GitHub gives out.
+priv const MOST_LOGIN: u64 = 39
+pub const MOST_MENTIONS: u64 = 6
+pub const MENTION_ROW: f32 = 32.0
+priv const MENTION_W: f32 = 280.0
+priv const MENTION_PAD: f32 = 8.0
+/// Between the list and the line it is about.
+priv const MENTION_GAP: f32 = 4.0
+
+/// The name at the caret of a pad that is being written in.
+pub fn mention_at(p: Pad, locked: bool = false) -> Option<MentionQuery> {
+    if !p.focused || locked || !p.composing.is_empty() || p.anchor != p.caret { return .None }
+    mention_in(p.text, p.caret)
+}
+
+/// The name that ends at `caret`, unless it is a part of an address, of a word or of code.
+pub fn mention_in(s: str, caret: u64) -> Option<MentionQuery> {
+    let at = caret
+    while at > 0 && caret - at <= MOST_LOGIN && is_login_byte(s.byte(at - 1)) { at -= 1 }
+    if caret - at > MOST_LOGIN || at == 0 || s.byte(at - 1) != '@' { return .None }
+    let query = s[at..caret].clone()
+    at -= 1
+    if at > 0 && !opens_mention(s.byte(at - 1)) || is_in_code(s, at) { return .None }
+    .Some(MentionQuery { at, end: caret, query })
+}
+
+/// Companies' own accounts have a `_` in their names.
+priv fn is_login_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' }
+
+priv fn opens_mention(b: u8) -> bool {
+    match b { ' ' | '\t' | '\n' | '(' | '[' | '{' | '>' | '*' | '_' | '~' | ',' | ';' | ':' | '/' => true, _ => false }
+}
+
+/// Whether `at` is in a block of code or between backticks.
+priv fn is_in_code(s: str, at: u64) -> bool {
+    // The fence that is open: its character, or 0, how many of them, and how deep in quotes.
+    let mark: u8 = 0
+    let size: u64 = 0
+    let depth: u64 = 0
+    // Where the paragraph starts. Backticks don't reach out of it.
+    let start: u64 = 0
+    let lo: u64 = 0
+    loop {
+        let hi = line_end(s, lo)
+        let (deep, i) = after_quotes(s, lo, hi, if mark == 0 { s.len() } else { depth })
+        // A block in a quote ends with the quote.
+        if mark != 0 && deep < depth { mark = 0 }
+        let c: u8 = if i < hi { s.byte(i) } else { 0 }
+        let n: u64 = if c == '`' || c == '~' { run_of(s, i, hi) } else { 0 }
+        if mark != 0 {
+            if at <= hi { return true }
+            if c == mark && n >= size && is_blank(s, i + n, hi) { mark = 0; start = hi + 1 }
+        } else if n >= 3 && (c == '~' || !has_tick(s, i + n, hi)) {
+            // What follows the fence names the language.
+            if at <= hi { return true }
+            mark = c
+            size = n
+            depth = deep
+        } else {
+            if at <= hi { return is_in_ticks(s, start, at) }
+            if i == hi { start = hi + 1 }
+        }
+        lo = hi + 1
+    }
+}
+
+priv fn line_end(s: str, lo: u64) -> u64 { let i = lo; while i < s.len() && s.byte(i) != '\n' { i += 1 }; i }
+
+/// How deep in quotes a line is, `most` at the deepest, and where what it says starts.
+priv fn after_quotes(s: str, lo: u64, hi: u64, most: u64) -> (u64, u64) {
+    let n: u64 = 0
+    let i = lo
+    while i < hi {
+        let b = s.byte(i)
+        if b == '>' && n < most { n += 1 } else if b != ' ' && b != '\t' { break }
+        i += 1
+    }
+    (n, i)
+}
+
+/// How often the character at `i` is repeated.
+priv fn run_of(s: str, i: u64, hi: u64) -> u64 { let n: u64 = 1; while i + n < hi && s.byte(i + n) == s.byte(i) { n += 1 }; n }
+
+priv fn is_blank(s: str, lo: u64, hi: u64) -> bool { for i in lo..hi { if s.byte(i) != ' ' && s.byte(i) != '\t' { return false } }; true }
+
+priv fn has_tick(s: str, lo: u64, hi: u64) -> bool { for i in lo..hi { if s.byte(i) == '`' { return true } }; false }
+
+/// Whether `at` is between backticks in the paragraph that starts at `start`. Those that nothing closes
+/// are only letters, but on the line that is being written the other side may still come.
+priv fn is_in_ticks(s: str, start: u64, at: u64) -> bool {
+    let i = start
+    while i < at {
+        if s.byte(i) == '\\' { i += 2; continue }
+        if s.byte(i) != '`' { i += 1; continue }
+        let n = run_of(s, i, s.len())
+        let from = i + n
+        match closing(s, from, n) {
+            .Some(end) => { if at < end { return true }; i = end }
+            .None => { if line_end(s, i) >= at { return true }; i = from }
+        }
+    }
+    false
+}
+
+/// Behind the next `n` backticks in a row, if the paragraph has them.
+priv fn closing(s: str, from: u64, n: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\n' && is_blank(s, i + 1, line_end(s, i + 1)) { return .None }
+        if b != '`' { i += 1; continue }
+        let k = run_of(s, i, s.len())
+        i += k
+        if k == n { return .Some(i) }
+    }
+    .None
+}
+
+/// Those whose name starts with what is typed, and then those that have it elsewhere.
+pub fn rank_mentions(all: Vec<MentionPerson>, query: str) -> Vec<MentionPerson> {
+    let low = std.text.ascii_lower_str(query)
+    let out: Vec<MentionPerson> = []
+    for first in [true, false] {
+        for x in all {
+            if out.len() == MOST_MENTIONS { return out }
+            let name = std.text.ascii_lower_str(x.actor.login)
+            if name.starts_with(low) == first && (first || name.contains(low)) { out.push(x.clone()) }
+        }
+    }
+    out
+}
+
+/// Everyone who is known on this page, those who most likely are meant first.
+pub fn App.mention_people(a: App) -> Vec<MentionPerson> {
+    let out: Vec<MentionPerson> = []
+    let seen: Set<str> = Set.new()
+    if a.page is .Thread { repo, number, .. } && a.store.thread(repo, number) is .Some(t) {
+        add_person(mut out, mut seen, t.opening.by, "Author")
+        a.store.each_event(repo, number) { _, e => if e is .Comment { comment } | .Review { comment, .. } { add_person(mut out, mut seen, comment.by, "Participant") } }
+        if t.pull is .Some(p) { for r in p.reviewers { add_person(mut out, mut seen, r.who, "Participant") } }
+        for x in t.assignees { add_person(mut out, mut seen, x, "Participant") }
+        for x in t.participants { add_person(mut out, mut seen, x, "Participant") }
+    }
+    if a.page.repo() is .Some(repo) {
+        if a.store.issue_meta(repo) is .Some(m) { for x in m.assignees { add_person(mut out, mut seen, x, "") } }
+        if a.store.look(.Contributors { repo: repo.clone() }) is .Some(.People { people, .. }) { for x in people { add_person(mut out, mut seen, x, "") } }
+    }
+    if a.store.look(.Me) is .Some(.Me { me }) { add_person(mut out, mut seen, me, "") }
+    out
+}
+
+priv fn add_person(mut out: Vec<MentionPerson>, mut seen: Set<str>, who: patch.Actor, hint: str) {
+    let name = std.text.ascii_lower_str(who.login)
+    // GitHub shows a ghost for whoever is gone.
+    if name.is_empty() || name == "ghost" || !seen.insert(name) { return }
+    out.push(MentionPerson { actor: who.clone(), hint: hint.clone() })
+}
+
+/// The name that is being written on this page, unless its list was closed or a menu is open.
+pub fn App.mention_query(a: App) -> Option<(PadTarget, MentionQuery)> {
+    let target = a.focused_pad()?
+    let q = mention_at(a.writing(target).body, a.is_locked(target))?
+    if a.mention.dismissed_at == .Some((target, q.at)) || a.menu_visible() { return .None }
+    .Some((target, q))
+}
+
+/// The list as it is on this page. There is none when nobody matches.
+pub fn App.mentions(a: App) -> Option<Mentions> {
+    let (target, query) = a.mention_query()?
+    let people = rank_mentions(a.mention_people(), query.query)
+    if people.len() == 0 { .None } else { .Some(Mentions { target, query, people }) }
+}
+
+/// The row that is chosen, also when there are fewer of them now.
+priv fn App.mention_row(a: App, m: Mentions) -> u64 { std.num.min(a.mention.selected, m.people.len() - 1) }
+
+/// Goes to the next row or the one before. After the last comes the first.
+pub fn App.move_mention(mut a: App, down: bool) {
+    let .Some(m) = a.mentions() else { return }
+    let n = m.people.len()
+    a.mention.selected = (a.mention_row(m) + (if down { 1 } else { n - 1 })) % n
+}
+
+/// Writes the name that is chosen.
+pub fn App.take_mention(mut a: App) {
+    let .Some(m) = a.mentions() else { return }
+    let login = m.people[a.mention_row(m)].actor.login.clone()
+    a.pick_mention(m.target, login)
+}
+
+/// Writes a name in the place of what is typed of it, and gives the pad the keyboard, which a press on the
+/// list took.
+pub fn App.pick_mention(mut a: App, target: PadTarget, login: str) {
+    let body = a.writing(target).body
+    if !a.is_pad_drawn(target) || a.is_locked(target) || body.anchor != body.caret { return }
+    let .Some(q) = mention_in(body.text, body.caret) else { return }
+    a.write(target, .Replace { lo: q.at, hi: q.end, text: "@$login " })
+    a.mention = MentionState {}
+    a.focus = .Pad { target }
+}
+
+/// Closes the list, if it is open.
+pub fn App.dismiss_mention(mut a: App) -> bool {
+    let .Some(m) = a.mentions() else { return false }
+    a.mention = MentionState { dismissed_at: .Some((m.target, m.query.at)) }
+    a.ask()
+    true
+}
+
+/// After something was done to a pad: `was` is the name that was there before, and `typed` says that an
+/// `@` was.
+pub fn App.follow_mention(mut a: App, target: PadTarget, was: Option<MentionQuery>, typed: bool) {
+    let now = mention_at(a.writing(target).body, a.is_locked(target))
+    if now != was { a.mention.selected = 0 }
+    if a.mention.dismissed_at is .Some(x) {
+        let text = a.writing(target).body.text
+        let is_gone = x.0 != target || x.1 >= text.len() || text.byte(x.1) != '@'
+        let is_other = now is .Some(q) && (q.at != x.1 || typed && q.query.is_empty())
+        if is_gone || is_other { a.mention.dismissed_at = .None }
+    }
+    // A thread asks who else there is only once someone is being named.
+    if a.page is .Thread { .. } && (now is .Some(_)) != (was is .Some(_)) { a.ask() }
+}
+
+/// The login on the row that a person went to, so that it stays chosen when more people arrive.
+pub fn App.chosen_mention(a: App) -> str {
+    if a.mention.selected == 0 { return "" }
+    if a.mentions() is .Some(m) { m.people[a.mention_row(m)].actor.login.clone() } else { "" }
+}
+
+pub fn App.keep_mention(mut a: App, login: str) {
+    if login.is_empty() { return }
+    let .Some(m) = a.mentions() else { return }
+    for i in 0..m.people.len() { if m.people[i].actor.login == login { a.mention.selected = i } }
+}
+
+/// Learns where the pad with the keyboard is between the edges of the page. True when an open list has to
+/// be drawn again for that.
+pub fn App.see_pad(mut a: App, w: ui.Scene<Do>) -> bool {
+    let was = a.pad_room
+    a.pad_room = .None
+    if a.focused_pad() is .Some(target) && w.rect_of(a.pad_id(target)) is .Some(box) && w.rect_of(ui.key("root").child("page${a.visit}")) is .Some(port) {
+        a.pad_room = .Some((box.y - port.y, port.y + port.h - box.y))
+    }
+    let now = a.pad_room
+    if a.mentions() is .Some(m) { m.goes_up(a, was) != m.goes_up(a, now) } else { false }
+}
+
+priv fn Mentions.h(m: Mentions) -> f32 { m.people.len().to_f32() * MENTION_ROW + MENTION_PAD * 2.0 }
+
+/// Where the line with the name is in its pad: its left end, and its top.
+priv fn Mentions.spot(m: Mentions, a: App) -> (f32, f32) {
+    let g = a.sheet(m.target)
+    let body = a.writing(m.target).body
+    let (r, col) = body.caret_at(g)
+    // It stays under the `@` while the name grows.
+    let back = m.query.end - m.query.at
+    (PAD_X + (if col > back { col - back } else { 0 }).to_f32() * g.adv, body.row_y(r))
+}
+
+/// Whether the list is above the name: there is no room under it, and more on the other side.
+priv fn Mentions.goes_up(m: Mentions, a: App, room: Option<(f32, f32)>) -> bool {
+    let .Some((above, below)) = room else { return false }
+    let (_, y) = m.spot(a)
+    let under = below - y - PAD_LEAD - MENTION_GAP
+    under < m.h() && above + y - MENTION_GAP > under
+}
+
+/// Where the list of a pad is in the window.
+pub fn App.mention_list_id(a: App, target: PadTarget) -> ui.Id { a.write_id(target).child("mentions").child("at").child("list") }
+
+/// The list, floating beside the name. It comes right under the pad and has no height there, so that
+/// nothing moves.
+pub fn mention_list(a: App, l: Look, m: Mentions, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let g = a.sheet(m.target)
+    let tall = g.h(pad_rows(a.writing(m.target).body.shown(), g.cols).len())
+    let (x, y) = m.spot(a)
+    let w = std.num.min(MENTION_W, g.w)
+    let top = if m.goes_up(a, a.pad_room) { y - MENTION_GAP - m.h() } else { y + PAD_LEAD + MENTION_GAP } - tall
+    let left = std.num.clamp(x - MENTION_PAD, 0.0, g.w - w)
+    v.row("mentions", ui.Box { h: .Fixed(0.0), align: if top < 0.0 { .End } else { .Start }, pad: ui.Insets { left, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        // What hangs from this starts at its top, whether that is over or under the pad's end.
+        let pad_ = ui.Insets { left: 0.0, right: 0.0, top: std.num.max(top, 0.0), bottom: 0.0, specified: true }
+        v.col("at", ui.Box { w: .Fixed(w), h: .Fixed(std.f32.abs(top)), pad: pad_ }) { mut v =>
+            let on = a.mention_row(m)
+            // `accent_tint` is for the page, and hardly shows on a menu.
+            let tint = l.accent.with_alpha(0.2)
+            v.col("list", ui.Box { w: .Fixed(w), h: .Fixed(m.h()), pad: ui.Insets.all(MENTION_PAD), style: menu_style(mut v, l) }) { mut v =>
+                for i in 0..m.people.len() {
+                    let who = m.people[i]
+                    let st = v.style(ui.Style { bg: .Some(if i == on { tint } else { ui.Color.clear() }), hover_bg: .Some(if i == on { tint } else { l.hover }), radius: 6.0 })
+                    v.row_ix(i, ui.Box { h: .Fixed(MENTION_ROW), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+                        avatar(mut v, l, "p", who.actor, 20.0)
+                        line(mut v, "n", who.actor.login, bold(14.0), l.fg, .Fill)
+                        if !who.hint.is_empty() { line(mut v, "hint", who.hint, regular(12.0), l.muted, .Hug) }
+                    }
+                    on_down(mut v, .PickMention { target: m.target, login: who.actor.login.clone() })
+                    v.describe_click_label("Mention ${who.actor.login}")
+                }
+            }
+            // The keyboard goes to whatever is pressed, also between the rows.
+            v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Send(.Resume { target: m.target }) }
+        }
+    }
+}
