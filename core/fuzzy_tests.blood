@@ -1,0 +1,390 @@
+namespace patch.fuzzy_tests
+
+fn card(owner: str, name: str, pushed: i64 = 1_000) -> patch.RepoCard {
+    patch.RepoCard {
+        id: patch.RepoId { owner: owner.clone(), name: name.clone() },
+        about: "",
+        language: "Blood",
+        language_color: 0xAABBCC,
+        stars: 0,
+        forks: 0,
+        is_private: false,
+        is_fork: false,
+        is_archived: false,
+        pushed,
+    }
+}
+
+fn slugs(repos: Vec<patch.RepoCard>) -> Vec<str> { [r.id.slug() for r in repos] }
+
+fn ok_str(s: str) -> patch.RecordedReply { .Ok { bytes: std.bytes.of_str(s) } }
+
+fn repo_node(owner: str, name: str, pushed_at: str, stars: u64 = 1, priv_: bool = false) -> str {
+    "{\"owner\":{\"login\":${patch.quoted(owner)}},\"name\":${patch.quoted(name)},\"description\":\"desc $name\",\"primaryLanguage\":{\"name\":\"Blood\",\"color\":\"#ff00aa\"},\"stargazerCount\":$stars,\"forkCount\":2,\"isPrivate\":$priv_,\"isFork\":false,\"isArchived\":false,\"pushedAt\":${patch.quoted(pushed_at)}}"
+}
+
+fn repos_page(nodes: Vec<str>, has_next: bool, end_cursor: Option<str>) -> str {
+    let cursor_json = match end_cursor {
+        .Some(c) => patch.quoted(c)
+        .None => "null"
+    }
+    "{\"data\":{\"viewer\":{\"repositories\":{\"pageInfo\":{\"hasNextPage\":$has_next,\"endCursor\":$cursor_json},\"nodes\":[${std.text.join(nodes, ",")}]}}}}"
+}
+
+/// Mock GitHub layer that records each GraphQL request description and replies from a scripted queue.
+layer ScriptedGraphGitHub(
+    seen: std.sync.Channel<str>,
+    replies: std.sync.Channel<patch.RecordedReply>,
+): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let desc = match r {
+            .Graph { query, vars } => {
+                let s = query.clone()
+                for v in vars { s.push(" | ${v.0}=${v.1}") }
+                s
+            }
+            .Rest { path, .. } => "GET $path"
+            .Post { path, .. } => "POST $path"
+            .Patch { path, .. } => "PATCH $path"
+            .Put { path, .. } => "PUT $path"
+            .Delete { path, .. } => "DELETE $path"
+        }
+        let _ = seen.try_send(desc)
+        match replies.try_recv() {
+            .Ok(.Ok { bytes }) => bytes
+            .Ok(.Err { err }) => fail err
+            .Err(_) => fail .Refused { why: "unexpected request" }
+        }
+    }
+}
+
+fn run_all_my_repos(replies: Vec<patch.RecordedReply>) -> (Result<(patch.Answer, Vec<patch.RecordedReply>), patch.ApiError>, Vec<str>) {
+    let seen = std.sync.Channel.new<str>(0)
+    let ch = std.sync.Channel.new<patch.RecordedReply>(0)
+    for r in replies { let _ = ch.try_send(r.clone()) }
+    let res = provide { ScriptedGraphGitHub(seen, ch) } { patch.record_run(.AllMyRepos) }
+    let reqs = std.sync.Channel.into_vec(move seen)
+    std.sync.Channel.release(move ch)
+    (move res, reqs)
+}
+
+test "AllMyRepos paginates across multiple pages, deduplicates slugs, skips null nodes, and round-trips DiskCache" {
+    let p1 = repos_page([
+        repo_node("smr", "patch", "2026-03-01T10:00:00Z", 42, true),
+        "null",
+        repo_node("smr", "blood", "2026-02-20T10:00:00Z", 10, false),
+    ], true, .Some("cur1"))
+    let p2 = repos_page([
+        // Duplicate of page 1 (e.g. pushed during pagination) should be skipped, preserving original order.
+        repo_node("smr", "blood", "2026-02-20T10:00:00Z", 10, false),
+        repo_node("org", "tools", "2026-01-15T10:00:00Z", 3, false),
+    ], true, .Some("cur2"))
+    let p3 = repos_page([
+        repo_node("alice", "demo", "2025-12-01T10:00:00Z", 0, false),
+    ], false, .None)
+
+    let (res, reqs) = run_all_my_repos([ok_str(p1.clone()), ok_str(p2.clone()), ok_str(p3.clone())])
+    assert reqs.len() == 3
+    // Page 1 has no cursor var; pages 2 and 3 pass cursor via GraphQL variable.
+    assert !reqs[0].contains("| cursor=") && reqs[0].contains("first:100") && reqs[0].contains("affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]")
+    assert reqs[1].contains("after:$$cursor") && reqs[1].contains("| cursor=cur1")
+    assert reqs[2].contains("after:$$cursor") && reqs[2].contains("| cursor=cur2")
+
+    let .Ok((ans, recorded)) = move res else { assert false; return }
+    assert recorded.len() == 3
+    assert ans is .AllRepos { repos, is_cut } && !is_cut
+        && slugs(repos) == ["smr/patch", "smr/blood", "org/tools", "alice/demo"]
+        && repos[0].stars == 42 && repos[0].is_private && repos[0].language == "Blood" && repos[0].language_color == 0xFF00AA
+        && repos[0].about == "desc patch" && repos[0].pushed > repos[1].pushed
+
+    // Pure replay_query round-trip of multi-page recorded replies.
+    let replayed = patch.replay_query(.AllMyRepos, recorded.clone())
+    assert replayed is .Some(.AllRepos { repos: r2, is_cut: cut2 }) && !cut2 && slugs(r2) == ["smr/patch", "smr/blood", "org/tools", "alice/demo"]
+
+    // Truncated replies fail replay cleanly.
+    assert patch.replay_query(.AllMyRepos, [ok_str(p1), ok_str(p2)]) is .None
+
+    // Full DiskCache persistence & instant 0ms hydration across restarts.
+    provide { std.sys.MemFs() } {
+        let dir = "/cache/v1"
+        let wall_t0: u64 = 1_700_000_000_000
+        let disk = patch.DiskCache.open(dir, wall_t0)
+        let .Some(saved) = patch.write_cache_entry(dir, patch.Query.AllMyRepos.key(), wall_t0, recorded) else { assert false; return }
+        assert disk.commit(patch.Query.AllMyRepos.key(), saved).len() == 0
+        assert !disk.set_account("smr")
+        disk.flush()
+
+        // Restart 2 minutes later (< ALL_REPOS_STALE_MS = 5m): hydrates from disk AND skips network refetch!
+        let wall_t1 = wall_t0 + 120_000
+        let boot1: u64 = 1_000
+        let disk2 = patch.DiskCache.open(dir, wall_t1)
+        let s1 = patch.Store.new()
+        s1.seed_disk(disk2.seed_entries(), boot1, wall_t1)
+        s1.sync(patch.Page.Home { search: "" }.wants(s1), 1, boot1)
+        let loads1 = [q.key() for q in s1.take_disk_loads()]
+        let jobs1 = [q.key() for q in s1.take_jobs()]
+        assert loads1 == ["all-my-repos"]
+        assert jobs1.contains("me") && jobs1.contains("my-repos") && !jobs1.contains("all-my-repos")
+
+        let .Some(hyd_ans) = disk2.read_and_replay(.AllMyRepos, wall_t1) else { assert false; return }
+        assert s1.hydrate(.AllMyRepos, move hyd_ans, 1, boot1)
+        assert s1.has_all_my_repos()
+        assert s1.my_repos() is .Some(all_r) && slugs(all_r) == ["smr/patch", "smr/blood", "org/tools", "alice/demo"]
+
+        // Restart 6 minutes later (>= ALL_REPOS_STALE_MS = 5m): hydrates from disk AND queues SWR refresh.
+        let wall_t2 = wall_t0 + 360_000
+        let boot2: u64 = 2_000
+        let s2 = patch.Store.new()
+        s2.seed_disk(disk2.seed_entries(), boot2, wall_t2)
+        s2.sync(patch.Page.Home { search: "" }.wants(s2), 1, boot2)
+        let loads2 = [q.key() for q in s2.take_disk_loads()]
+        let jobs2 = [q.key() for q in s2.take_jobs()]
+        assert loads2 == ["all-my-repos"]
+        assert jobs2.contains("all-my-repos")
+    }
+}
+
+test "AllMyRepos fails on missing viewer or invalid cursors and flags MAX_ALL_REPOS_PAGES truncation" {
+    // 1. Partial GraphQL response with viewer: null fails instead of caching a truncated list.
+    let p1 = repos_page([repo_node("a", "one", "2026-01-02T00:00:00Z")], true, .Some("c1"))
+    let (res_null, reqs_null) = run_all_my_repos([ok_str(p1), ok_str("{\"data\":{\"viewer\":null}}")])
+    assert reqs_null.len() == 2 && res_null is .Err(.Refused { .. })
+
+    // 2. Empty / null cursor with hasNextPage: true fails instead of marking complete.
+    let empty_cur = repos_page([repo_node("a", "one", "2026-01-01T00:00:00Z")], true, .None)
+    let (res1, reqs1) = run_all_my_repos([ok_str(empty_cur)])
+    assert reqs1.len() == 1 && res1 is .Err(.Refused { .. })
+
+    // 3. Duplicate cursor fails instead of looping infinitely or marking complete.
+    let dup1 = repos_page([repo_node("a", "one", "2026-01-02T00:00:00Z")], true, .Some("same"))
+    let dup2 = repos_page([repo_node("a", "two", "2026-01-01T00:00:00Z")], true, .Some("same"))
+    let (res2, reqs2) = run_all_my_repos([ok_str(dup1), ok_str(dup2), ok_str(dup2)])
+    assert reqs2.len() == 2 && res2 is .Err(.Refused { .. })
+
+    // 4. MAX_ALL_REPOS_PAGES caps pagination and sets is_cut = true so UI knows results are incomplete.
+    let many: Vec<patch.RecordedReply> = []
+    for i in 0..(patch.MAX_ALL_REPOS_PAGES + 5) {
+        many.push(ok_str(repos_page([repo_node("u", "r$i", "2026-01-01T00:00:00Z")], true, .Some("c$i"))))
+    }
+    let (res3, reqs3) = run_all_my_repos(many)
+    assert reqs3.len() == patch.MAX_ALL_REPOS_PAGES
+    assert res3 is .Ok((.AllRepos { repos, is_cut }, _)) && repos.len() == patch.MAX_ALL_REPOS_PAGES && is_cut
+}
+
+test "Store.my_repos falls back to MyRepos, upgrades to AllMyRepos, respects 5m staleTime, Cmd+R refreshes, and account switch clears both" {
+    let s = patch.Store.new()
+    let home = patch.Page.Home { search: "" }
+    assert s.my_repos() is .None && !s.has_all_my_repos()
+
+    s.sync(home.wants(s), 1, 1_000)
+    let first_jobs = [q.key() for q in s.take_jobs()]
+    assert first_jobs == ["me", "my-repos", "all-my-repos"]
+
+    // MyRepos lands first: immediately available via Store.my_repos(), has_all_my_repos still false.
+    let fast_list: Vec<patch.RepoCard> = [card("smr", "patch", 200), card("smr", "blood", 100)]
+    s.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "smr", avatar: "" } }) }, 1_050)
+    s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(.Repos { repos: fast_list }) }, 1_050)
+    assert !s.has_all_my_repos()
+    assert s.my_repos() is .Some(r1) && slugs(r1) == ["smr/patch", "smr/blood"]
+
+    // AllMyRepos lands later: Store.my_repos() seamlessly upgrades to the full list.
+    let full_list: Vec<patch.RepoCard> = [card("smr", "patch", 200), card("smr", "blood", 100), card("smr", "older-repo", 50)]
+    s.land(patch.Landed { key: patch.Query.AllMyRepos.key(), result: .Ok(.AllRepos { repos: full_list, is_cut: false }) }, 1_200)
+    assert s.has_all_my_repos() && !s.all_my_repos_cut()
+    assert s.my_repos() is .Some(r2) && slugs(r2) == ["smr/patch", "smr/blood", "smr/older-repo"]
+
+    // Revisit 2 minutes later (< 5m ALL_REPOS_STALE_MS): AllMyRepos stays fresh (not re-fetched!), MyRepos refreshes.
+    s.sync(home.wants(s), 2, 1_200 + 120_000)
+    let jobs_2m = [q.key() for q in s.take_jobs()]
+    assert jobs_2m.contains("me") && jobs_2m.contains("my-repos") && !jobs_2m.contains("all-my-repos")
+    s.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "smr", avatar: "" } }) }, 121_250)
+    // A brand-new repo returned by fresher MyRepos surfaces immediately even while AllMyRepos is cached.
+    s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(.Repos { repos: [card("smr", "brand-new", 300), card("smr", "patch", 200)] }) }, 121_250)
+    assert s.my_repos() is .Some(r_merged) && slugs(r_merged) == ["smr/brand-new", "smr/patch", "smr/blood", "smr/older-repo"]
+
+    // Explicit Cmd+R refresh force-refreshes Me, MyRepos, AND AllMyRepos even while fresh.
+    s.refresh(home.wants(s), 3, 122_000)
+    let jobs_refresh = [q.key() for q in s.take_jobs()]
+    assert jobs_refresh == ["me", "my-repos", "all-my-repos"]
+    s.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "smr", avatar: "" } }) }, 122_100)
+    s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(.Repos { repos: [card("smr", "brand-new", 300), card("smr", "patch", 200)] }) }, 122_100)
+    // Even if AllMyRepos refresh fails, refresh_error exposes the error and brand-new remains discoverable.
+    s.land(patch.Landed { key: patch.Query.AllMyRepos.key(), result: .Err(.Refused { why: "failed" }) }, 122_110)
+    assert s.refresh_error(.AllMyRepos) is .Some(_)
+    assert s.my_repos() is .Some(r_after_fail) && slugs(r_after_fail).contains("smr/brand-new")
+
+    // Next refresh succeeds with updated AllMyRepos and clears refresh_error.
+    s.refresh(home.wants(s), 4, 123_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "smr", avatar: "" } }) }, 123_100)
+    s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(.Repos { repos: [card("smr", "patch", 200)] }) }, 123_100)
+    s.land(patch.Landed { key: patch.Query.AllMyRepos.key(), result: .Ok(.AllRepos { repos: [card("smr", "patch", 200), card("smr", "older-repo", 50)], is_cut: true }) }, 123_100)
+    assert s.refresh_error(.AllMyRepos) is .None && s.all_my_repos_cut()
+
+    // Revisit at >= 5m after last AllMyRepos fetch: AllMyRepos refreshes in the background.
+    s.sync(home.wants(s), 5, 123_100 + patch.ALL_REPOS_STALE_MS)
+    let jobs_5m = [q.key() for q in s.take_jobs()]
+    assert jobs_5m.contains("all-my-repos")
+    // Full list remains visible during SWR refresh.
+    assert s.has_all_my_repos() && s.my_repos() is .Some(r3) && r3.len() == 2
+
+    // Account switch clears both MyRepos and AllMyRepos and ignores late old-gen landings.
+    let old_gen = s.account_gen
+    s.reset_for_account_switch(.Some(.Me { me: patch.Actor { login: "other", avatar: "" } }), 500_000)
+    assert s.account_gen == old_gen + 1
+    assert s.my_repos() is .None && !s.has_all_my_repos()
+    s.land(patch.Landed { key: patch.Query.AllMyRepos.key(), result: .Ok(.AllRepos { repos: [card("smr", "leaked", 999)], is_cut: false }), gen: old_gen }, 500_010)
+    assert s.my_repos() is .None && !s.has_all_my_repos()
+}
+
+test "fuzzy_filter_repos preserves order on empty/whitespace queries and trims whitespace" {
+    let list: Vec<patch.RepoCard> = [card("smr", "zeta", 10), card("smr", "alpha", 999), card("alice", "patch", 50)]
+    assert slugs(patch.fuzzy_filter_repos(list, "")) == ["smr/zeta", "smr/alpha", "alice/patch"]
+    assert slugs(patch.fuzzy_filter_repos(list, "   \t\n  ")) == ["smr/zeta", "smr/alpha", "alice/patch"]
+    assert slugs(patch.fuzzy_filter_repos(list, "  patch  ")) == ["alice/patch"]
+}
+
+test "fuzzy_filter_repos ranks exact > prefix > word boundary > consecutive > earlier start > shorter name" {
+    // Exact > prefix > boundary > mid-word consecutive
+    let repos1: Vec<patch.RepoCard> = [
+        card("a", "xpatch", 900),
+        card("a", "my-patch", 800),
+        card("a", "patch-cli", 700),
+        card("a", "patch", 100),
+    ]
+    assert slugs(patch.fuzzy_filter_repos(repos1, "patch")) == ["a/patch", "a/patch-cli", "a/my-patch", "a/xpatch"]
+
+    // Subsequence matching ("ptch" -> "patch")
+    let repos_sub: Vec<patch.RepoCard> = [card("smr", "other", 500), card("smr", "patch", 100)]
+    assert slugs(patch.fuzzy_filter_repos(repos_sub, "ptch")) == ["smr/patch"]
+
+    // Word boundaries (-, _, ., camelCase) beat mid-word consecutive runs
+    let repos_wb: Vec<patch.RepoCard> = [
+        card("a", "agco", 900),
+        card("a", "githubClient", 200),
+        card("a", "github-client", 100),
+        card("a", "github_client", 150),
+        card("a", "github.client", 120),
+    ]
+    let got_wb = slugs(patch.fuzzy_filter_repos(repos_wb, "gc"))
+    assert got_wb.len() == 5
+    // All four word-boundary matches rank above mid-word consecutive "agco".
+    assert got_wb[4] == "a/agco"
+    // Separator boundaries (-, _, .) rank ahead of camelCase which ranks ahead of agco.
+    assert got_wb[3] == "a/githubClient"
+
+    // CamelCase boundary with acronym ("hp" -> "HTMLParser" beats "ahpo")
+    let repos_camel: Vec<patch.RepoCard> = [card("a", "ahpo", 900), card("a", "HTMLParser", 100)]
+    assert slugs(patch.fuzzy_filter_repos(repos_camel, "hp")) == ["a/HTMLParser", "a/ahpo"]
+
+    // Consecutive run beats scattered non-boundary ("atc" -> "patch" beats "aptxc")
+    let repos_consec: Vec<patch.RepoCard> = [card("a", "aptxc", 900), card("a", "patch", 100)]
+    assert slugs(patch.fuzzy_filter_repos(repos_consec, "atc")) == ["a/patch", "a/aptxc"]
+
+    // Earlier start position beats later start position
+    let repos_pos: Vec<patch.RepoCard> = [card("a", "xxxabcy", 900), card("a", "xabcy", 100)]
+    assert slugs(patch.fuzzy_filter_repos(repos_pos, "abc")) == ["a/xabcy", "a/xxxabcy"]
+
+    let repos_wb_pos: Vec<patch.RepoCard> = [card("a", "very-long-prefix-patch", 900), card("a", "a-patch", 100)]
+    assert slugs(patch.fuzzy_filter_repos(repos_wb_pos, "patch")) == ["a/a-patch", "a/very-long-prefix-patch"]
+
+    // Shorter name beats longer name when match quality ties
+    let repos_len: Vec<patch.RepoCard> = [card("a", "patch-tools", 900), card("a", "patch", 100)]
+    assert slugs(patch.fuzzy_filter_repos(repos_len, "pat")) == ["a/patch", "a/patch-tools"]
+}
+
+test "fuzzy_filter_repos ranks repository name matches strictly above owner-only matches" {
+    let repos: Vec<patch.RepoCard> = [
+        card("smr", "unrelated", 9999),
+        card("smr", "a", 500),
+        card("smr-org", "something", 8888),
+        card("alice", "super-mini-repo", 10),
+        card("alice", "my-smr", 20),
+        card("alice", "smr-tools", 30),
+        card("alice", "smr", 5),
+    ]
+    let got = slugs(patch.fuzzy_filter_repos(repos, "smr"))
+    assert got == [
+        "alice/smr",
+        "alice/smr-tools",
+        "alice/my-smr",
+        "alice/super-mini-repo",
+        "smr/unrelated",
+        "smr/a",
+        "smr-org/something",
+    ]
+    // Notice: among exact-owner matches ("smr/unrelated" vs "smr/a"), more recently pushed wins!
+}
+
+test "fuzzy_filter_repos handles owner/name slash queries, cross-slug matches, case-insensitivity, ties, and non-matches" {
+    let repos: Vec<patch.RepoCard> = [
+        card("smr", "patch", 200),
+        card("smr", "pat", 100),
+        card("smr", "my-patch", 500),
+        card("smr-org", "patch", 400),
+        card("my-smr", "my-patch", 600),
+        card("alice", "patch", 900),
+        card("smr", "other", 950),
+    ]
+
+    // owner/name query: prefers owner match before '/' and name match after '/'
+    let got_slash = slugs(patch.fuzzy_filter_repos(repos, "SMR/PAT"))
+    assert got_slash == ["smr/pat", "smr/patch", "smr-org/patch", "smr/my-patch", "my-smr/my-patch"]
+
+    // Trailing slash ("smr/"): matches owner only, exact owner first sorted by pushed desc
+    let got_owner = slugs(patch.fuzzy_filter_repos(repos, "smr/"))
+    assert got_owner == ["smr/other", "smr/my-patch", "smr/patch", "smr/pat", "smr-org/patch", "my-smr/my-patch"]
+
+    // Leading slash ("/pat"): matches repo name only
+    let got_name = slugs(patch.fuzzy_filter_repos(repos, "/pat"))
+    assert got_name == ["smr/pat", "alice/patch", "smr-org/patch", "smr/patch", "my-smr/my-patch", "smr/my-patch"]
+
+    // Bare slash returns all repos unchanged
+    assert slugs(patch.fuzzy_filter_repos(repos, "/")) == slugs(repos)
+
+    // Multiple slashes match nothing
+    assert patch.fuzzy_filter_repos(repos, "smr/patch/extra").len() == 0
+
+    // Cross-slug match without '/' ("smrpatch" -> "smr/patch")
+    let cross = slugs(patch.fuzzy_filter_repos([card("alice", "other", 900), card("smr", "patch", 100)], "smrpatch"))
+    assert cross == ["smr/patch"]
+
+    // Tie-breaking: pushed desc, then slug asc
+    let ties: Vec<patch.RepoCard> = [
+        card("zoe", "patch", 500),
+        card("bob", "patch", 800),
+        card("alice", "patch", 800),
+        card("carl", "patch", 500),
+    ]
+    assert slugs(patch.fuzzy_filter_repos(ties, "PATCH")) == ["alice/patch", "bob/patch", "carl/patch", "zoe/patch"]
+
+    // Non-matching query returns empty Vec
+    assert patch.fuzzy_filter_repos(repos, "zzzzzz").len() == 0
+}
+
+test "fuzzy_filter_repos is UTF-8 safe and scales cleanly to 1000 repos" {
+    let utf8_repos: Vec<patch.RepoCard> = [
+        card("münchen", "café-app", 300),
+        card("dev", "àĩ-other", 250),
+        card("日本", "日本語ツール", 200),
+        card("dev", "🚀-rocket", 100),
+        card("smr", "patch", 400),
+    ]
+    assert slugs(patch.fuzzy_filter_repos(utf8_repos, "café")) == ["münchen/café-app"]
+    // Codepoint-level matching: é (C3 A9) must not falsely match àĩ (C3 A0 C4 A9).
+    assert slugs(patch.fuzzy_filter_repos(utf8_repos, "é")) == ["münchen/café-app"]
+    assert slugs(patch.fuzzy_filter_repos(utf8_repos, "日本語")) == ["日本/日本語ツール"]
+    assert slugs(patch.fuzzy_filter_repos(utf8_repos, "🚀")) == ["dev/🚀-rocket"]
+    assert slugs(patch.fuzzy_filter_repos(utf8_repos, "münchen/café")) == ["münchen/café-app"]
+    assert slugs(patch.fuzzy_filter_repos(utf8_repos, "rocket")) == ["dev/🚀-rocket"]
+
+    let big: Vec<patch.RepoCard> = []
+    for i in 0..1000 {
+        big.push(card("org${i % 10}", "service-module-$i", i.to_i64()))
+    }
+    big.push(card("smr", "patch", 500))
+    let found = patch.fuzzy_filter_repos(big, "ptch")
+    assert found.len() == 1 && found[0].id.slug() == "smr/patch"
+    let found2 = patch.fuzzy_filter_repos(big, "sm999")
+    assert found2.len() >= 1 && found2[0].id.name == "service-module-999"
+}

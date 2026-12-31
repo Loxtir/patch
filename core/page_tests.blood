@@ -137,8 +137,14 @@ fn ticket(number: u64, is_pull: bool, state: patch.TicketState) -> patch.Ticket 
 
 test "Wave-1 parity between Page.wants (minus Me) and Page.prefetch_wants across all pages" {
     let r = patch.RepoId { owner: "a", name: "b" }
+    // Home prefetches only the fast first page (`my-repos`), while visiting Home also asks for
+    // `all-my-repos` in parallel so the full repository index loads in the background.
+    let home_empty = patch.Page.Home { search: "" }
+    let s0 = patch.Store.new()
+    assert [q.key() for q in home_empty.prefetch_wants(s0)] == ["my-repos"]
+    assert [q.key() for q in home_empty.wants(s0)] == ["me", "my-repos", "all-my-repos"]
+
     let cases: Vec<(patch.Page, Vec<str>)> = [
-        (.Home { search: "" }, ["my-repos"]),
         (.Home { search: "cli" }, ["find-repos cli"]),
         (.Notifications {}, ["notifications1 false false"]),
         (.Notifications { filter: .Participating, repo: "a/b", page: 2 }, ["notifications2 false true"]),
