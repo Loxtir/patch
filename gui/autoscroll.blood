@@ -45,7 +45,7 @@ pub fn App.autoscroll_step(mut a: App, mut w: ui.Scene<Do>, now_ns: u64) -> bool
         return false
     }
     let speed = autoscroll_speed(w.eph.pointer_y - s.y)
-    let top = w.eph.scroll_of(id)
+    let top = shown_scroll(w, id)
     s.is_moving = speed < 0.0 && top > 0.0 || speed > 0.0 && top < most
     let is_moved = !s.is_moving
     if s.is_moving {

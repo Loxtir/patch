@@ -116,3 +116,25 @@ test "it stops at both ends of the page, and doesn't start where nothing scrolls
     d.press(10.0, 800.0, .Middle)
     assert d.a.autoscroll_step(mut d.w, d.w.now_ns) && d.a.autoscroll is .None
 }
+
+test "the wheel glides, and the middle button goes on from where the page is by then" {
+    let d = low()
+    d.w.prefer(.Full)
+    let id = patch_gui.pane(d.a.visit)
+    d.put(.Move { x: 10.0, y: 200.0 }, .Left)
+    d.put(.Wheel { x: 10.0, y: 200.0, dx: 0.0, dy: 100.0, notch: true }, .Left)
+    let end = down(d)
+    assert end > 0.0 && patch_gui.shown_scroll(d.w, id) == 0.0
+    let _ = frames(mut d, 30)
+    let at = patch_gui.shown_scroll(d.w, id)
+    assert at > 0.0 && at < end && down(d) == end
+    begin(mut d)
+    d.put(.Move { x: 10.0, y: 100.0 }, .Left)
+    assert frames(mut d, 5) > 0 && patch_gui.shown_scroll(d.w, id) < end
+    let d = low()
+    d.w.prefer(.Full)
+    d.put(.Move { x: 10.0, y: 200.0 }, .Left)
+    d.put(.Wheel { x: 10.0, y: 200.0, dx: 0.0, dy: 100.0, notch: true }, .Left)
+    let _ = frames(mut d, 200)
+    assert patch_gui.shown_scroll(d.w, patch_gui.pane(d.a.visit)) == end
+}

@@ -603,7 +603,7 @@ priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, y: f32) {
         let id = pane(visit)
         let now_ns = lw.session.scene.now_ns
         let most: f32 = if content_h(lw.session.scene, id) is .Some(m) { m } else { 0.0 }
-        let by = std.num.min(y, most) - lw.session.scene.eph.scroll_of(id)
+        let by = std.num.min(y, most) - shown_scroll(lw.session.scene, id)
         if lw.session.scene.eph.scroll_by(id, by, most, now_ns) { lw.session.scene.scroll_moved = true }
         lw.session.scene.invalidate()
         r.restore_slot(ix, move lw)
@@ -616,7 +616,7 @@ priv fn reveal(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, id: ui.Id) {
     let to: Option<f32> = .None
     if move (r.take_slot(ix)) is .Some(lw) {
         if lw.session.scene.rect_of(pane(visit)) is .Some(port) && lw.session.scene.rect_of(id) is .Some(box) {
-            if box.y < port.y || box.y + box.h > port.y + port.h { to = .Some(std.num.max(lw.session.scene.eph.scroll_of(pane(visit)) + box.y - port.y - 24.0, 0.0)) }
+            if box.y < port.y || box.y + box.h > port.y + port.h { to = .Some(std.num.max(shown_scroll(lw.session.scene, pane(visit)) + box.y - port.y - 24.0, 0.0)) }
         }
         r.restore_slot(ix, move lw)
     }
@@ -683,6 +683,9 @@ priv fn caret_in(mut r: ui.app.Runner<ui.app.Main, Do>, a: App) -> Option<ui.Rec
     at
 }
 
+/// How far a pane is scrolled on the screen. While the wheel's glide lasts, `scroll_of` is already where that ends.
+pub fn shown_scroll(w: ui.Scene<Do>, id: ui.Id) -> f32 { w.eph.scroll_at(id, w.now_ns).x }
+
 /// How far a pane can scroll.
 pub fn content_h(w: ui.Scene<Do>, id: ui.Id) -> Option<f32> {
     let port = w.slab.v.decl.find(id)?
@@ -700,7 +703,7 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
     if move (r.take_slot(ix)) is .Some(lw) {
         flips = a.see_pad(mut lw.session.scene)
         let id = pane(a.visit)
-        at = lw.session.scene.eph.scroll_of(id)
+        at = shown_scroll(lw.session.scene, id)
         let inner = id.child("in")
         if lw.session.scene.slab.v.decl.find(inner) is .Some(all) && lw.session.scene.slab.v.decl.find(a.long_id(inner)) is .Some(long) {
             top = lw.session.scene.slab.laid.target[long.to_u64()].y - lw.session.scene.slab.laid.target[all.to_u64()].y
