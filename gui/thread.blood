@@ -9,7 +9,7 @@ pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.Threa
         // The title and tabs keep to the column on every tab, so they stay put from one to the next.
         v.col("top", ui.Box { w: .Fixed(a.full()), gap: 16.0 }) { mut v =>
             let .Some(t) = a.store.thread(repo, number) else { waiting(a, l, mut v, q, 10); return }
-            thread_title(a, l, a.full() - 200.0, repo, t, mut v)
+            thread_title(a, l, a.full(), repo, t, mut v)
             if t.pull is .Some(p) { thread_tabs(a, l, repo, t, p, tab, mut v) } else { rule(mut v, "r", l.border) }
         }
         let .Some(t) = a.store.thread(repo, number) else { return }
@@ -53,7 +53,6 @@ priv fn thread_title(a: App, l: Look, room: f32, repo: patch.RepoId, t: patch.Th
             let title = "${t.title} #${t.number}"
             if has_script(title) { wrapped(mut v, "t", title, ui.Style { font: bold(30.0), color: .Some(l.fg) }, room, 40.0); v.space() } else { v.text_box("t", title, .Fill, .Hug, st) }
         } else { v.space() }
-        button(mut v, l, "reply", .Some(.LinkExternal), if a.is_narrow() { "Reply" } else { "Reply on GitHub" }, .None, .Plain, .Link { to: .Web { url: "https://github.com/${repo.slug()}/issues/${t.number}" } })
     }
     let narrow = a.is_narrow()
     v.row("state", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -108,18 +107,19 @@ priv fn thread_tabs(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: pat
 }
 
 /// The line that joins a thread's events.
-priv fn thread_line(mut v: ui.View<Do>, l: Look, key: str, h: f32) needs { Pictures, Targets } {
+pub fn thread_line(mut v: ui.View<Do>, l: Look, key: str, h: f32) needs { Pictures, Targets } {
     v.stack(key, ui.Box { h: .Fixed(h) }) { mut v => let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 71.0, y: 0.0, w: 2.0, h }, fill: l.soft }) }
 }
 
 priv fn timeline(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    comment_box(a, l, "c0", t.opening, "commented", mut v)
+    let quotes = a.compose_state(repo, t.number) == .Open
+    comment_box(a, l, "c0", t.opening, if t.pull is .Some(_) { .Pull } else { .Issue }, quotes, "commented", mut v)
     let last: u64 = 0
     a.store.each_event(repo, t.number) { i, e =>
         thread_line(mut v, l, "l$i", if e is .Comment { .. } { 16.0 } else { 8.0 })
         match e {
-            .Comment { comment } => comment_box(a, l, "e$i", comment, "commented", mut v)
-            .Review { id, state, comment } => review(a, l, repo, t.number, i, id, state, comment, mut v)
+            .Comment { comment } => comment_box(a, l, "e$i", comment, .IssueComment, quotes, "commented", mut v)
+            .Review { id, state, comment } => review(a, l, repo, t.number, i, id, state, comment, quotes, mut v)
             .Commit { commit: c } => commit_event(l, repo, i, c, mut v)
             .Note { sign, .. } => {
                 let (icon_, ink, fill) = note_sign(l, sign)
@@ -133,6 +133,7 @@ priv fn timeline(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui
         thread_line(mut v, l, "end", 16.0)
         merge_box(a, l, repo, t.number, t.state, p, mut v)
     }
+    compose_box(a, l, repo, t, mut v)
 }
 
 /// A round sign on the thread's line, and what happened beside it.
@@ -170,38 +171,28 @@ priv fn note_sign(l: Look, s: patch.Sign) -> (Icon, ui.Color, ui.Color) {
 }
 
 /// Someone's comment: their picture on the left, and the box.
-priv fn comment_box(a: App, l: Look, key: str, c: patch.Comment, verb: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn comment_box(a: App, l: Look, key: str, c: patch.Comment, target: patch.CommentTarget, quotes: bool, verb: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("row-$key", ui.Box { gap: 16.0, align: .Start }) { mut v =>
         avatar(mut v, l, "p", c.by, 40.0)
-        v.col("box", ui.Box { style: frame(mut v, l) }) { mut v =>
-            v.row("head", ui.Box { h: .Fixed(38.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-                link(mut v, "n", c.by.login, bold(14.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${c.by.login}" })
-                say(mut v, "$verb ${patch.when(c.at, l.now)}", regular(14.0), l.muted)
-                v.space()
+        v.col("box", ui.Box { pad: ui.Insets.all(1.0), style: loose_frame(mut v, l) }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(38.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 16.0, right: 8.0, top: 0.0, bottom: 0.0, specified: true }, style: v.style(ui.Style { bg: .Some(l.subtle), radii: .Some(FRAME_TOP) }) }) { mut v =>
+                // What doesn't fit gives way to the role and the menu.
+                v.row("who", ui.Box { gap: 6.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    link(mut v, "n", c.by.login, bold(14.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${c.by.login}" })
+                    line(mut v, "at", "$verb ${patch.when(c.at, l.now)}", regular(14.0), l.muted, .Fill)
+                }
                 if !c.role.is_empty() { outline_pill(mut v, "role", c.role, l.muted, l.border) }
+                comment_menu(a, l, key, c, target, quotes, mut v)
             }
             rule(mut v, "r", l.border)
             v.col("body", ui.Box { gap: 16.0, pad: ui.Insets.all(16.0) }) { mut v =>
-                if c.body.is_empty() { say(mut v, "No description provided.", regular(14.0), l.muted) } else { paper(a, l, mut v, key) }
-                if c.reactions.len() > 0 { reactions(l, c.reactions, mut v) }
+                comment_body(a, l, key, c, mut v)
             }
         }
     }
 }
 
-priv fn reactions(l: Look, all: Vec<patch.Reaction>, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let st = v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 13.0 })
-    v.row("reactions", ui.Box { gap: 6.0 }) { mut v =>
-        for x in all {
-            v.row(x.emoji, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
-                say(mut v, x.emoji, regular(14.0), l.fg)
-                say(mut v, patch.commas(x.count), regular(12.0), l.muted)
-            }
-        }
-    }
-}
-
-priv fn review(a: App, l: Look, repo: patch.RepoId, number: u64, i: u64, id: u64, state: patch.ReviewState, c: patch.Comment, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn review(a: App, l: Look, repo: patch.RepoId, number: u64, i: u64, id: u64, state: patch.ReviewState, c: patch.Comment, quotes: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let white = rgb(0xFFFFFF)
     let gray = if l.dark { rgb(0x212830) } else { rgb(0xE6EAEF) }
     let (sign, ink, fill, words): (Icon, ui.Color, ui.Color, str) = match state {
@@ -220,7 +211,7 @@ priv fn review(a: App, l: Look, repo: patch.RepoId, number: u64, i: u64, id: u64
     }
     if !c.body.is_empty() {
         thread_line(mut v, l, "m$i", 8.0)
-        comment_box(a, l, "e$i", c, "left a comment", mut v)
+        comment_box(a, l, "e$i", c, .Review, quotes, "left a comment", mut v)
     }
     let .Some(answer) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return }
     let .ReviewThreads { threads } = answer else { return }
@@ -228,19 +219,19 @@ priv fn review(a: App, l: Look, repo: patch.RepoId, number: u64, i: u64, id: u64
         let t = threads[k]
         if t.review != id { continue }
         thread_line(mut v, l, "tl$k", 8.0)
-        v.col("t$k", ui.Box { pad: ui.Insets { left: 56.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v => quoted_talk(a, l, k, t, mut v) }
+        v.col("t$k", ui.Box { pad: ui.Insets { left: 56.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v => quoted_talk(a, l, k, t, quotes, mut v) }
     }
 }
 
 /// A conversation on the code, under the lines it is about.
-priv fn quoted_talk(a: App, l: Look, k: u64, t: patch.ReviewThread, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn quoted_talk(a: App, l: Look, k: u64, t: patch.ReviewThread, quotes: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     if !a.talk_open(k, t) {
         v.col("shut", ui.Box { style: frame(mut v, l) }) { mut v => talk_head(l, k, t, false, mut v) }
         return
     }
     let w = a.main_w() - 56.0 - 2.0
     let cols = columns(w - DIFF_GUTTER - 10.0, a.adv)
-    v.col("open", ui.Box { style: frame(mut v, l) }) { mut v =>
+    v.col("open", ui.Box { pad: ui.Insets.all(1.0), style: loose_frame(mut v, l) }) { mut v =>
         talk_head(l, k, t, true, mut v)
         rule(mut v, "r", l.border)
         // GitHub shows the last few lines up to the one that is talked about.
@@ -260,17 +251,19 @@ priv fn quoted_talk(a: App, l: Look, k: u64, t: patch.ReviewThread, mut v: ui.Vi
         }
         for i in 0..t.comments.len() {
             let c = t.comments[i]
-            v.row("h$i", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => who_said(l, c, mut v) }
+            v.row("h$i", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 16.0, right: 8.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                who_said(l, c, mut v)
+                comment_menu(a, l, "t$k/$i", c, .ReviewComment, quotes, mut v)
+            }
             v.col("b$i", ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 16.0, specified: true } }) { mut v =>
-                paper(a, l, mut v, "t$k/$i")
-                if c.reactions.len() > 0 { reactions(l, c.reactions, mut v) }
+                comment_body(a, l, "t$k/$i", c, mut v)
             }
         }
     }
 }
 
 priv fn talk_head(l: Look, k: u64, t: patch.ReviewThread, open: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    v.row("head", ui.Box { h: .Fixed(38.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), hover_bg: .Some(l.hover) }) }) { mut v =>
+    v.row("head", ui.Box { h: .Fixed(38.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), hover_bg: .Some(l.hover), radii: if open { .Some(FRAME_TOP) } else { .None } }) }) { mut v =>
         icon(mut v, if open { .ChevronDown } else { .ChevronRight }, 16.0, l.muted)
         line(mut v, "p", t.path, mono(12.0), l.fg, .Fill)
         if t.is_outdated { outline_pill(mut v, "old", "Outdated", l.warn, l.warn) }

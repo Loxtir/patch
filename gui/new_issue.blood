@@ -5,24 +5,29 @@ namespace patch_gui
 pub struct Draft {
     pub repo: Option<patch.RepoId> = .None
     pub title: str = ""
-    pub body: Pad = Pad {}
+    pub text: Writing = Writing {}
     pub labels: Vec<str> = []
     pub assignees: Vec<str> = []
     /// What is typed in the open list of people or labels.
     pub find: str = ""
-    pub preview: bool = false
-    pub drawn: Drawn = Drawn.None
-    /// The text that `drawn` is of.
-    pub drawn_of: str = ""
     pub sending: bool = false
     /// Why it wasn't created the last time.
     pub error: str = ""
-    /// The errands whose answers it waits for. Others are late, and for an older draft.
+    /// The errand whose answer it waits for. Others are late, and for an older draft.
     pub create_id: u64 = 0
+}
+
+/// Text being written, and how GitHub shows it.
+pub struct Writing {
+    pub body: Pad = Pad {}
+    pub preview: bool = false
+    pub drawn: Drawn = Drawn.None
+    /// The text that `drawn` is of, and the errand that draws it.
+    pub drawn_of: str = ""
     pub draw_id: u64 = 0
 }
 
-/// The description as GitHub draws it.
+/// Something written, as GitHub draws it.
 pub enum Drawn { None, Loading, Ready { doc: patch.Doc }, Failed { why: str } }
 
 /// Something to have GitHub do. Its answer isn't kept for other pages, as a `patch.Query`'s is.
@@ -30,7 +35,13 @@ pub struct Errand { pub id: u64, pub work: Work }
 
 pub enum Work {
     Create { issue: patch.IssueDraft }
-    Draw { repo: patch.RepoId, text: str }
+    Draw { target: PadTarget, repo: patch.RepoId, text: str }
+    Comment { at: Place, subject: str, body: str }
+    /// Closes or reopens a thread, after adding `body` when there is one.
+    Turn { at: Place, subject: str, turn: Turn, reason: patch.CloseReason, body: str }
+    Edit { at: Place, target: patch.CommentTarget, id: str, body: str }
+    Delete { at: Place, target: patch.CommentTarget, id: str }
+    React { at: Place, subject: str, kind: patch.ReactionKind, add: bool }
 }
 
 /// What came of an errand.
@@ -38,7 +49,22 @@ pub struct Report { pub id: u64, pub outcome: Outcome }
 
 pub enum Outcome {
     Created { repo: patch.RepoId, result: Result<u64, patch.ApiError> }
-    Drawn { result: Result<patch.Doc, patch.ApiError> }
+    Drawn { target: PadTarget, result: Result<patch.Doc, patch.ApiError> }
+    Commented { at: Place, result: Result<patch.Comment, patch.ApiError> }
+    /// `posted` is the comment that was added first. Where that failed, nothing else was tried.
+    Turned { at: Place, turn: Turn, posted: Option<patch.Comment>, comment_failed: bool, result: Result<patch.TicketState, patch.ApiError> }
+    Edited { at: Place, id: str, result: Result<patch.Comment, patch.ApiError> }
+    Deleted { at: Place, id: str, result: Result<(), patch.ApiError> }
+    Reacted { at: Place, subject: str, kind: patch.ReactionKind, add: bool, result: Result<Vec<patch.Reaction>, patch.ApiError> }
+}
+
+/// Why it failed, if it did.
+pub fn Outcome.error(o: Outcome) -> Option<patch.ApiError> {
+    match o {
+        .Created { result: .Err(e), .. } | .Drawn { result: .Err(e), .. } | .Commented { result: .Err(e), .. } | .Turned { result: .Err(e), .. }
+            | .Edited { result: .Err(e), .. } | .Deleted { result: .Err(e), .. } | .Reacted { result: .Err(e), .. } => .Some(e.clone())
+        _ => .None
+    }
 }
 
 /// One worker: runs errands until `errands` closes.
@@ -51,7 +77,12 @@ pub fn run_errands(errands: std.sync.Channel<Errand>, out: std.sync.Channel<Repo
 pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub } {
     let outcome: Outcome = match e.work {
         .Create { issue } => .Created { repo: issue.repo.clone(), result: try patch.create_issue(issue) }
-        .Draw { repo, text } => .Drawn { result: try patch.render_markdown(repo, text) }
+        .Draw { target, repo, text } => .Drawn { target, result: try patch.render_markdown(repo, text) }
+        .Comment { at, subject, body } => .Commented { at: at.clone(), result: try patch.add_comment(subject, body) }
+        .Turn { at, subject, turn, reason, body } => run_turn(at, subject, turn, reason, body)
+        .Edit { at, target, id, body } => .Edited { at: at.clone(), id: id.clone(), result: try patch.edit_comment(target, id, body) }
+        .Delete { at, target, id } => .Deleted { at: at.clone(), id: id.clone(), result: try patch.delete_comment(target, id) }
+        .React { at, subject, kind, add } => .Reacted { at: at.clone(), subject: subject.clone(), kind, add, result: try patch.toggle_reaction(subject, kind, add) }
     }
     Report { id: e.id, outcome }
 }
@@ -70,8 +101,8 @@ pub fn App.start_draft(mut a: App) {
     let .NewIssue { repo } = a.page else { return }
     let repo = repo.clone()
     if !(a.draft.repo is .Some(r) && r == repo) { a.draft = Draft { repo: .Some(repo) } }
-    a.draft.body.focused = false
-    a.focus = "Title"
+    a.draft.text.body.focused = false
+    a.focus = .Title
 }
 
 /// Something in the form's main column.
@@ -81,45 +112,19 @@ pub fn App.in_form(a: App, key: str) -> ui.Id {
     if key == "Description" { main_.child("write").child("Description") } else { main_.child(key) }
 }
 
-/// The room for the description.
-pub fn App.sheet(a: App) -> Sheet { Sheet.of(a.main_w() - 2.0, a.adv) }
-
-pub fn App.write(mut a: App, move stroke: Stroke) {
-    let g = a.sheet()
-    match a.draft.body.take(move stroke, g, a.draft.sending) {
-        .None => {}
-        .Copy { text } => a.chores.push(.Copy { text })
-        .Paste => a.chores.push(.Paste)
-    }
-}
-
-priv fn App.run(mut a: App, move work: Work) -> u64 {
+/// Has a worker do something, and says which errand it is.
+pub fn App.run(mut a: App, move work: Work) -> u64 {
     a.errand += 1
     a.running += 1
     a.errands.push(Errand { id: a.errand, work: move work })
     a.errand
 }
 
-/// Turns the description over. GitHub draws it, so only when it changed since the last time.
-pub fn App.preview(mut a: App, on: bool) {
-    a.draft.preview = on
-    if !on { a.focus = "Description"; return }
-    let .Some(repo) = a.draft.repo else { return }
-    let text = a.draft.body.text.clone()
-    let is_done = a.draft.drawn is .Ready { .. } | .Loading
-    if text.trim().is_empty() || is_done && a.draft.drawn_of == text { return }
-    a.draft.drawn = .Loading
-    a.draft.drawn_of = text.clone()
-    let _ = a.laid.remove("preview")
-    let id = a.run(.Draw { repo: repo.clone(), text })
-    a.draft.draw_id = id
-}
-
 pub fn App.create(mut a: App) {
     let .NewIssue { repo } = a.page else { return }
     if !a.draft.is_ready() || a.form_state(repo) != .Open { return }
     let issue = patch.IssueDraft {
-        repo: repo.clone(), title: a.draft.title.trim(), body: a.draft.body.text.clone(), labels: a.draft.labels.clone(), assignees: a.draft.assignees.clone(),
+        repo: repo.clone(), title: a.draft.title.trim(), body: a.draft.text.body.text.clone(), labels: a.draft.labels.clone(), assignees: a.draft.assignees.clone(),
     }
     a.draft.sending = true
     a.draft.error = ""
@@ -133,16 +138,9 @@ pub fn App.report(mut a: App, move r: Report) {
     if a.running > 0 { a.running -= 1 }
     let Report { id, outcome } = move r
     // Also when the answer comes too late to show.
-    if outcome is .Created { result: .Err(e), .. } | .Drawn { result: .Err(e) } { a.store.note_global_error(e, a.now_ms) }
+    if outcome.error() is .Some(e) { a.store.note_global_error(e, a.now_ms) }
     match move outcome {
-        .Drawn { result } => {
-            if id != a.draft.draw_id { return }
-            let _ = a.laid.remove("preview")
-            a.draft.drawn = match move result {
-                .Ok(doc) => .Ready { doc }
-                .Err(e) => .Failed { why: e.message() }
-            }
-        }
+        .Drawn { target, result } => a.show_drawn(target, id, move result)
         .Created { repo, result } => {
             // The issue is there even when nobody waits for it any more.
             if result is .Ok(_) { a.store.drop_issues(repo) }
@@ -161,6 +159,7 @@ pub fn App.report(mut a: App, move r: Report) {
                 }
             }
         }
+        other => a.report_thread(id, move other)
     }
 }
 
@@ -239,38 +238,11 @@ priv fn words(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.field("Title", "Title", d.title, ui.FieldSpec { h: .Fixed(36.0), style: box }) { move text => .Type { field: .Title, text } }
     v.spacer("s", .Fixed(1.0), .Fixed(4.0))
     say(mut v, "Description", bold(14.0), l.fg)
-    let edge = if d.body.focused && !d.preview { l.accent } else { l.border }
-    let st = v.style(ui.Style { border: .Some(edge), border_w: 1.0, radius: 6.0, clip_children: true })
-    v.col("write", ui.Box { style: st }) { mut v =>
-        v.row("tabs", ui.Box { h: .Fixed(40.0), align: .End, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-            side_of(mut v, l, "Write", !d.preview, .Preview { on: false })
-            side_of(mut v, l, "Preview", d.preview, .Preview { on: true })
-        }
-        rule(mut v, "r", l.border)
-        if !d.preview { pad(d.body, a.sheet(), l, "Description", "Description", "Add your description…", mut v); return }
-        v.col("drawn", ui.Box { min_h: PAD_MIN_H, pad: ui.Insets.all(16.0) }) { mut v =>
-            if d.body.text.trim().is_empty() { say(mut v, "Nothing to preview", regular(14.0), l.muted); return }
-            match d.drawn {
-                .Ready { doc } => if doc.is_empty() { say(mut v, "Nothing to preview", regular(14.0), l.muted) } else { paper(a, l, mut v, "preview") }
-                .Failed { why } => banner(mut v, l, "Couldn't load the preview", why)
-                _ => bones(mut v, l, "bones", 4)
-            }
-        }
-    }
-}
-
-/// One side of the description. The one that is shown opens into the box below it.
-priv fn side_of(mut v: ui.View<Do>, l: Look, name: str, on: bool, move act: Do) needs { Pictures, Targets } {
-    let st = v.style(ui.Style {
-        bg: .Some(if on { l.canvas } else { ui.Color.clear() }), hover_bg: .Some(if on { l.canvas } else { l.hover }), border: .Some(if on { l.border } else { ui.Color.clear() }), border_w: 1.0,
-        radii: .Some(ui.CornerRadii.new(6.0, 6.0, 0.0, 0.0)), pad: ui.Insets.xy(16.0, 0.0),
-    })
-    v.row(name, ui.Box { w: .Hug, h: .Fixed(33.0), align: .Center, style: st }) { mut v => say(mut v, name, regular(14.0), if on { l.fg } else { l.muted }) }
-    on_act(mut v, move act)
+    write_box(a, l, .NewIssue, mut v)
 }
 
 /// Something that went wrong, in red.
-priv fn banner(mut v: ui.View<Do>, l: Look, title: str, why: str) needs { Pictures, Targets } {
+pub fn banner(mut v: ui.View<Do>, l: Look, title: str, why: str) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(l.danger_tint), border: .Some(l.danger), border_w: 1.0, radius: 6.0 })
     v.row("banner", ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.all(12.0), style: st }) { mut v =>
         v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, .Alert, 16.0, l.danger) }

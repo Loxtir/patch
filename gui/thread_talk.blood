@@ -1,0 +1,560 @@
+/// Taking part in a thread: adding, editing and deleting comments, closing and reopening, and
+/// reacting. What is here changes the app; `thread_compose.blood` draws it.
+namespace patch_gui
+
+/// The thread something was asked of, and the account that asked: `Store.account_gen`.
+@derive(Eq)
+pub struct Place { pub repo: patch.RepoId, pub number: u64, pub gen: u64 }
+
+/// What can be done about a thread's state.
+@derive(Copy, Eq, Show)
+pub enum Turn { None, CloseIssue, ReopenIssue, ClosePull, ReopenPull }
+
+/// What of a comment is on its way to GitHub.
+@derive(Copy, Eq, Show)
+pub enum Sending { None, Comment, Turn }
+
+/// The comment at the end of a thread. It belongs to one thread, and stays while the person looks
+/// at its other tabs and at other pages, until another thread is opened.
+pub struct Composer {
+    pub repo: Option<patch.RepoId> = .None
+    pub number: u64 = 0
+    pub text: Writing = Writing {}
+    pub reason: patch.CloseReason = patch.CloseReason.Completed
+    pub sending: Sending = Sending.None
+    /// What went wrong the last time, and why.
+    pub error: str = ""
+    pub why: str = ""
+    /// The errand whose answer it waits for. Others are late, and for an older one.
+    pub send_id: u64 = 0
+}
+
+/// The comment that is being edited: the one with this `id`, or none.
+pub struct Edit {
+    pub id: str = ""
+    pub target: patch.CommentTarget = patch.CommentTarget.IssueComment
+    /// What it said before.
+    pub was: str = ""
+    pub text: Writing = Writing {}
+    pub sending: bool = false
+    pub error: str = ""
+    pub send_id: u64 = 0
+}
+
+/// A reaction that is on its way, by the number of its errand. It shows as if it had arrived.
+pub struct Toggle {
+    pub errand: u64
+    pub subject: str
+    pub kind: patch.ReactionKind
+    pub add: bool
+    /// Whether another one on the same comment was out at the same time. Either answer may then
+    /// have been written before the other reaction, so each only counts for its own.
+    pub overlaps: bool
+}
+
+/// Something that went wrong with one comment, shown in it.
+pub struct Trouble { pub id: str = "", pub title: str = "", pub why: str = "" }
+
+/// Whether there is a place to write at the end of a thread, or why not.
+@derive(Copy, Eq, Show)
+pub enum ComposeState { Hidden, Archived, Locked, Open }
+
+/// Where in a thread a comment is.
+@derive(Copy, Eq, Show)
+pub enum Spot { None, Opening, Event { i: u64 }, Inner { k: u64, i: u64 } }
+
+/// The names of a pad in the window, and of its text as it was laid out.
+pub fn PadTarget.label(t: PadTarget) -> str { match t { .NewIssue => "Description", .Reply => "Comment", .Edit => "Edit comment" } }
+pub fn PadTarget.paper(t: PadTarget) -> str { match t { .NewIssue => "preview", .Reply => "reply-preview", .Edit => "edit-preview" } }
+
+/// What a pad writes to.
+pub fn App.writing(a: App, target: PadTarget) -> view Writing {
+    match target { .NewIssue => a.draft.text, .Reply => a.compose.text, .Edit => a.edit.text }
+}
+
+/// The size of a pad.
+pub fn App.sheet(a: App, target: PadTarget = .NewIssue) -> Sheet {
+    match target {
+        .NewIssue => Sheet.of(a.main_w() - 2.0, a.adv)
+        .Reply => Sheet.of(a.reply_w() - 2.0, a.adv, PAD_SHORT_H)
+        .Edit => Sheet.of(a.comment_w() - 2.0, a.adv, PAD_SHORT_H)
+    }
+}
+
+/// After the window changed, every pad wraps and scrolls anew.
+pub fn App.settle_pads(mut a: App) {
+    let (issue, reply, edit) = (a.sheet(.NewIssue), a.sheet(.Reply), a.sheet(.Edit))
+    a.draft.text.body.settle(issue, false)
+    a.compose.text.body.settle(reply, false)
+    a.edit.text.body.settle(edit, false)
+}
+
+/// Where a pad is in the window.
+pub fn App.pad_id(a: App, target: PadTarget) -> ui.Id {
+    let main_ = a.thread_id().child("cols").child("main")
+    let at = match target {
+        .NewIssue => return a.in_form("Description")
+        .Reply => main_.child("compose").child("box")
+        .Edit => match a.spot(a.edit.id) {
+            .None => return ui.Id.none()
+            .Opening => main_.child("row-c0").child("box").child("body").child("edit")
+            .Event { i } => main_.child("row-e$i").child("box").child("body").child("edit")
+            .Inner { k, i } => main_.child("t$k").child("open").child("b$i").child("edit")
+        }
+    }
+    at.child("write").child(target.label())
+}
+
+priv fn App.thread_id(a: App) -> ui.Id { ui.key("root").child("page${a.visit}").child("in").child("thread") }
+
+/// The pad on this page that has the keyboard.
+pub fn App.focused_pad(a: App) -> Option<PadTarget> {
+    let on: Vec<PadTarget> = match a.page { .NewIssue { .. } => [.NewIssue], .Thread { tab: .Talk, .. } => [.Edit, .Reply], _ => [] }
+    for target in on {
+        let text = a.writing(target)
+        if text.body.focused && !text.preview && (target != .Edit || a.spot(a.edit.id) != .None) { return .Some(target) }
+    }
+    .None
+}
+
+pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
+    let g = a.sheet(target)
+    let ask = match target {
+        .NewIssue => a.draft.text.body.take(move stroke, g, a.draft.sending)
+        .Reply => a.compose.text.body.take(move stroke, g, a.compose.sending != .None)
+        // A paste may come after the editor was closed.
+        .Edit => { if a.edit.id.is_empty() { return }; a.edit.text.body.take(move stroke, g, a.edit.sending) }
+    }
+    match move ask {
+        .None => {}
+        .Copy { text } => a.chores.push(.Copy { text })
+        .Paste => a.chores.push(.Paste { target })
+    }
+}
+
+/// Puts another text in a pad's place, and gives back the one that was there.
+priv fn App.swap_writing(mut a: App, target: PadTarget, move w: Writing) -> Writing {
+    match target {
+        .NewIssue => std.mem.replace(mut a.draft.text, move w)
+        .Reply => std.mem.replace(mut a.compose.text, move w)
+        .Edit => std.mem.replace(mut a.edit.text, move w)
+    }
+}
+
+/// Turns a text over. GitHub draws it, so only when it changed since the last time.
+pub fn App.preview(mut a: App, target: PadTarget, on: bool) {
+    if target == .Edit && a.edit.id.is_empty() { return }
+    let repo = if target == .NewIssue { a.draft.repo.clone() } else { a.compose.repo.clone() }
+    let w = a.swap_writing(target, Writing {})
+    w.preview = on
+    if !on { a.focus = .Pad { target } } else if repo is .Some(r) {
+        let is_done = w.drawn is .Ready { .. } | .Loading && w.drawn_of == w.body.text
+        if !w.body.text.trim().is_empty() && !is_done {
+            w.drawn = .Loading
+            w.drawn_of = w.body.text.clone()
+            let _ = a.laid.remove(target.paper())
+            w.draw_id = a.run(.Draw { target, repo: r.clone(), text: w.body.text.clone() })
+        }
+    }
+    let _ = a.swap_writing(target, move w)
+}
+
+/// Shows what GitHub drew, unless it is of an older text.
+pub fn App.show_drawn(mut a: App, target: PadTarget, id: u64, move result: Result<patch.Doc, patch.ApiError>) {
+    let w = a.swap_writing(target, Writing {})
+    if id == w.draw_id {
+        let _ = a.laid.remove(target.paper())
+        w.drawn = match move result {
+            .Ok(doc) => .Ready { doc }
+            .Err(e) => .Failed { why: e.message() }
+        }
+    }
+    let _ = a.swap_writing(target, move w)
+}
+
+/// On a thread: starts over, unless what was written is for this thread.
+pub fn App.start_thread(mut a: App) {
+    a.menu_on = ""
+    a.confirm = false
+    a.trouble = Trouble {}
+    a.compose.text.body.focused = false
+    a.edit.text.body.focused = false
+    let .Thread { repo, number, .. } = a.page else { return }
+    let repo = repo.clone()
+    let number = number
+    if a.compose.repo is .Some(r) && r == repo && a.compose.number == number { return }
+    a.compose = Composer { repo: .Some(repo), number }
+    a.edit = Edit {}
+}
+
+/// The thread on this page.
+priv fn App.here(a: App) -> Option<Place> {
+    if a.page is .Thread { repo, number, .. } { .Some(Place { repo: repo.clone(), number, gen: a.store.account_gen }) } else { .None }
+}
+
+priv fn App.is_at(a: App, at: Place) -> bool { a.page is .Thread { repo, number, .. } && repo == at.repo && number == at.number }
+
+/// Whether an answer is for whoever is signed in now.
+priv fn App.is_ours(a: App, at: Place) -> bool { at.gen == a.store.account_gen }
+
+pub fn App.compose_state(a: App, repo: patch.RepoId, number: u64) -> ComposeState {
+    let .Some(t) = a.store.thread(repo, number) else { return .Hidden }
+    if t.id.is_empty() || !(a.store.look(.Me) is .Some(_)) { return .Hidden }
+    if a.store.repo(repo) is .Some(info) && info.is_archived { return .Archived }
+    if t.locked && !t.can_close && !t.can_reopen && !t.opening.can_edit { .Locked } else { .Open }
+}
+
+pub fn turn_of(t: patch.Thread) -> Turn {
+    let is_pull = t.pull is .Some(_)
+    match t.state {
+        .Open | .Draft => if !t.can_close { .None } else if is_pull { .ClosePull } else { .CloseIssue }
+        .Closed | .NotPlanned => if !t.can_reopen { .None } else if is_pull { .ReopenPull } else { .ReopenIssue }
+        .Merged => .None
+    }
+}
+
+/// Every comment of a thread and where it is: the first, those on the timeline, and those on code.
+priv fn App.each_comment(a: App, repo: patch.RepoId, number: u64, f: (Spot, patch.Comment) -> () from { f }) {
+    let .Some(t) = a.store.thread(repo, number) else { return }
+    f(.Opening, t.opening)
+    a.store.each_event(repo, number) { i, e => if e is .Comment { comment } | .Review { comment, .. } { f(.Event { i }, comment) } }
+    let .Some(answer) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return }
+    if answer is .ReviewThreads { threads } {
+        for k in 0..threads.len() { for i in 0..threads[k].comments.len() { f(.Inner { k, i }, threads[k].comments[i]) } }
+    }
+}
+
+/// Where a comment of this page's thread is.
+pub fn App.spot(a: App, id: str) -> Spot {
+    if id.is_empty() { return .None }
+    let .Some(at) = a.here() else { return .None }
+    let found: Spot = .None
+    a.each_comment(at.repo, at.number) { s, c => if c.id == id { found = s } }
+    found
+}
+
+/// The reactions to a comment as GitHub last told them, if the comment is known.
+priv fn App.reactions_to(a: App, at: Place, id: str) -> Option<Vec<patch.Reaction>> {
+    let found: Option<Vec<patch.Reaction>> = .None
+    a.each_comment(at.repo, at.number) { _, c => if c.id == id { found = .Some(c.reactions.clone()) } }
+    found
+}
+
+/// What the menu of a comment has in it: to quote, to edit and to delete.
+pub fn comment_actions(c: patch.Comment, target: patch.CommentTarget, quotes: bool) -> (bool, bool, bool) {
+    (quotes && !c.raw.is_empty(), c.can_edit && !c.id.is_empty(), c.can_delete && !c.id.is_empty() && target is .IssueComment | .ReviewComment)
+}
+
+pub fn can_react(c: patch.Comment) -> bool { c.can_react && !c.id.is_empty() }
+
+/// The comment a menu belongs to: its id, or without one the place it has on the page.
+pub fn mark_of(c: patch.Comment, key: str) -> str { if c.id.is_empty() { key.clone() } else { c.id.clone() } }
+
+/// Whether the open menu, one of a thread's, is drawn.
+pub fn App.thread_menu_visible(a: App) -> bool {
+    let .Thread { repo, number, tab: .Talk } = a.page else { return false }
+    let .Some(t) = a.store.thread(repo, number) else { return false }
+    let quotes = a.compose_state(repo, number) == .Open
+    if a.menu == .CloseReason { return quotes && a.compose.sending == .None && turn_of(t) == .CloseIssue }
+    let is_pull = t.pull is .Some(_)
+    let menu = a.menu
+    let shows = false
+    a.each_comment(repo, number) { s, c =>
+        let (key, target): (str, patch.CommentTarget) = match s {
+            .None => ("", .Issue)
+            .Opening => ("c0", if is_pull { .Pull } else { .Issue })
+            .Event { i } => ("e$i", .IssueComment)
+            .Inner { k, i } => ("t$k/$i", .ReviewComment)
+        }
+        if mark_of(c, key) == a.menu_on {
+            let (quote, edit, delete) = comment_actions(c, target, quotes)
+            shows = if menu == .React { can_react(c) } else { (quote || edit || delete) && !a.deleting.contains(c.id) }
+            if s is .Inner { k, .. } && a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) && !a.talk_open(k, threads[k]) { shows = false }
+        }
+    }
+    shows
+}
+
+/// Whether what is written can be sent.
+pub fn Composer.is_ready(c: Composer) -> bool { c.sending == .None && !c.text.body.text.trim().is_empty() }
+
+/// A comment on an issue or a pull request can't be empty, and what they start with can.
+pub fn Edit.is_ready(e: Edit) -> bool { !e.sending && !e.id.is_empty() && (e.target is .Issue | .Pull || !e.text.body.text.trim().is_empty()) }
+
+/// The thread's own id, when something can be sent to it.
+priv fn App.subject(a: App, at: Place) -> str {
+    if a.compose.sending != .None || a.compose_state(at.repo, at.number) != .Open { return "" }
+    if a.store.thread(at.repo, at.number) is .Some(t) { t.id.clone() } else { "" }
+}
+
+pub fn App.comment(mut a: App) {
+    let .Some(at) = a.here() else { return }
+    let subject = a.subject(at)
+    if subject.is_empty() || !a.compose.is_ready() { return }
+    a.start_sending(.Comment)
+    let id = a.run(.Comment { at, subject, body: a.compose.text.body.text.clone() })
+    a.compose.send_id = id
+}
+
+pub fn App.turn_thread(mut a: App) {
+    let .Some(at) = a.here() else { return }
+    let subject = a.subject(at)
+    let turn: Turn = if a.store.thread(at.repo, at.number) is .Some(t) { turn_of(t) } else { .None }
+    if subject.is_empty() || turn == .None { return }
+    let body = if a.compose.is_ready() { a.compose.text.body.text.clone() } else { "" }
+    a.start_sending(.Turn)
+    let id = a.run(.Turn { at, subject, turn, reason: a.compose.reason, body })
+    a.compose.send_id = id
+}
+
+priv fn App.start_sending(mut a: App, what: Sending) {
+    a.compose.sending = what
+    a.compose.error = ""
+    a.compose.why = ""
+    a.menu = .None
+}
+
+/// Adds what was written, and only if that worked closes or reopens the thread.
+pub fn run_turn(at: Place, subject: str, turn: Turn, reason: patch.CloseReason, body: str) -> Outcome needs { patch.GitHub } {
+    let posted: Option<patch.Comment> = .None
+    if !body.is_empty() {
+        let added: Result<patch.Comment, patch.ApiError> = try patch.add_comment(subject, body)
+        match move added {
+            .Ok(c) => posted = .Some(move c)
+            .Err(e) => return .Turned { at: at.clone(), turn, posted: .None, comment_failed: true, result: .Err(e) }
+        }
+    }
+    let result: Result<patch.TicketState, patch.ApiError> = match turn {
+        .CloseIssue => try patch.close_issue(subject, reason)
+        .ReopenIssue => try patch.reopen_issue(subject)
+        .ClosePull => try patch.close_pull(subject)
+        .ReopenPull => try patch.reopen_pull(subject)
+        .None => .Err(.Refused { why: "There is nothing to change." })
+    }
+    .Turned { at: at.clone(), turn, posted: move posted, comment_failed: false, result: move result }
+}
+
+/// Puts a quote under what is written, and goes on writing after it.
+pub fn App.quote(mut a: App, raw: str) {
+    a.menu = .None
+    let quote = patch.quote_markdown(raw)
+    let .Some(at) = a.here() else { return }
+    if quote.is_empty() || a.subject(at).is_empty() { return }
+    let text = if a.compose.text.body.text.is_empty() || a.compose.text.body.text.ends_with("\n") { quote } else { "\n$quote" }
+    a.compose.text.preview = false
+    a.write(.Reply, .Climb { down: true, by: .All, extend: false })
+    a.write(.Reply, .Insert { text })
+    a.focus = .Pad { target: .Reply }
+    a.chores.push(.Reveal { id: a.thread_id().child("cols").child("main").child("compose") })
+}
+
+/// Opens a comment for editing, in place of another one that was. One that is open stays as it is.
+pub fn App.edit_comment(mut a: App, target: patch.CommentTarget, id: str, raw: str) {
+    a.menu = .None
+    if id.is_empty() || a.here() is .None { return }
+    if a.edit.id != id {
+        let text = pad_clean(raw)
+        let end = text.len()
+        let _ = a.laid.remove(PadTarget.Edit.paper())
+        a.edit = Edit { id: id.clone(), target, was: text.clone(), text: Writing { body: Pad { text, anchor: end, caret: end } } }
+        let g = a.sheet(.Edit)
+        a.edit.text.body.settle(g, true)
+    }
+    if !a.edit.text.preview { a.focus = .Pad { target: .Edit } }
+}
+
+pub fn App.save_edit(mut a: App) {
+    let .Some(at) = a.here() else { return }
+    if !a.edit.is_ready() { return }
+    if a.edit.text.body.text == a.edit.was { a.edit = Edit {}; return }
+    a.edit.sending = true
+    a.edit.error = ""
+    let id = a.run(.Edit { at, target: a.edit.target, id: a.edit.id.clone(), body: a.edit.text.body.text.clone() })
+    a.edit.send_id = id
+}
+
+/// Deletes a comment, once its menu has asked.
+pub fn App.delete_comment(mut a: App, target: patch.CommentTarget, id: str) {
+    let asked = a.confirm && a.menu == .Comment && a.menu_on == id
+    a.menu = .None
+    a.confirm = false
+    let .Some(at) = a.here() else { return }
+    if !asked || id.is_empty() || !(target is .IssueComment | .ReviewComment) || a.deleting.contains(id) { return }
+    a.forget_trouble(id)
+    if a.edit.id == id { a.edit = Edit {} }
+    a.deleting.push(id.clone())
+    let _ = a.run(.Delete { at, target, id: id.clone() })
+}
+
+priv fn App.forget_trouble(mut a: App, id: str) { if a.trouble.id == id { a.trouble = Trouble {} } }
+
+/// Adds a reaction, or takes it back. While one is on its way, another click on it does nothing.
+pub fn App.react(mut a: App, id: str, kind: patch.ReactionKind) {
+    a.menu = .None
+    let .Some(at) = a.here() else { return }
+    let .Some(now) = a.reactions_to(at, id) else { return }
+    if id.is_empty() { return }
+    for t in a.toggles { if t.subject == id && t.kind == kind { return } }
+    let add = true
+    for r in now { if r.kind == .Some(kind) && r.viewer_reacted { add = false } }
+    let overlaps = false
+    for t in mut a.toggles { if t.subject == id { t.overlaps = true; overlaps = true } }
+    a.forget_trouble(id)
+    let errand = a.run(.React { at, subject: id.clone(), kind, add })
+    a.toggles.push(Toggle { errand, subject: id.clone(), kind, add, overlaps })
+}
+
+/// Reactions with `r` in the place of the one of its kind, in GitHub's order.
+priv fn with_reaction(all: Vec<patch.Reaction>, kind: patch.ReactionKind, r: Option<patch.Reaction>) -> Vec<patch.Reaction> {
+    let out: Vec<patch.Reaction> = []
+    for k in patch.ReactionKind.all() {
+        if k == kind { if r is .Some(x) && x.count > 0 { out.push(x.clone()) }; continue }
+        for x in all { if x.kind == .Some(k) { out.push(x.clone()) } }
+    }
+    for x in all { if x.kind is .None { out.push(x.clone()) } }
+    out
+}
+
+priv fn reaction_of(all: Vec<patch.Reaction>, kind: patch.ReactionKind) -> Option<patch.Reaction> {
+    for x in all { if x.kind == .Some(kind) { return .Some(x.clone()) } }
+    .None
+}
+
+/// The reactions to a comment as they will be once GitHub has answered for those on their way.
+pub fn App.shown_reactions(a: App, c: patch.Comment) -> Vec<patch.Reaction> {
+    let out = c.reactions.clone()
+    if c.id.is_empty() { return out }
+    for t in a.toggles {
+        if t.subject != c.id { continue }
+        let r = reaction_of(out, t.kind) ?? patch.Reaction { emoji: t.kind.emoji(), count: 0, kind: .Some(t.kind), viewer_reacted: false }
+        if r.viewer_reacted == t.add { continue }
+        r.viewer_reacted = t.add
+        r.count = if t.add { r.count + 1 } else if r.count > 0 { r.count - 1 } else { 0 }
+        out = with_reaction(out, t.kind, .Some(r))
+    }
+    out
+}
+
+/// Files a new comment, unless an answer that came in between has it already.
+priv fn App.file_comment(mut a: App, at: Place, move c: patch.Comment) {
+    let is_known = false
+    a.each_comment(at.repo, at.number) { _, x => if !c.id.is_empty() && x.id == c.id { is_known = true } }
+    if !is_known { let _ = a.store.apply_comment_add(at.repo, at.number, move c) }
+}
+
+/// Has a thread asked for again, and laid out again if it is the one on this page.
+priv fn App.renew(mut a: App, at: Place, state_changed: bool) {
+    a.store.invalidate_thread(at.repo, at.number, state_changed)
+    if a.is_at(at) { a.laid.clear() }
+    a.ask()
+}
+
+/// After something failed. GitHub may have done it all the same, so the thread is looked at again
+/// where it is on this page: elsewhere that would only throw away what is known of it.
+priv fn App.doubt(mut a: App, at: Place, state_changed: bool) {
+    if a.is_at(at) && a.is_ours(at) { a.store.invalidate_thread(at.repo, at.number, state_changed); a.ask() }
+}
+
+/// The text was sent. Its pad keeps the keyboard, and the thread its composer.
+priv fn App.clear_reply(mut a: App) {
+    let focused = a.compose.text.body.focused && !a.compose.text.preview
+    a.compose.text = Writing { body: Pad { focused } }
+    let _ = a.laid.remove(PadTarget.Reply.paper())
+}
+
+/// Takes what came of an errand for a thread. The thread it is about learns of it whatever page is
+/// shown, and only what still waits for this very errand changes on the page.
+pub fn App.report_thread(mut a: App, id: u64, move outcome: Outcome) {
+    match move outcome {
+        .Commented { at, result } => {
+            let is_mine = id == a.compose.send_id
+            if is_mine { a.compose.sending = .None }
+            match move result {
+                .Ok(c) => {
+                    if a.is_ours(at) { a.file_comment(at, move c) }
+                    if is_mine { a.clear_reply() }
+                    a.renew(at, false)
+                }
+                .Err(e) => {
+                    if is_mine { a.compose.error = "Couldn't add your comment"; a.compose.why = e.message() }
+                    a.doubt(at, false)
+                }
+            }
+        }
+        .Turned { at, turn, posted, comment_failed, result } => {
+            let is_mine = id == a.compose.send_id
+            let is_posted = posted is .Some(_)
+            if is_mine { a.compose.sending = .None }
+            if move posted is .Some(c) {
+                if a.is_ours(at) { a.file_comment(at, move c) }
+                // It is there now, also when closing failed, so that trying again doesn't add it twice.
+                if is_mine { a.clear_reply() }
+            }
+            match move result {
+                .Ok(state) => {
+                    if a.is_ours(at) { let _ = a.store.apply_thread_state(at.repo, at.number, state) }
+                    if is_mine { a.compose.reason = .Completed }
+                    a.renew(at, true)
+                }
+                .Err(e) => {
+                    if is_mine {
+                        let verb = if turn is .CloseIssue | .ClosePull { "close" } else { "reopen" }
+                        let what = if turn is .CloseIssue | .ReopenIssue { "issue" } else { "pull request" }
+                        a.compose.error = if comment_failed { "Couldn't add your comment" } else if is_posted { "Your comment was added, but Patch couldn't $verb the $what" } else { "Couldn't $verb the $what" }
+                        a.compose.why = e.message()
+                    }
+                    if is_posted { a.renew(at, true) } else { a.doubt(at, true) }
+                }
+            }
+        }
+        .Edited { at, id: comment, result } => {
+            let is_mine = id == a.edit.send_id
+            match move result {
+                .Ok(c) => {
+                    let patch.Comment { raw, body, .. } = move c
+                    if a.is_ours(at) { let _ = a.store.apply_comment_edit(at.repo, at.number, comment, raw, move body) }
+                    if is_mine { a.edit = Edit {} }
+                    a.renew(at, false)
+                }
+                .Err(e) => {
+                    if is_mine { a.edit.sending = false; a.edit.error = e.message() }
+                    else if a.is_at(at) { a.trouble = Trouble { id: comment, title: "Couldn't update the comment", why: e.message() } }
+                    a.doubt(at, false)
+                }
+            }
+        }
+        .Deleted { at, id: comment, result } => {
+            a.deleting.retain { x => x != comment }
+            match move result {
+                .Ok(_) => {
+                    if a.is_ours(at) { let _ = a.store.apply_comment_delete(at.repo, at.number, comment) }
+                    a.renew(at, false)
+                }
+                .Err(e) => {
+                    if a.is_at(at) { a.trouble = Trouble { id: comment, title: "Couldn't delete the comment", why: e.message() } }
+                    a.doubt(at, false)
+                }
+            }
+        }
+        .Reacted { at, subject, kind, add, result } => {
+            let overlaps = false
+            for t in a.toggles { if t.errand == id { overlaps = t.overlaps } }
+            a.toggles.retain { t => t.errand != id }
+            match move result {
+                .Ok(list) => {
+                    if a.is_ours(at) {
+                        let next = if overlaps && a.reactions_to(at, subject) is .Some(now) { with_reaction(now, kind, reaction_of(list, kind)) } else { list }
+                        let _ = a.store.apply_reaction(at.repo, at.number, subject, move next)
+                    }
+                    a.store.invalidate_thread(at.repo, at.number, false)
+                    a.ask()
+                }
+                .Err(e) => {
+                    if a.is_at(at) { a.trouble = Trouble { id: subject, title: if add { "Couldn't add your reaction" } else { "Couldn't remove your reaction" }, why: e.message() } }
+                    a.doubt(at, false)
+                }
+            }
+        }
+        .Created { .. } | .Drawn { .. } => {}
+    }
+}

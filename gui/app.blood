@@ -48,10 +48,10 @@ pub enum Do {
     CheckUpdate
     /// Open the version that was just installed, in place of this one.
     Restart
-    /// Write in a new issue's description.
-    Write { stroke: Stroke }
-    /// Show a new issue's description as GitHub will.
-    Preview { on: bool }
+    /// Write in one of the pads.
+    Write { target: PadTarget, stroke: Stroke }
+    /// Show what is written in a pad as GitHub will.
+    Preview { target: PadTarget, on: bool }
     /// Put a label on a new issue, or take it off.
     Label { name: str }
     /// The same with someone to assign.
@@ -59,16 +59,35 @@ pub enum Do {
     Create
     /// Leave a new issue and forget what was written.
     Discard
+    /// Open a menu of one comment, which `mark` says.
+    PopOn { menu: Menu, mark: str }
+    /// Add the comment that is written at the end of a thread.
+    Comment
+    /// Close or reopen the thread, after adding what is written.
+    TurnThread
+    /// Choose what an issue is closed as.
+    PickReason { reason: patch.CloseReason }
+    /// Quote a comment in the one that is being written.
+    Quote { raw: str }
+    /// Edit a comment in its place.
+    EditComment { target: patch.CommentTarget, id: str, raw: str }
+    SaveEdit
+    CancelEdit
+    /// The first click on Delete, which only asks.
+    AskDelete
+    DeleteComment { target: patch.CommentTarget, id: str }
+    /// Add a reaction to a comment, or take it back.
+    React { id: str, kind: patch.ReactionKind }
 }
 
 @derive(Copy, Eq)
-pub enum Menu { None, Refs, Clone, State, App, Theme, Assignees, Labels }
+pub enum Menu { None, Refs, Clone, State, App, Theme, Assignees, Labels, CloseReason, Comment, React }
 
 @derive(Copy, Eq)
 pub enum Field { GoTo, Ref, File, Search, Title, Pick }
 
 /// Something only the main loop can do.
-pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, CheckUpdate, Restart, Paste }
+pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, CheckUpdate, Restart, Paste { target: PadTarget } }
 
 /// Where each line of a long text starts, in rows, when lines wrap at `cols` columns. One more
 /// entry than there are lines: the last is the total.
@@ -149,9 +168,22 @@ pub struct App {
     /// How many errands are out, and the number of the last one.
     pub running: u64
     pub errand: u64
-    /// The part of a new issue that gets the keyboard next, or nothing.
-    pub focus: str
+    /// What gets the keyboard next.
+    pub focus: Focus
+    /// The comment being written, and the one being edited, in the thread that was opened last.
+    pub compose: Composer
+    pub edit: Edit
+    /// The comment whose menu is open, and whether that asks if it should be deleted.
+    pub menu_on: str
+    pub confirm: bool
+    /// The reactions and the deleted comments that GitHub hasn't answered for yet.
+    pub toggles: Vec<Toggle>
+    pub deleting: Vec<str>
+    pub trouble: Trouble
 }
+
+@derive(Copy, Eq)
+pub enum Focus { None, Title, Pad { target: PadTarget } }
 
 /// Long texts are drawn this far beyond the window, and again after this much scrolling.
 pub const STRIDE: f32 = 600.0
@@ -175,10 +207,12 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, adv: 7.2, chores: [], visit: 0, copied: "",
-        draft: Draft {}, errands: [], running: 0, errand: 0, focus: "",
+        draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
+        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], trouble: Trouble {},
     }
     if disk_entries.len() > 0 { a.store.seed_disk(disk_entries, now_ms, wall_now_ms) }
     a.start_draft()
+    a.start_thread()
     a.ask()
     a
 }
@@ -233,6 +267,7 @@ pub fn App.menu_visible(a: App) -> bool {
             }
         }
         .Assignees | .Labels => !a.is_signed_out() && !a.draft.sending && a.page is .NewIssue { repo } && a.store.issue_meta(repo) is .Some(meta) && meta.can_triage
+        .CloseReason | .Comment | .React => !a.is_signed_out() && a.thread_menu_visible()
     }
 }
 
@@ -285,6 +320,7 @@ pub fn App.arrive(mut a: App) {
     a.laid.clear()
     a.rows.clear()
     a.start_draft()
+    a.start_thread()
     a.store.clear_prefetch_queue()
     a.store.sweep(a.now_ms)
     a.ask()
@@ -293,7 +329,15 @@ pub fn App.arrive(mut a: App) {
 /// Does something, and gives the keyboard to what it asks for.
 pub fn App.step(mut a: App, move act: Do, mut c: ui.Cmds<Do>) {
     a.act(move act)
-    if !a.focus.is_empty() { c.focus(a.in_form(std.mem.take(mut a.focus))) }
+    match std.mem.replace(mut a.focus, .None) {
+        .None => {}
+        .Title => c.focus(a.in_form("Title"))
+        .Pad { target } => {
+            // The window doesn't tell a pad that it only draws after this.
+            a.write(target, .Focus { on: true })
+            c.focus(a.pad_id(target))
+        }
+    }
 }
 
 pub fn App.act(mut a: App, move act: Do) {
@@ -327,15 +371,17 @@ pub fn App.act(mut a: App, move act: Do) {
         .Pop { menu } => {
             if a.draft.sending && menu is .Assignees | .Labels { return }
             a.menu = if a.menu == menu { .None } else { menu }
+            a.confirm = false
             a.ref_words = ""
             a.draft.find = ""
             a.ask()
         }
-        .Shut => { a.menu = .None; a.go_words = ""; a.file_words = ""; a.ask() }
+        .Shut => { a.menu = .None; a.confirm = false; a.go_words = ""; a.file_words = ""; a.ask() }
         .Dismiss => {
             // What is typed under "Go to file" is all that keeps its results open.
             if !a.menu_visible() { a.file_words = "" }
             a.menu = .None
+            a.confirm = false
             a.ref_words = ""
             a.draft.find = ""
             a.ask()
@@ -381,7 +427,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .Copy { text } => { a.copied = text.clone(); a.chores.push(.Copy { text }) }
         .Split { on } => { a.split = on; a.rows.clear() }
         .Raw { on } => a.raw = on
-        .Sized { w, h } => { a.w = w; a.h = h; a.draft.body.settle(a.sheet(), false) }
+        .Sized { w, h } => { a.w = w; a.h = h; a.settle_pads() }
         .Window { w, h, focused } => a.window_changed(w, h, focused)
         .Tick => {}
         .Poll => { for q in move a.page.live() { a.store.poll(move q, a.now_ms) } }
@@ -394,12 +440,27 @@ pub fn App.act(mut a: App, move act: Do) {
             a.restart_failed = false
             a.chores.push(.Restart)
         }
-        .Write { stroke } => a.write(move stroke)
-        .Preview { on } => a.preview(on)
+        .Write { target, stroke } => a.write(target, move stroke)
+        .Preview { target, on } => a.preview(target, on)
         .Label { name } => if !a.draft.sending { toggle(mut a.draft.labels, name) }
         .Assign { login } => if !a.draft.sending { toggle(mut a.draft.assignees, login) }
         .Create => a.create()
         .Discard => if !a.draft.sending { a.discard() }
+        .PopOn { menu, mark } => {
+            a.menu = if a.menu == menu && a.menu_on == mark { .None } else { menu }
+            a.menu_on = mark
+            a.confirm = false
+        }
+        .Comment => a.comment()
+        .TurnThread => a.turn_thread()
+        .PickReason { reason } => { a.compose.reason = reason; a.menu = .None }
+        .Quote { raw } => a.quote(raw)
+        .EditComment { target, id, raw } => a.edit_comment(target, id, raw)
+        .SaveEdit => a.save_edit()
+        .CancelEdit => if !a.edit.sending { a.edit = Edit {} }
+        .AskDelete => a.confirm = true
+        .DeleteComment { target, id } => a.delete_comment(target, id)
+        .React { id, kind } => a.react(id, kind)
     }
 }
 
@@ -458,7 +519,7 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
     if w != a.w || h != a.h {
         a.w = w
         a.h = h
-        a.draft.body.settle(a.sheet(), false)
+        a.settle_pads()
     }
     let was = a.window_focused
     a.window_focused = focused

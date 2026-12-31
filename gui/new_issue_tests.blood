@@ -152,7 +152,7 @@ fn Desk.says(d: Desk, words: str) -> bool {
     false
 }
 
-fn Desk.body(d: Desk) -> str { d.a.draft.body.text.clone() }
+fn Desk.body(d: Desk) -> str { d.a.draft.text.body.text.clone() }
 
 /// Has a stand-in for GitHub do the errands that are waiting.
 fn Desk.answer(mut d: Desk, said: Result<str, patch.ApiError>) {
@@ -233,7 +233,7 @@ test "it takes a title to create an issue" {
 test "the description is written on several lines, with a keyboard" {
     let d = open_form(1280.0)
     d.click("main", ["write", "Description"])
-    assert d.a.draft.body.focused && d.sh.cursor == .Text
+    assert d.a.draft.text.body.focused && d.sh.cursor == .Text
     d.type_in("one two\nthree")
     assert d.body() == "one two\nthree"
     d.key(.Backspace, ui.Mods {})
@@ -280,7 +280,7 @@ test "selecting, cutting, copying and pasting" {
     d.click("main", ["write", "Description"])
     d.type_in("one\ntwo")
     d.key(letter('a'), CMD)
-    assert d.a.draft.body.selected() == "one\ntwo"
+    assert d.a.draft.text.body.selected() == "one\ntwo"
     d.key(letter('c'), CMD)
     let chores = std.mem.take(mut d.a.chores)
     assert chores.len() == 1 && chores[0] is .Copy { text } && text == "one\ntwo"
@@ -289,8 +289,8 @@ test "selecting, cutting, copying and pasting" {
     // The main loop reads the clipboard and hands over what is on it.
     d.key(letter('v'), CMD)
     let chores = std.mem.take(mut d.a.chores)
-    assert chores.len() == 1 && chores[0] is .Paste
-    d.a.write(.Insert { text: "a\r\nb\rc\x07\td" })
+    assert chores.len() == 1 && chores[0] is .Paste { target: .NewIssue }
+    d.a.write(.NewIssue, .Insert { text: "a\r\nb\rc\x07\td" })
     d.show()
     assert d.body() == "a\nb\nc\td"
     d.key(.Up, SHIFT)
@@ -311,24 +311,24 @@ test "the pointer puts the caret, and selects letters, words and lines" {
     let y2 = y1 + patch_gui.PAD_LEAD
     d.t += 1_000_000_000
     d.press(box.x + patch_gui.PAD_X + 2.1 * adv, y1, .Left)
-    assert d.a.draft.body.caret == 2 && d.a.draft.body.selected() == ""
+    assert d.a.draft.text.body.caret == 2 && d.a.draft.text.body.selected() == ""
     d.press(box.x + patch_gui.PAD_X + 2.1 * adv, y1, .Left)
-    assert d.a.draft.body.selected() == "alpha"
+    assert d.a.draft.text.body.selected() == "alpha"
     d.press(box.x + patch_gui.PAD_X + 2.1 * adv, y1, .Left)
-    assert d.a.draft.body.selected() == "alpha beta\n"
+    assert d.a.draft.text.body.selected() == "alpha beta\n"
     d.t += 1_000_000_000
     d.put(.Down { x: box.x + patch_gui.PAD_X + 6.0 * adv, y: y1 }, .Left)
     d.put(.Move { x: box.x + patch_gui.PAD_X + 3.0 * adv, y: y2 }, .Left)
-    assert d.a.draft.body.selected() == "beta\ngam"
+    assert d.a.draft.text.body.selected() == "beta\ngam"
     d.put(.Up { x: box.x + patch_gui.PAD_X + 3.0 * adv, y: y2 }, .Left)
     d.put(.Move { x: box.x + patch_gui.PAD_X + 0.0 * adv, y: y1 }, .Left)
-    assert d.a.draft.body.selected() == "beta\ngam"
+    assert d.a.draft.text.body.selected() == "beta\ngam"
     d.type_in("X")
     assert d.body() == "alpha Xma"
     // Under the text is its end.
     d.t += 1_000_000_000
     d.press(box.x + patch_gui.PAD_X + 1.0 * adv, box.y + box.h - 5.0, .Left)
-    assert d.a.draft.body.caret == 1
+    assert d.a.draft.text.body.caret == 1
 }
 
 test "an input method composes in the description before it writes" {
@@ -337,9 +337,9 @@ test "an input method composes in the description before it writes" {
     d.type_in("ab")
     d.key(.Left, ui.Mods {})
     d.put(.Preedit { text: "にほ", cursor_start: 6, cursor_end: 6 }, .Left)
-    assert d.body() == "ab" && d.a.draft.body.shown() == "aにほb"
+    assert d.body() == "ab" && d.a.draft.text.body.shown() == "aにほb"
     d.put(.Commit { text: "日本", composed: true }, .Left)
-    assert d.body() == "a日本b" && d.a.draft.body.composing == ""
+    assert d.body() == "a日本b" && d.a.draft.text.body.composing == ""
     d.key(.Backspace, ui.Mods {})
     assert d.body() == "a日b"
 }
@@ -360,23 +360,23 @@ test "lines wrap between words" {
 test "a long description scrolls with its caret, and then the page does" {
     let d = open_form(1280.0)
     d.click("main", ["write", "Description"])
-    d.a.write(.Insert { text: "line\n".repeat(100) })
+    d.a.write(.NewIssue, .Insert { text: "line\n".repeat(100) })
     d.show()
     let .Some(box) = d.find("main", ["write", "Description"]) else { assert false; return }
     assert box.h == patch_gui.PAD_MAX_H
-    let end = d.a.draft.body.top
+    let end = d.a.draft.text.body.top
     assert end == 101.0 * patch_gui.PAD_LEAD + patch_gui.PAD_Y * 2.0 - box.h
     let (x, y) = middle(box)
     d.put(.Wheel { x, y, dy: -100.0, dx: 0.0 }, .Left)
-    assert d.a.draft.body.top == end - 100.0
+    assert d.a.draft.text.body.top == end - 100.0
     d.key(.Home, CMD)
-    assert d.a.draft.body.top == 0.0 && d.a.draft.body.caret == 0
+    assert d.a.draft.text.body.top == 0.0 && d.a.draft.text.body.caret == 0
     d.put(.Wheel { x, y, dy: -100.0, dx: 0.0 }, .Left)
-    assert d.a.draft.body.top == 0.0
+    assert d.a.draft.text.body.top == 0.0
     d.key(.PageDown, ui.Mods {})
-    assert d.a.draft.body.caret == 23 * 5
+    assert d.a.draft.text.body.caret == 23 * 5
     d.key(.End, CMD)
-    assert d.a.draft.body.top == end
+    assert d.a.draft.text.body.top == end
 }
 
 test "the preview is GitHub's, and asked for once" {
@@ -388,9 +388,9 @@ test "the preview is GitHub's, and asked for once" {
     d.type_in("**hi**")
     assert d.body() == "**hi**"
     d.click("main", ["write", "tabs", "Preview"])
-    assert d.a.running == 1 && d.a.draft.drawn is .Loading && d.find("main", ["write", "drawn", "bones"]) is .Some(_)
+    assert d.a.running == 1 && d.a.draft.text.drawn is .Loading && d.find("main", ["write", "drawn", "bones"]) is .Some(_)
     d.answer(.Ok("<p><strong>hi</strong></p>"))
-    assert d.a.running == 0 && d.a.draft.drawn is .Ready { doc } && doc.blocks.len() == 1
+    assert d.a.running == 0 && d.a.draft.text.drawn is .Ready { doc } && doc.blocks.len() == 1
     // Nothing changed, so nothing is asked.
     d.click("main", ["write", "tabs", "Write"])
     d.click("main", ["write", "tabs", "Preview"])
@@ -409,16 +409,16 @@ test "the preview is GitHub's, and asked for once" {
 
 test "a preview that comes late is not shown" {
     let d = open_form(1280.0)
-    d.a.write(.Insert { text: "one" })
-    d.a.act(.Preview { on: true })
+    d.a.write(.NewIssue, .Insert { text: "one" })
+    d.a.act(.Preview { target: .NewIssue, on: true })
     let late = std.mem.take(mut d.a.errands)
-    d.a.act(.Preview { on: false })
-    d.a.write(.Insert { text: " two" })
-    d.a.act(.Preview { on: true })
+    d.a.act(.Preview { target: .NewIssue, on: false })
+    d.a.write(.NewIssue, .Insert { text: " two" })
+    d.a.act(.Preview { target: .NewIssue, on: true })
     for e in late { provide { Saying(.Ok("<p>one</p>")) } { d.a.report(e.run()) } }
-    assert d.a.draft.drawn is .Loading && d.a.running == 1
+    assert d.a.draft.text.drawn is .Loading && d.a.running == 1
     d.answer(.Ok("<p>one two</p>"))
-    assert d.a.draft.drawn is .Ready { .. } && d.a.running == 0
+    assert d.a.draft.text.drawn is .Ready { .. } && d.a.running == 0
 }
 
 test "labels and assignees are ticked in their lists" {
@@ -561,49 +561,49 @@ test "an issue that is created after the person left doesn't bring them back" {
 test "editing during a drag cancels the drag safely on multibyte text" {
     let d = open_form(640.0)
     let g = patch_gui.Sheet.of(320.0, 7.2)
-    let _ = d.a.draft.body.take(.Insert { text: "café 🎉" }, g, false)
-    let _ = d.a.draft.body.take(.Press { x: 200.0, y: 12.0, clicks: 1, extend: false }, g, false)
-    assert d.a.draft.body.dragging
-    let _ = d.a.draft.body.take(.Edit { key: .Delete { unit: .Grapheme, right: false } }, g, false)
-    assert !d.a.draft.body.dragging && d.body() == "café "
+    let _ = d.a.draft.text.body.take(.Insert { text: "café 🎉" }, g, false)
+    let _ = d.a.draft.text.body.take(.Press { x: 200.0, y: 12.0, clicks: 1, extend: false }, g, false)
+    assert d.a.draft.text.body.dragging
+    let _ = d.a.draft.text.body.take(.Edit { key: .Delete { unit: .Grapheme, right: false } }, g, false)
+    assert !d.a.draft.text.body.dragging && d.body() == "café "
     // A late move after editing must not resurrect stale byte offsets.
-    let _ = d.a.draft.body.take(.Drag { x: 0.0, y: 12.0 }, g, false)
-    assert d.a.draft.body.anchor == d.body().len() && d.a.draft.body.caret == d.body().len()
-    let _ = d.a.draft.body.take(.Insert { text: "!" }, g, false)
+    let _ = d.a.draft.text.body.take(.Drag { x: 0.0, y: 12.0 }, g, false)
+    assert d.a.draft.text.body.anchor == d.body().len() && d.a.draft.text.body.caret == d.body().len()
+    let _ = d.a.draft.text.body.take(.Insert { text: "!" }, g, false)
     assert d.body() == "café !"
 }
 
 test "cancelling IME over a selection keeps the selection intact, and committing is one undo" {
     let d = open_form(640.0)
     let g = patch_gui.Sheet.of(320.0, 7.2)
-    let _ = d.a.draft.body.take(.Insert { text: "hello world" }, g, false)
-    let _ = d.a.draft.body.take(.Edit { key: .SelectAll }, g, false)
-    let _ = d.a.draft.body.take(.Compose { text: "か", caret: 3 }, g, false)
-    assert d.a.draft.body.shown() == "か" && d.body() == "hello world"
+    let _ = d.a.draft.text.body.take(.Insert { text: "hello world" }, g, false)
+    let _ = d.a.draft.text.body.take(.Edit { key: .SelectAll }, g, false)
+    let _ = d.a.draft.text.body.take(.Compose { text: "か", caret: 3 }, g, false)
+    assert d.a.draft.text.body.shown() == "か" && d.body() == "hello world"
     // Cancel composition -> original text and selection survive.
-    let _ = d.a.draft.body.take(.Compose { text: "", caret: 0 }, g, false)
-    assert d.a.draft.body.shown() == "hello world" && d.a.draft.body.selected() == "hello world"
+    let _ = d.a.draft.text.body.take(.Compose { text: "", caret: 0 }, g, false)
+    assert d.a.draft.text.body.shown() == "hello world" && d.a.draft.text.body.selected() == "hello world"
     // Focus loss while composing also preserves the selection.
-    let _ = d.a.draft.body.take(.Compose { text: "か", caret: 3 }, g, false)
-    let _ = d.a.draft.body.take(.Focus { on: false }, g, false)
-    assert d.body() == "hello world" && d.a.draft.body.selected() == "hello world"
+    let _ = d.a.draft.text.body.take(.Compose { text: "か", caret: 3 }, g, false)
+    let _ = d.a.draft.text.body.take(.Focus { on: false }, g, false)
+    assert d.body() == "hello world" && d.a.draft.text.body.selected() == "hello world"
     // Committing replaces the selection as one undoable step.
-    let _ = d.a.draft.body.take(.Compose { text: "か", caret: 3 }, g, false)
-    let _ = d.a.draft.body.take(.Insert { text: "漢" }, g, false)
-    assert d.body() == "漢" && d.a.draft.body.composing.is_empty()
-    let _ = d.a.draft.body.take(.Edit { key: .Undo }, g, false)
-    assert d.body() == "hello world" && d.a.draft.body.selected() == "hello world"
+    let _ = d.a.draft.text.body.take(.Compose { text: "か", caret: 3 }, g, false)
+    let _ = d.a.draft.text.body.take(.Insert { text: "漢" }, g, false)
+    assert d.body() == "漢" && d.a.draft.text.body.composing.is_empty()
+    let _ = d.a.draft.text.body.take(.Edit { key: .Undo }, g, false)
+    assert d.body() == "hello world" && d.a.draft.text.body.selected() == "hello world"
 }
 
 test "resizing wider clamps a scrolled editor into range" {
     let d = open_form(640.0)
-    d.a.act(.Write { stroke: .Insert { text: "word ".repeat(400) } })
-    let narrow_top = d.a.draft.body.top
+    d.a.act(.Write { target: .NewIssue, stroke: .Insert { text: "word ".repeat(400) } })
+    let narrow_top = d.a.draft.text.body.top
     assert narrow_top > 0.0
     d.a.act(.Sized { w: 1280.0, h: 860.0 })
     let wide = d.a.sheet()
-    let rows = patch_gui.pad_rows(d.a.draft.body.shown(), wide.cols).len()
-    assert d.a.draft.body.top <= wide.most(rows) && d.a.draft.body.top < narrow_top
+    let rows = patch_gui.pad_rows(d.a.draft.text.body.shown(), wide.cols).len()
+    assert d.a.draft.text.body.top <= wide.most(rows) && d.a.draft.text.body.top < narrow_top
 }
 
 test "submission waits until repository eligibility is known" {
@@ -637,12 +637,12 @@ test "the zoom keys work while the description is written, and write nothing" {
     let d = open_form(1280.0)
     let .Some(r) = d.w.rect_of(d.a.in_form("Description")) else { assert false; return }
     d.press(r.x + 20.0, r.y + 20.0, .Left)
-    assert d.a.draft.body.focused
+    assert d.a.draft.text.body.focused
     d.key(letter('='), ui.Mods { cmd: true })
     d.key(letter('='), ui.Mods { cmd: true, shift: true })
     assert d.a.scale.pct == 125
     d.key(letter('-'), ui.Mods { cmd: true })
     assert d.a.scale.pct == 110
     d.key(letter('0'), ui.Mods { cmd: true })
-    assert d.a.scale.pct == 100 && d.a.draft.body.focused && d.a.draft.body.shown().is_empty()
+    assert d.a.scale.pct == 100 && d.a.draft.text.body.focused && d.a.draft.text.body.shown().is_empty()
 }

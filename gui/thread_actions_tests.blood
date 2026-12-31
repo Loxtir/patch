@@ -1,0 +1,851 @@
+/// Commenting, closing, editing, deleting, quoting and reacting, with a pointer and a keyboard.
+namespace patch_gui.thread_actions_tests
+
+const NOW: i64 = 1_800_000_000
+const CMD: ui.Mods = ui.Mods { cmd: true }
+const BOX: str = "main/compose/box"
+
+layer NoPictures: patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
+
+/// GitHub: does what it is asked, writes that down, and refuses whatever has `not` in it.
+layer Hub(sent: std.sync.Channel<str>, not: str): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let .Post { body, .. } = r else { fail .NotFound }
+        let _ = sent.try_send(body.clone())
+        if !not.is_empty() && body.contains(not) { fail .Refused { why: "No $not today." } }
+        std.bytes.of_str(said(body))
+    }
+}
+
+fn said(body: str) -> str {
+    let node = "{\"id\":\"IC_new\",\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-01-02T03:04:05Z\",\"body\":\"New **words**\",\"bodyHTML\":\"<p>New <strong>words</strong></p>\",\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":true}"
+    if body.contains("addComment(") { return "{\"data\":{\"addComment\":{\"commentEdge\":{\"node\":$node}}}}" }
+    for x in [("closeIssue", "issue", if body.contains("NOT_PLANNED") { "\"state\":\"CLOSED\",\"stateReason\":\"NOT_PLANNED\"" } else { "\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\"" }), ("reopenIssue", "issue", "\"state\":\"OPEN\",\"stateReason\":\"REOPENED\""), ("closePullRequest", "pullRequest", "\"state\":\"CLOSED\",\"isDraft\":false"), ("reopenPullRequest", "pullRequest", "\"state\":\"OPEN\",\"isDraft\":false")] {
+        if body.contains("${x.0}(") { return "{\"data\":{\"${x.0}\":{\"${x.1}\":{${x.2}}}}}" }
+    }
+    for x in [("updateIssueComment", "issueComment"), ("updatePullRequestReviewComment", "pullRequestReviewComment"), ("updatePullRequestReview", "pullRequestReview"), ("updateIssue", "issue"), ("updatePullRequest", "pullRequest")] {
+        if body.contains("${x.0}(") { return "{\"data\":{\"${x.0}\":{\"${x.1}\":$node}}}" }
+    }
+    for x in ["deleteIssueComment", "deletePullRequestReviewComment"] { if body.contains("$x(") { return "{\"data\":{\"$x\":{\"clientMutationId\":null}}}" } }
+    // Somebody else reacted with a rocket in the meantime.
+    if body.contains("addReaction(") { return "{\"data\":{\"addReaction\":{\"subject\":{\"reactionGroups\":[${group("THUMBS_UP", 3, true)},${group("ROCKET", 1, false)}]}}}}" }
+    if body.contains("removeReaction(") { return "{\"data\":{\"removeReaction\":{\"subject\":{\"reactionGroups\":[${group("THUMBS_UP", 2, false)}]}}}}" }
+    // A preview.
+    "<p>drawn</p>"
+}
+
+fn group(name: str, n: u64, mine: bool) -> str { "{\"content\":\"$name\",\"viewerHasReacted\":$mine,\"reactors\":{\"totalCount\":$n}}" }
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+fn person(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+fn reaction(kind: patch.ReactionKind, count: u64, viewer_reacted: bool) -> patch.Reaction { patch.Reaction { emoji: kind.emoji(), count, kind: .Some(kind), viewer_reacted } }
+
+fn comment(id: str, raw: str) -> patch.Comment {
+    patch.Comment {
+        by: person("hubot"), role: "Collaborator", at: NOW - 120, body: patch.Doc.from_html("<p>$raw</p>"), reactions: [], id: id.clone(), raw: raw.clone(),
+        can_edit: true, can_delete: true, can_react: true, is_mine: true,
+    }
+}
+
+/// An issue with two comments: one of the person's own, with reactions, and someone else's.
+fn issue() -> patch.Thread {
+    let theirs = comment("IC_2", "second")
+    theirs.can_edit = false
+    theirs.can_delete = false
+    let mine = comment("IC_1", "first\nline")
+    mine.reactions = [reaction(.ThumbsUp, 2, false), reaction(.Heart, 1, true)]
+    patch.Thread {
+        number: 7, title: "It breaks", state: .Open, labels: [], assignees: [], milestone: "", milestone_done: 0, participants: [person("mona")], participant_count: 1, comments: 2,
+        opening: comment("I_7", "opening"), linked: [], events: [.Comment { comment: mine }, .Comment { comment: theirs }], more: "", pull: .None, id: "I_7", can_close: true,
+    }
+}
+
+/// A pull request with a review, which has a comment on the code.
+fn pull(state: patch.TicketState) -> patch.Thread {
+    let t = issue()
+    t.state = state
+    t.id = "PR_7"
+    t.opening.id = "PR_7"
+    t.events = [.Review { id: 5, state: .Commented, comment: comment("PRR_1", "looks off") }]
+    t.can_close = state is .Open | .Draft
+    t.can_reopen = state == .Closed
+    t.pull = .Some(patch.Pull { head: "twice", base: "main", head_owner: "a", additions: 1, deletions: 1, files: 1, commits: 1, check: .Passed, merged_by: "mona", merged_at: NOW - 60, decision: "", mergeable: "MERGEABLE", reviewers: [] })
+    t
+}
+
+fn closed(state: patch.TicketState) -> patch.Thread {
+    let t = issue()
+    t.state = state
+    t.can_close = false
+    t.can_reopen = true
+    t
+}
+
+/// The whole app in a window that isn't there. Its GitHub always has `t` as every thread.
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, t: patch.Thread, archived: bool, time: u64 }
+
+fn page(number: u64, tab: patch.ThreadTab = .Talk) -> patch.Page { .Thread { repo: repo(), number, tab } }
+
+fn Desk.answer(d: Desk, q: patch.Query) -> Option<patch.Answer> {
+    .Some(match q {
+        .Me => .Me { me: person("mona") }
+        .Repo { .. } => .Repo { info: patch.RepoInfo { id: repo(), is_archived: d.archived, ..patch_gui.press_tests.about() } }
+        .Thread { number, .. } => .Thread { thread: patch.Thread { number, ..d.t.clone() } }
+        .ReviewThreads { .. } => {
+            let rows = patch.read_patch("@@ -1,2 +1,2 @@\n-let count = 1\n+let count = 2", "one.rs")
+            .ReviewThreads { threads: [patch.ReviewThread { review: 5, path: "one.rs", line: 1, is_old: false, is_resolved: false, is_outdated: false, hunk: rows, comments: [comment("RC_1", "why two"), comment("RC_2", "because")] }] }
+        }
+        .PullChecks { .. } => .Checks { checks: [] }
+        _ => return .None
+    })
+}
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
+fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
+
+fn open(t: patch.Thread, w: f32 = 1280.0, archived: bool = false) -> Desk {
+    let a = patch_gui.App.new(page(7), true, NOW)
+    a.w = w
+    a.h = 2400.0
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, w, 2400.0), sh: ui.FakeShell {}, t: t.clone(), archived, time: 1 }
+    d.w.prefer(.Instant)
+    d.load()
+    d
+}
+
+fn Desk.load(mut d: Desk) {
+    for _ in 0..4 { for q in d.a.store.take_jobs() { if d.answer(q) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } } }
+    d.show()
+}
+
+fn Desk.show(mut d: Desk) {
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+}
+
+fn Desk.put(mut d: Desk, ev: ui.Input) {
+    d.time += 1_000_000
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button: .Left, time_ns: d.time })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(d.a, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut d.w)
+                ui.dispatch_enqueue(mut d.w, step(mut d.a, move msg, move sink))
+                pump = drv.after_on(mut d.w)
+            }
+        }
+    }
+    d.show()
+}
+
+fn Desk.key(mut d: Desk, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { d.put(.Key { key, mods }) }
+fn Desk.type_in(mut d: Desk, words: str) { d.put(.Commit { text: words.clone() }) }
+
+fn Desk.press(mut d: Desk, x: f32, y: f32) {
+    d.time += 1_000_000_000
+    d.put(.Move { x, y })
+    d.put(.Down { x, y })
+    d.put(.Up { x, y })
+}
+
+/// The id at a path. `main` is the main column of the thread that is shown.
+fn Desk.id(d: Desk, path: str) -> ui.Id {
+    let id = ui.key("root")
+    for n in path.split("/") { id = if n == "main" { id.child("page${d.a.visit}").child("in").child("thread").child("cols").child("main") } else { id.child(n) } }
+    id
+}
+
+fn Desk.find(d: Desk, path: str) -> Option<ui.Rect> { d.w.rect_of(d.id(path)) }
+
+fn Desk.box(d: Desk, path: str) -> ui.Rect needs { std.r#test.Asserts } {
+    let at = d.find(path)
+    assert at is .Some(_)
+    at ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+fn Desk.click(mut d: Desk, path: str) needs { std.r#test.Asserts } {
+    let r = d.box(path)
+    d.press(r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+/// Something in the first row of a comment's reactions.
+fn Desk.pill(d: Desk, box: str, key: str) -> Option<ui.Rect> { d.w.rect_of(d.id("$box/body/reactions").child("r0").child(key)) }
+fn Desk.click_pill(mut d: Desk, box: str, key: str) needs { std.r#test.Asserts } {
+    let at = d.pill(box, key)
+    assert at is .Some(_)
+    if at is .Some(r) { d.press(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+}
+fn Desk.picker(d: Desk, box: str) -> ui.Id { d.id("$box/body/reactions").child("r0").child("add") }
+fn Desk.open_picker(mut d: Desk, box: str) needs { std.r#test.Asserts } {
+    let at = d.w.rect_of(d.picker(box).child("open"))
+    assert at is .Some(_)
+    if at is .Some(r) { d.press(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+}
+fn Desk.pick(mut d: Desk, box: str, kind: patch.ReactionKind) needs { std.r#test.Asserts } {
+    d.open_picker(box)
+    let at = d.w.rect_of(d.picker(box).child("picker").child(kind.api()))
+    assert at is .Some(_)
+    if at is .Some(r) { d.press(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+}
+
+fn Desk.says(d: Desk, words: str) -> bool {
+    for i in 0..d.w.slab.v.decl.len() {
+        let at = d.w.slab.v.decl.text_at[i].to_u64()
+        let n = d.w.slab.v.decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(d.w.slab.v.decl.bytes.slice(at, at + n)) == words { return true }
+    }
+    false
+}
+
+/// Has GitHub do some errands, and gives back what it was sent.
+fn Desk.serve(mut d: Desk, move errands: Vec<patch_gui.Errand>, not: str = "") -> Vec<str> {
+    let sent = std.sync.Channel.new<str>(16)
+    let done: Vec<patch_gui.Report> = []
+    for e in errands { provide { Hub(sent, not) } { done.push(e.run()) } }
+    for r in move done { d.a.report(move r) }
+    d.show()
+    std.sync.Channel.into_vec(move sent)
+}
+
+fn Desk.hub(mut d: Desk, not: str = "") -> Vec<str> { d.serve(std.mem.take(mut d.a.errands), not) }
+
+fn sent(body: str, path: str) -> str { patch.text(std.json.Value.parse(body) catch { _ => std.json.Value.Null }, path) }
+
+fn Desk.thread(d: Desk, number: u64 = 7) -> patch.Thread {
+    if d.a.store.thread(repo(), number) is .Some(t) { return t.to_owned() }
+    patch.Thread { id: "gone", ..issue() }
+}
+/// The comment at a place on the timeline.
+fn Desk.event(d: Desk, i: u64) -> patch.Comment { if d.thread().events[i] is .Comment { comment } | .Review { comment, .. } { comment.clone() } else { comment("", "") } }
+fn Desk.reply(d: Desk) -> str { d.a.compose.text.body.text.clone() }
+
+/// Whether the thread is asked for again.
+fn Desk.asks(mut d: Desk) -> bool {
+    let key = patch.Query.Thread { repo: repo(), number: 7 }.key()
+    let found = false
+    for q in d.a.store.take_jobs() { if q.key() == key { found = true } }
+    found
+}
+
+test "a comment is written, looked at and sent" {
+    let d = open(issue())
+    assert !d.says("Reply on GitHub") && d.says("Add a comment…") == false
+    d.click("$BOX/end/acts/Comment")
+    assert d.a.errands.len() == 0
+    d.click("$BOX/write/Comment")
+    assert d.a.focused_pad() == .Some(.Reply)
+    d.type_in("  ")
+    d.click("$BOX/end/acts/Comment")
+    d.key(.Enter, CMD)
+    assert d.a.errands.len() == 0
+    d.click("$BOX/write/Comment")
+    d.type_in("Hi **you**")
+    d.click("$BOX/write/tabs/Preview")
+    assert d.a.compose.text.preview && d.a.errands.len() == 1 && d.find("$BOX/write/Comment") is .None
+    let _ = d.hub()
+    assert d.a.compose.text.drawn is .Ready { .. } && d.a.draft.text.drawn is .None
+    // Back to writing gives it the keyboard.
+    d.click("$BOX/write/tabs/Write")
+    d.type_in("!")
+    assert d.reply() == "  Hi **you**!"
+    d.click("$BOX/end/acts/Comment")
+    assert d.a.compose.sending == .Comment && d.says("Commenting…") && d.a.errands.len() == 1
+    // Once is enough, and what is on its way stays as it is.
+    d.click("$BOX/end/acts/Comment")
+    d.click("$BOX/end/acts/turn/go")
+    d.click("$BOX/write/Comment")
+    d.type_in("zzz")
+    assert d.a.errands.len() == 1 && d.reply() == "  Hi **you**!"
+    let sent_ = d.hub()
+    assert sent_.len() == 1 && sent(sent_[0], "variables.subjectId") == "I_7" && sent(sent_[0], "variables.body") == "  Hi **you**!"
+    assert d.reply() == "" && d.a.compose.sending == .None && d.a.running == 0
+    assert d.thread().events.len() == 3 && d.event(2).id == "IC_new" && d.thread().comments == 3 && d.asks()
+}
+
+test "a comment that can't be added stays to be sent again" {
+    let d = open(issue())
+    d.a.write(.Reply, .Insert { text: "words" })
+    d.show()
+    d.click("$BOX/end/acts/Comment")
+    let _ = d.hub("addComment")
+    assert d.says("Couldn't add your comment") && d.says("No addComment today.") && d.reply() == "words" && d.thread().events.len() == 2
+    d.click("$BOX/end/acts/Comment")
+    assert !d.says("Couldn't add your comment")
+    let _ = d.hub()
+    assert d.reply() == "" && d.thread().events.len() == 3
+}
+
+test "a comment that already came with an answer isn't there twice" {
+    let d = open(issue())
+    d.a.write(.Reply, .Insert { text: "words" })
+    d.a.act(.Comment)
+    d.t.events.push(.Comment { comment: comment("IC_new", "words") })
+    d.a.act(.Refresh)
+    d.load()
+    assert d.thread().events.len() == 3
+    let _ = d.hub()
+    assert d.thread().events.len() == 3
+}
+
+test "an issue closes as completed or as not planned" {
+    let d = open(issue())
+    assert d.says("Close issue") && d.a.compose.reason == .Completed
+    d.click("$BOX/end/acts/turn/go")
+    assert d.says("Closing…") && d.a.errands.len() == 1
+    let all = d.hub()
+    assert all.len() == 1 && sent(all[0], "variables.reason") == "COMPLETED" && d.thread().state == .Closed && d.says("Reopen issue") && d.asks()
+
+    let d = open(issue())
+    let still = d.box("$BOX/end/acts/turn")
+    let page_ = d.box("main")
+    d.click("$BOX/end/acts/turn/why")
+    assert d.a.menu == .CloseReason && d.a.is_floating() && d.says("Done, closed, fixed, resolved") && d.says("Won't fix, can't repro, duplicate, stale")
+    // It opens upwards, and nothing moves.
+    let menu = d.box("$BOX/end/above/reasons")
+    let last = d.box("$BOX/end/above/reasons/not-planned")
+    assert menu.h > 100.0 && last.y + last.h <= menu.y + menu.h && menu.y + menu.h <= still.y && d.box("$BOX/end/acts/turn") == still && d.box("main") == page_
+    d.press(5.0, 1500.0)
+    assert d.a.menu == .None && !d.a.is_floating() && d.a.errands.len() == 0
+    d.click("$BOX/end/acts/turn/why")
+    d.key(.Escape)
+    assert d.a.menu == .None
+    d.click("$BOX/end/acts/turn/why")
+    d.click("$BOX/end/above/reasons/not-planned")
+    // Choosing doesn't close it yet.
+    assert d.a.menu == .None && d.a.errands.len() == 0 && d.says("Close as not planned")
+    d.click("$BOX/end/acts/turn/go")
+    let all = d.hub()
+    assert sent(all[0], "variables.reason") == "NOT_PLANNED" && d.thread().state == .NotPlanned && d.a.compose.reason == .Completed
+}
+
+test "closing with a comment adds the comment first" {
+    let d = open(issue())
+    d.a.write(.Reply, .Insert { text: "Done." })
+    d.show()
+    assert d.says("Close with comment") && !d.says("Close issue")
+    d.click("$BOX/end/acts/turn/go")
+    // Without the comment, nothing closes.
+    let all = d.hub("addComment")
+    assert all.len() == 1 && all[0].contains("addComment(") && d.thread().state == .Open && d.reply() == "Done." && d.says("Couldn't add your comment")
+    // With the comment there and the issue still open, trying again only closes.
+    d.click("$BOX/end/acts/turn/go")
+    let all = d.hub("closeIssue")
+    assert all.len() == 2 && d.thread().state == .Open && d.thread().events.len() == 3 && d.reply() == "" && d.says("Your comment was added, but Patch couldn't close the issue")
+    d.click("$BOX/end/acts/turn/go")
+    let all = d.hub()
+    assert all.len() == 1 && all[0].contains("closeIssue(") && d.thread().state == .Closed && d.thread().events.len() == 3 && d.a.compose.error == ""
+    d.a.write(.Reply, .Insert { text: "Not done." })
+    d.show()
+    assert d.says("Reopen with comment")
+    d.click("$BOX/end/acts/turn/go")
+    let all = d.hub()
+    assert all.len() == 2 && all[0].contains("addComment(") && all[1].contains("reopenIssue(") && d.thread().state == .Open
+}
+
+test "issues and pull requests offer what can be done with them" {
+    for x in [
+        (issue(), "Close issue", "closeIssue"), (closed(.Closed), "Reopen issue", "reopenIssue"), (closed(.NotPlanned), "Reopen issue", "reopenIssue"),
+        (pull(.Open), "Close pull request", "closePullRequest"), (pull(.Draft), "Close pull request", "closePullRequest"), (pull(.Closed), "Reopen pull request", "reopenPullRequest"),
+    ] {
+        let d = open(x.0)
+        assert d.says(x.1) && d.find("$BOX/end/acts/turn/why") is .Some(_) == (x.2 == "closeIssue")
+        d.click("$BOX/end/acts/turn/go")
+        let all = d.hub()
+        assert all.len() == 1 && all[0].contains("${x.2}(")
+        assert d.thread().state == (if x.2.starts_with("close") { .Closed } else { .Open })
+    }
+    // A merged one is done, whatever GitHub says about closing it.
+    let t = pull(.Merged)
+    t.can_close = true
+    t.can_reopen = true
+    let d = open(t)
+    assert d.find("$BOX/end/acts/turn") is .None && d.find("$BOX/end/acts/Comment") is .Some(_)
+    d.a.act(.TurnThread)
+    assert d.a.errands.len() == 0
+    // And so for someone who may not.
+    let t = issue()
+    t.can_close = false
+    assert open(t).find("$BOX/end/acts/turn") is .None
+}
+
+test "where nobody can write, it says so" {
+    let t = issue()
+    t.locked = true
+    assert open(t).find(BOX) is .Some(_)
+    t.can_close = false
+    t.opening.can_edit = false
+    let d = open(t)
+    assert d.find(BOX) is .None && d.find("main/closed") is .Some(_)
+    d.a.act(.Quote { raw: "x" })
+    d.a.act(.TurnThread)
+    assert d.reply() == "" && d.a.errands.len() == 0
+    let d = open(issue(), 1280.0, true)
+    assert d.find(BOX) is .None && d.find("main/closed") is .Some(_)
+    let t = issue()
+    t.id = ""
+    let d = open(t)
+    assert d.find(BOX) is .None && d.find("main/closed") is .None
+}
+
+test "what is written stays with its thread, and only with that one" {
+    let d = open(pull(.Open))
+    d.a.write(.Reply, .Insert { text: "words" })
+    d.a.act(.EditComment { target: .Review, id: "PRR_1", raw: "looks off" })
+    d.a.write(.Edit, .Insert { text: "!" })
+    for tab in [patch.ThreadTab.Commits, .Checks, .Files, .Talk] { d.a.act(.Go { page: page(7, tab) }); d.load() }
+    assert d.reply() == "words" && d.a.edit.text.body.text == "looks off!" && d.find("main/row-e0/box/body/edit") is .Some(_)
+    d.a.act(.Go { page: page(8) })
+    d.load()
+    assert d.reply() == "" && d.a.edit.id == "" && d.a.compose.number == 8
+}
+
+test "answers that come late change their own thread and nothing else" {
+    let d = open(issue())
+    d.a.write(.Reply, .Insert { text: "for seven" })
+    d.a.act(.TurnThread)
+    d.a.act(.React { id: "IC_1", kind: .ThumbsUp })
+    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "first" })
+    d.a.write(.Edit, .Insert { text: "!" })
+    d.a.act(.SaveEdit)
+    let late = std.mem.take(mut d.a.errands)
+    assert late.len() == 3
+    d.a.act(.Go { page: page(8) })
+    d.load()
+    d.a.write(.Reply, .Insert { text: "for eight" })
+    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "other" })
+    d.a.act(.Comment)
+    let _ = d.serve(move late)
+    assert d.a.compose.sending == .Comment && d.reply() == "for eight" && d.a.compose.error == "" && d.a.edit.id == "IC_1" && d.a.edit.text.body.text == "other"
+    assert d.thread(8).state == .Open && d.thread(8).events.len() == 2
+    // The other is no longer what was known of it, so it is asked for when it is opened.
+    assert d.thread(7).id == "gone"
+    // Also when they fail, and a limit still stops the prefetching.
+    d.a.act(.Go { page: page(7) })
+    d.load()
+    d.a.act(.React { id: "IC_1", kind: .Eyes })
+    let late = std.mem.take(mut d.a.errands)
+    d.a.act(.Go { page: page(9) })
+    d.load()
+    let at = patch_gui.Place { repo: repo(), number: 7, gen: d.a.store.account_gen }
+    for e in late { if e.work is .React { .. } { d.a.report(patch_gui.Report { id: e.id, outcome: .Reacted { at: at.clone(), subject: "IC_1", kind: .Eyes, add: true, result: .Err(.RateLimited) } }) } }
+    assert d.a.trouble.id == "" && d.a.store.is_prefetch_paused(d.a.now_ms) && d.a.toggles.len() == 0
+}
+
+test "a limit stops prefetching whatever ran into it" {
+    let at = patch_gui.Place { repo: repo(), number: 7, gen: 0 }
+    let all: Vec<patch_gui.Outcome> = [
+        .Commented { at: at.clone(), result: .Err(.RateLimited) }, .Turned { at: at.clone(), turn: .CloseIssue, posted: .None, comment_failed: false, result: .Err(.RateLimited) },
+        .Edited { at: at.clone(), id: "x", result: .Err(.RateLimited) }, .Deleted { at: at.clone(), id: "x", result: .Err(.RateLimited) },
+        .Reacted { at: at.clone(), subject: "x", kind: .Eyes, add: true, result: .Err(.RateLimited) }, .Drawn { target: .Reply, result: .Err(.RateLimited) },
+    ]
+    for o in move all {
+        let d = open(issue())
+        assert !d.a.store.is_prefetch_paused(d.a.now_ms)
+        d.a.report(patch_gui.Report { id: 99, outcome: move o })
+        assert d.a.store.is_prefetch_paused(d.a.now_ms)
+    }
+}
+
+test "an answer for another account leaves this one's threads alone" {
+    let d = open(issue())
+    d.a.act(.React { id: "IC_1", kind: .ThumbsUp })
+    let late = std.mem.take(mut d.a.errands)
+    d.a.store.reset_for_account_switch(.Some(.Me { me: person("other") }), d.a.now_ms)
+    d.a.ask()
+    d.load_new()
+    let _ = d.serve(move late)
+    assert d.event(0).reactions == [reaction(.ThumbsUp, 2, false), reaction(.Heart, 1, true)] && d.a.toggles.len() == 0
+}
+
+fn Desk.load_new(mut d: Desk) {
+    let gen = d.a.store.account_gen
+    for _ in 0..4 { for q in d.a.store.take_jobs() { if d.answer(q) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x), gen }) } } }
+    d.show()
+}
+
+test "a comment's menu has what can be done with it" {
+    // Quote, edit and delete, for each place a comment can be in.
+    for x in [("row-c0/box/head", [true, true, false]), ("row-e0/box/head", [true, true, true]), ("row-e1/box/head", [true, false, false])] {
+        let d = open(issue())
+        let menu = "main/${x.0}/more/menu"
+        let still = d.box("main/compose")
+        d.click("main/${x.0}/more/open")
+        assert d.a.menu == .Comment && d.a.is_floating() && d.box("main/compose") == still
+        let names = ["quote", "edit", "delete"]
+        let whole = d.box(menu)
+        for i in 0..3 {
+            assert (d.find("$menu/${names[i]}") is .Some(_)) == x.1[i]
+            // The menu goes around all of it.
+            if x.1[i] { let one = d.box("$menu/${names[i]}"); assert one.h == 32.0 && one.y >= whole.y && one.y + one.h <= whole.y + whole.h }
+        }
+        d.press(5.0, 1500.0)
+        assert d.a.menu == .None && d.find(menu) is .None && !d.a.is_floating()
+        d.click("main/${x.0}/more/open")
+        d.key(.Escape)
+        assert d.a.menu == .None && d.find(menu) is .None
+    }
+    let d = open(pull(.Open))
+    for x in [("row-c0/box/head", false), ("row-e0/box/head", false), ("t0/open/h0", true), ("t0/open/h1", true)] {
+        d.click("main/${x.0}/more/open")
+        assert d.find("main/${x.0}/more/menu/edit") is .Some(_) && (d.find("main/${x.0}/more/menu/delete") is .Some(_)) == x.1
+        d.key(.Escape)
+    }
+    // With nothing to do there is no button.
+    let t = issue()
+    t.opening = patch.Comment { raw: "", can_edit: false, ..t.opening.clone() }
+    assert open(t).find("main/row-c0/box/head/more") is .None
+}
+
+test "a quote goes under what is written, and writing goes on" {
+    let d = open(issue())
+    d.a.write(.Reply, .Insert { text: "Before" })
+    d.a.act(.Preview { target: .Reply, on: true })
+    d.show()
+    d.click("main/row-e0/box/head/more/open")
+    d.click("main/row-e0/box/head/more/menu/quote")
+    assert d.a.menu == .None && !d.a.compose.text.preview && d.reply() == "Before\n> first\n> line\n\n"
+    assert d.a.focused_pad() == .Some(.Reply)
+    d.type_in("After")
+    assert d.reply() == "Before\n> first\n> line\n\nAfter"
+    // The page goes there too.
+    let there = false
+    for c in d.a.chores { if c is .Reveal { id } && id == d.id("main/compose") { there = true } }
+    assert there
+    // The pad lets go of the keyboard when another takes it.
+    d.click("main/row-e1/box/head/more/open")
+    d.key(.Escape)
+    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "x" })
+    d.show()
+    d.click("main/row-e0/box/body/edit/write/Edit comment")
+    assert d.a.focused_pad() == .Some(.Edit) && !d.a.compose.text.body.focused
+    d.click("$BOX/write/Comment")
+    assert d.a.focused_pad() == .Some(.Reply) && !d.a.edit.text.body.focused
+    // One step takes it back.
+    d.key(.Char { ch: 'z' }, CMD)
+    d.key(.Char { ch: 'z' }, CMD)
+    assert d.reply() == "Before"
+    let d = open(pull(.Open))
+    d.click("main/t0/open/h1/more/open")
+    d.click("main/t0/open/h1/more/menu/quote")
+    assert d.reply() == "> because\n\n"
+}
+
+test "a comment is edited in its place" {
+    let d = open(issue())
+    let head = "main/row-e0/box/head/more"
+    let edit = "main/row-e0/box/body/edit"
+    d.click("$head/open")
+    d.click("$head/menu/edit")
+    assert d.a.focused_pad() == .Some(.Edit) && d.a.edit.text.body.text == "first\nline"
+    d.type_in("!")
+    assert d.a.edit.text.body.text == "first\nline!" && d.reply() == ""
+    // Asking to edit it again keeps what was written.
+    d.click("$head/open")
+    d.click("$head/menu/edit")
+    assert d.a.edit.text.body.text == "first\nline!"
+    d.click("$edit/write/tabs/Preview")
+    assert d.a.errands.len() == 1 && d.a.errands[0].work is .Draw { target: .Edit, .. }
+    let _ = d.hub()
+    assert d.a.edit.text.drawn is .Ready { .. } && d.a.compose.text.drawn is .None
+    d.click("$edit/write/tabs/Write")
+    assert d.a.focused_pad() == .Some(.Edit)
+    d.click("$edit/end/Update")
+    assert d.says("Updating…") && d.a.errands.len() == 1
+    d.click("$edit/end/Update")
+    d.click("$edit/end/Cancel")
+    d.type_in("zzz")
+    assert d.a.errands.len() == 1 && d.a.edit.text.body.text == "first\nline!"
+    let _ = d.hub("updateIssueComment")
+    assert d.says("Couldn't update the comment") && d.a.edit.text.body.text == "first\nline!" && d.event(0).raw == "first\nline"
+    d.a.laid.insert("e0", patch_gui.Laid { w: 1.0, h: 1.0, marks: [], has_images: false })
+    d.click("$edit/write/Edit comment")
+    d.key(.Enter, CMD)
+    let all = d.hub()
+    assert all.len() == 1 && sent(all[0], "variables.id") == "IC_1" && sent(all[0], "variables.body") == "first\nline!"
+    assert d.a.edit.id == "" && d.find(edit) is .None && d.event(0).raw == "New **words**" && d.a.laid.get_view("e0") is .None && d.asks()
+}
+
+test "editing is cancelled, moved to another comment, and needs words" {
+    let d = open(issue())
+    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "first" })
+    d.show()
+    d.click("main/row-e0/box/body/edit/end/Cancel")
+    assert d.a.edit.id == "" && d.find("main/row-e0/box/body/edit") is .None
+    // Unchanged, there is nothing to send.
+    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "first" })
+    d.a.act(.SaveEdit)
+    assert d.a.edit.id == "" && d.a.errands.len() == 0
+    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "first" })
+    d.a.act(.EditComment { target: .Issue, id: "I_7", raw: "opening" })
+    d.show()
+    assert d.find("main/row-e0/box/body/edit") is .None && d.find("main/row-c0/box/body/edit") is .Some(_)
+    // An issue can start with nothing.
+    d.a.write(.Edit, .Edit { key: .SelectAll })
+    d.a.write(.Edit, .Edit { key: .Delete { unit: .Grapheme, right: false } })
+    d.a.act(.SaveEdit)
+    let all = d.hub()
+    assert all.len() == 1 && all[0].contains("updateIssue(") && d.thread().opening.raw == "New **words**"
+    // A comment can't.
+    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "" })
+    d.a.act(.SaveEdit)
+    assert d.a.errands.len() == 0
+}
+
+test "each kind of comment is updated as what it is" {
+    for x in [("PR_7", patch.CommentTarget.Pull, "updatePullRequest(", "row-c0/box/body"), ("PRR_1", .Review, "updatePullRequestReview(", "row-e0/box/body"), ("RC_2", .ReviewComment, "updatePullRequestReviewComment(", "t0/open/b1")] {
+        let d = open(pull(.Open))
+        let head = x.3.replace("/body", "/head").replace("/b1", "/h1")
+        d.click("main/$head/more/open")
+        d.click("main/$head/more/menu/edit")
+        assert d.a.edit.target == x.1 && d.a.edit.id == x.0 && d.find("main/${x.3}/edit") is .Some(_)
+        assert d.a.focused_pad() == .Some(.Edit) && d.w.rect_of(d.a.pad_id(.Edit)) is .Some(_)
+        d.type_in("!")
+        d.key(.Enter, CMD)
+        let all = d.hub()
+        assert all.len() == 1 && all[0].contains(x.2)
+    }
+}
+
+test "deleting a comment takes two clicks in different places" {
+    let d = open(issue())
+    let menu = "main/row-e0/box/head/more/menu"
+    d.click("main/row-e0/box/head/more/open")
+    d.a.act(.DeleteComment { target: .IssueComment, id: "IC_1" })
+    assert d.a.errands.len() == 0
+    d.click("main/row-e0/box/head/more/open")
+    let at = d.box("$menu/delete")
+    d.press(at.x + 20.0, at.y + 10.0)
+    assert d.a.errands.len() == 0 && d.says("Delete comment?")
+    // A second click in the same place does nothing.
+    d.press(at.x + 20.0, at.y + 10.0)
+    assert d.a.errands.len() == 0 && d.says("Delete comment?")
+    d.click("$menu/sure/Cancel")
+    assert d.a.menu == .None && d.a.errands.len() == 0
+    // It asks anew each time.
+    d.click("main/row-e0/box/head/more/open")
+    assert d.find("$menu/delete") is .Some(_)
+    d.click("$menu/delete")
+    d.click("$menu/sure/Delete")
+    assert d.a.errands.len() == 1 && d.says("Deleting…") && d.find("main/row-e0/box/head/more") is .None
+    let _ = d.hub("deleteIssueComment")
+    assert d.says("Couldn't delete the comment") && d.thread().events.len() == 2 && d.a.deleting.len() == 0
+    d.click("main/row-e0/box/head/more/open")
+    d.click("$menu/delete")
+    d.click("$menu/sure/Delete")
+    assert !d.says("Couldn't delete the comment")
+    let _ = d.hub()
+    assert d.thread().events.len() == 1 && d.event(0).id == "IC_2" && d.thread().comments == 1 && d.asks()
+    // What a thread starts with, and a review, can't be deleted.
+    for target in [patch.CommentTarget.Issue, .Pull, .Review] {
+        d.a.act(.PopOn { menu: .Comment, mark: "I_7" })
+        d.a.act(.AskDelete)
+        d.a.act(.DeleteComment { target, id: "I_7" })
+        assert d.a.errands.len() == 0
+    }
+}
+
+test "a click on a reaction adds it at once, and again takes it back" {
+    let d = open(issue())
+    let box = "main/row-e0/box"
+    assert d.pill("main/row-e1/box", "add") is .Some(_)
+    d.click_pill(box, "👍")
+    let shown = d.a.shown_reactions(d.event(0))
+    assert shown == [reaction(.ThumbsUp, 3, true), reaction(.Heart, 1, true)] && d.a.errands.len() == 1
+    // While it is on its way, more clicks on it do nothing.
+    d.click_pill(box, "👍")
+    assert d.a.errands.len() == 1 && d.a.toggles.len() == 1
+    let all = d.hub()
+    assert all.len() == 1 && all[0].contains("addReaction(") && sent(all[0], "variables.subjectId") == "IC_1" && sent(all[0], "variables.content") == "THUMBS_UP"
+    // Then it is what GitHub says.
+    assert d.event(0).reactions == [reaction(.ThumbsUp, 3, true), reaction(.Rocket, 1, false)] && d.a.toggles.len() == 0 && d.asks()
+    d.click_pill(box, "👍")
+    assert d.a.shown_reactions(d.event(0))[0] == reaction(.ThumbsUp, 2, false)
+    assert d.hub()[0].contains("removeReaction(")
+    assert d.event(0).reactions == [reaction(.ThumbsUp, 2, false)]
+}
+
+test "a reaction that fails goes back to how it was" {
+    let d = open(issue())
+    d.click_pill("main/row-e0/box", "❤️")
+    assert d.a.shown_reactions(d.event(0)) == [reaction(.ThumbsUp, 2, false)]
+    let _ = d.hub("removeReaction")
+    assert d.a.shown_reactions(d.event(0)) == [reaction(.ThumbsUp, 2, false), reaction(.Heart, 1, true)]
+    assert d.says("Couldn't remove your reaction") && d.says("No removeReaction today.")
+    d.click_pill("main/row-e0/box", "👍")
+    assert !d.says("Couldn't remove your reaction")
+}
+
+test "two reactions at once both stay, whichever answer comes last" {
+    for swap in [false, true] {
+        let d = open(issue())
+        d.a.act(.React { id: "IC_2", kind: .ThumbsUp })
+        d.a.act(.React { id: "IC_2", kind: .Eyes })
+        assert d.a.errands.len() == 2
+        assert d.a.shown_reactions(d.event(1)) == [reaction(.ThumbsUp, 1, true), reaction(.Eyes, 1, true)]
+        // Neither answer knows of the other's reaction.
+        let at = patch_gui.Place { repo: repo(), number: 7, gen: d.a.store.account_gen }
+        let one = patch_gui.Report { id: d.a.errands[0].id, outcome: .Reacted { at: at.clone(), subject: "IC_2", kind: .ThumbsUp, add: true, result: .Ok([reaction(.ThumbsUp, 1, true)]) } }
+        let two = patch_gui.Report { id: d.a.errands[1].id, outcome: .Reacted { at, subject: "IC_2", kind: .Eyes, add: true, result: .Ok([reaction(.Eyes, 1, true)]) } }
+        if swap { d.a.report(move two); d.a.report(move one) } else { d.a.report(move one); d.a.report(move two) }
+        assert d.event(1).reactions == [reaction(.ThumbsUp, 1, true), reaction(.Eyes, 1, true)]
+    }
+}
+
+test "the emoji to react with float under their button" {
+    let d = open(issue())
+    let box = "main/row-e1/box"
+    let still = d.box("main/compose")
+    d.open_picker(box)
+    assert d.a.menu == .React && d.a.is_floating() && d.box("main/compose") == still
+    for kind in patch.ReactionKind.all() { assert d.w.rect_of(d.picker(box).child("picker").child(kind.api())) is .Some(r) && r.w == 32.0 }
+    // Only on that comment.
+    assert d.w.rect_of(d.picker("main/row-e0/box").child("picker")) is .None
+    d.press(5.0, 1500.0)
+    assert d.a.menu == .None && d.a.errands.len() == 0
+    d.open_picker(box)
+    d.key(.Escape)
+    assert d.a.menu == .None
+    d.pick(box, .Rocket)
+    assert d.a.menu == .None && d.a.errands.len() == 1 && d.pill(box, "🚀") is .Some(_)
+    // From another comment's own, one that is there already is taken back.
+    d.pick("main/row-e0/box", .Heart)
+    assert d.a.toggles.len() == 2 && !d.a.toggles[1].add
+    // Where nobody may react, the pills are only to look at.
+    let t = issue()
+    if t.events[0] is .Comment { comment: c } { t.events = [.Comment { comment: patch.Comment { can_react: false, ..c.clone() } }] }
+    let d = open(t)
+    assert d.pill(box.replace("e1", "e0"), "add") is .None
+    d.click_pill(box.replace("e1", "e0"), "👍")
+    assert d.a.errands.len() == 0
+}
+
+test "reactions work on every kind of comment" {
+    let d = open(pull(.Open))
+    for x in [("row-c0/box/body", "PR_7"), ("row-e0/box/body", "PRR_1"), ("t0/open/b0", "RC_1")] {
+        let add = d.id("main/${x.0}/reactions").child("r0").child("add")
+        for id in [add.child("open"), add.child("picker").child("EYES")] {
+            let at = d.w.rect_of(id)
+            assert at is .Some(_)
+            if at is .Some(r) { d.press(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+        }
+        assert sent(d.hub()[0], "variables.subjectId") == x.1
+    }
+}
+
+test "each pad gets its own strokes and pastes" {
+    let d = open(issue())
+    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "" })
+    for x in [(patch_gui.PadTarget.Reply, "r"), (.Edit, "e"), (.NewIssue, "n")] { d.a.act(.Write { target: x.0, stroke: .Insert { text: x.1.clone() } }) }
+    assert d.reply() == "r" && d.a.edit.text.body.text == "e" && d.a.draft.text.body.text == "n"
+    d.show()
+    d.a.chores.clear()
+    d.click("main/row-e0/box/body/edit/write/Edit comment")
+    assert d.a.edit.text.body.focused && !d.a.compose.text.body.focused
+    d.key(.Char { ch: 'v' }, CMD)
+    // Somewhere else has the keyboard before the clipboard is read.
+    d.click("$BOX/write/Comment")
+    assert !d.a.edit.text.body.focused && d.a.focused_pad() == .Some(.Reply)
+    d.key(.Char { ch: 'v' }, CMD)
+    let chores = std.mem.take(mut d.a.chores)
+    assert chores.len() == 2 && chores[0] is .Paste { target: .Edit } && chores[1] is .Paste { target: .Reply }
+    d.a.write(.Edit, .Insert { text: "E" })
+    assert d.a.edit.text.body.text.len() == 2 && d.reply() == "r"
+    // The editor may be gone by then.
+    d.a.act(.CancelEdit)
+    d.a.write(.Edit, .Insert { text: "late" })
+    assert d.a.edit.text.body.text == "" && d.reply() == "r"
+    // Previews don't mix either.
+    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "x" })
+    d.a.act(.Preview { target: .Reply, on: true })
+    d.a.act(.Preview { target: .Edit, on: true })
+    let _ = d.hub("\"body\"")
+    assert d.a.compose.text.draw_id != d.a.edit.text.draw_id
+}
+
+test "pads wrap anew when the window changes" {
+    let d = open(issue(), 640.0)
+    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "" })
+    for target in [patch_gui.PadTarget.Reply, .Edit] { d.a.write(target, .Insert { text: "word ".repeat(700) }) }
+    let (one, two) = (d.a.compose.text.body.top, d.a.edit.text.body.top)
+    d.a.act(.Sized { w: 1280.0, h: 860.0 })
+    for target in [patch_gui.PadTarget.Reply, .Edit] {
+        let g = d.a.sheet(target)
+        let body = d.a.writing(target).body
+        assert body.top <= g.most(patch_gui.pad_rows(body.text, g.cols).len())
+    }
+    assert d.a.compose.text.body.top < one && d.a.edit.text.body.top < two
+}
+
+fn inside(r: ui.Rect, x: f32, w: f32) -> bool { r.w > 0.0 && r.x >= x && r.x + r.w <= x + w }
+
+test "everything fits at every width" {
+    for w in [400.0f32, 457.0, 519.0, 640.0, 979.0, 980.0, 1280.0, 1800.0] {
+        for each in [issue(), pull(.Open), closed(.Closed)] {
+            let t = each.clone()
+            // Every reaction there is, with large counts.
+            t.opening.reactions = [reaction(k, 1234, k == .Heart) for k in patch.ReactionKind.all()]
+            let d = open(t, w)
+            d.a.write(.Reply, .Insert { text: "words" })
+            d.a.act(.EditComment { target: if t.pull is .Some(_) { .Review } else { .IssueComment }, id: if t.pull is .Some(_) { "PRR_1" } else { "IC_1" }, raw: "words" })
+            d.a.compose.error = "Couldn't add your comment"
+            d.a.compose.why = "Can't reach GitHub. Check your connection, then try again."
+            d.a.compose.reason = .NotPlanned
+            for reply in ["", "words"] {
+                if reply.is_empty() { d.a.write(.Reply, .Edit { key: .Undo }) } else { d.a.write(.Reply, .Edit { key: .Redo }) }
+                d.show()
+                let box = d.box(BOX)
+                assert box.x >= 24.0 && box.x + box.w <= w - 24.0 && box.w == d.a.reply_w()
+                for part in ["write", "write/Comment", "banner", "end/acts/turn", "end/acts/Comment"] { assert inside(d.box("$BOX/$part"), box.x, box.w) }
+                let (turn, send) = (d.box("$BOX/end/acts/turn"), d.box("$BOX/end/acts/Comment"))
+                // Beside each other, or under each other: never on top.
+                assert turn.x + turn.w <= send.x || turn.y + turn.h <= send.y
+                assert send.x + send.w == box.x + box.w && turn.h == 32.0 && d.box("$BOX/end/acts/turn/go").w >= 80.0
+            }
+            let row = d.box("main/row-e0/box")
+            for part in ["head", "head/more", "body/edit", "body/edit/write", "body/edit/end/Update", "body/edit/end/Cancel", "body/reactions"] { assert inside(d.box("main/row-e0/box/$part"), row.x, row.w) }
+            assert d.box("main/row-e0/box/body/edit/write/Edit comment").w == d.a.sheet(.Edit).w
+            // The dots keep their size whatever the head says.
+            assert d.box("main/row-e0/box/head/more/open").w == 28.0
+            let first = d.box("main/row-c0/box")
+            let n: u64 = 0
+            for r in 0..8 { for k in patch.ReactionKind.all() { if d.w.rect_of(d.id("main/row-c0/box/body/reactions").child("r$r").child(k.emoji())) is .Some(x) { assert inside(x, first.x + 17.0, first.w - 34.0); n += 1 } } }
+            assert n == 8
+            // What floats stays in the window.
+            d.click("main/row-e0/box/head/more/open")
+            assert inside(d.box("main/row-e0/box/head/more/menu"), 0.0, w)
+            d.key(.Escape)
+            d.open_picker("main/row-e0/box")
+            assert d.w.rect_of(d.picker("main/row-e0/box").child("picker")) is .Some(r) && inside(r, 0.0, w) && r.h >= 40.0
+            d.key(.Escape)
+            if d.find("$BOX/end/acts/turn/why") is .Some(_) {
+                d.click("$BOX/end/acts/turn/why")
+                assert inside(d.box("$BOX/end/above/reasons"), 0.0, w)
+                d.key(.Escape)
+            }
+            assert d.a.menu == .None
+        }
+    }
+}
+
+test "a menu whose comment went away takes no clicks" {
+    let d = open(issue())
+    d.click("main/row-e0/box/head/more/open")
+    assert d.a.is_floating()
+    d.t.events = []
+    d.a.act(.Refresh)
+    d.load()
+    assert !d.a.is_floating() && d.find("away/all") is .None
+    // Nor does one on a conversation that is folded.
+    let d = open(pull(.Open))
+    d.click("main/t0/open/h0/more/open")
+    assert d.a.is_floating()
+    d.a.act(.Flip { key: "talk/0" })
+    d.show()
+    assert !d.a.is_floating()
+}

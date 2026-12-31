@@ -329,7 +329,7 @@ pub fn code_title(mut v: ui.View<Do>, l: Look, key: str, title: str, font: ui.Fo
 }
 
 @derive(Copy, Eq)
-pub enum ButtonKind { Plain, Primary, Ghost, Small, SmallPrimary }
+pub enum ButtonKind { Plain, Primary, Ghost, Small, SmallPrimary, SmallDanger }
 
 pub fn button(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, label: str, tail: Option<Icon>, kind: ButtonKind, move press: Press) needs { Pictures, Targets } {
     button_face(mut v, l, key, sign, label, tail, kind, true)
@@ -339,7 +339,7 @@ pub fn button(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, label: 
 
 priv const BUTTON_GAP: f32 = 8.0
 
-priv fn ButtonKind.is_small(k: ButtonKind) -> bool { k == .Small || k == .SmallPrimary }
+priv fn ButtonKind.is_small(k: ButtonKind) -> bool { k is .Small | .SmallPrimary | .SmallDanger }
 
 priv fn button_font(kind: ButtonKind) -> ui.Font { medium(if kind.is_small() { 12.0 } else { 14.0 }) }
 
@@ -368,6 +368,7 @@ pub fn button_w(mut v: ui.View<Do>, sign: Option<Icon>, label: str, tail: Option
 pub fn button_face(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, label: str, tail: Option<Icon>, kind: ButtonKind, on: bool) needs { Pictures, Targets } {
     let (bg, hover, ink, edge) = match kind {
         .Primary | .SmallPrimary => (l.success_fill, if l.dark { rgb(0x29903B) } else { rgb(0x1C8139) }, rgb(0xFFFFFF), tint(0x1F2328, 0.15))
+        .SmallDanger => (l.danger_fill, if l.dark { rgb(0xE5534B) } else { rgb(0xA40E26) }, rgb(0xFFFFFF), tint(0x1F2328, 0.15))
         .Ghost => (ui.Color.clear(), l.hover, l.muted, ui.Color.clear())
         .Plain | .Small => (l.button, l.button_hover, l.fg, l.border)
     }
@@ -376,7 +377,7 @@ pub fn button_face(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, la
         bg: .Some(bg), hover_bg: .Some(if on { hover } else { bg }), opacity: if on { 1.0 } else { 0.5 }, border: .Some(edge), border_w: if kind == .Ghost { 0.0 } else { 1.0 }, radius: 6.0,
         pad: ui.Insets.xy(side, 0.0),
     })
-    let sign_ink = if kind == .Primary || kind == .SmallPrimary { ink } else { l.muted }
+    let sign_ink = if kind is .Primary | .SmallPrimary | .SmallDanger { ink } else { l.muted }
     v.row(key, ui.Box { w: .Hug, h: .Fixed(if kind.is_small() { 28.0 } else { 32.0 }), gap: BUTTON_GAP, align: .Center, justify: .Center, style: st }) { mut v =>
         if sign is .Some(i) { icon(mut v, i, 16.0, sign_ink) }
         // One line, whatever the room: a second one would push the first out of the button.
@@ -498,6 +499,13 @@ pub fn rule(mut v: ui.View<Do>, key: str, color: ui.Color) needs { Pictures, Tar
 pub fn frame(mut v: ui.View<Do>, l: Look) -> ui.StyleId needs { Pictures, Targets } {
     v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true })
 }
+
+/// The same for a box that something floats out of: it doesn't cut what is in it, so what fills its
+/// top has the corners of `FRAME_TOP`. It takes a padding of 1 to keep clear of its border.
+pub fn loose_frame(mut v: ui.View<Do>, l: Look) -> ui.StyleId needs { Pictures, Targets } {
+    v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 6.0 })
+}
+pub const FRAME_TOP: ui.CornerRadii = ui.CornerRadii { tl: 5.0, tr: 5.0, br: 0.0, bl: 0.0 }
 
 /// The message in an empty list or in place of something that failed.
 pub fn blank(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, title: str, about: str) needs { Pictures, Targets } {
