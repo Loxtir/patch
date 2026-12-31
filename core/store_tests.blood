@@ -20,10 +20,12 @@ fn tickets_answer(total: u64) -> patch.Answer { .Tickets { tickets: [], total, o
 
 fn keys(qs: Vec<patch.Query>) -> Vec<str> { [q.key() for q in qs] }
 
-test "staleTime is 60s for Me and Repo, and 0ms for all other queries" {
+test "staleTime is 60s for Me and Repo, 5m for AllMyRepos, and 0ms for all other queries" {
     let r = repo()
     assert patch.Query.Me.stale_time_ms() == 60_000
     assert patch.Query.Repo { repo: r.clone() }.stale_time_ms() == 60_000
+    assert patch.Query.AllMyRepos.stale_time_ms() == patch.ALL_REPOS_STALE_MS
+    assert patch.ALL_REPOS_STALE_MS == 300_000
     assert patch.Query.MyRepos.stale_time_ms() == 0
     assert patch.Query.Dir { repo: r.clone(), rev: "", path: "" }.stale_time_ms() == 0
     assert patch.Query.Tickets { repo: r.clone(), pulls: false, search: patch.OPEN, page: 1 }.stale_time_ms() == 0

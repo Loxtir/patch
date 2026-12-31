@@ -4,7 +4,8 @@
 /// `take_jobs` until the app hands them to its workers, and `land` files each answer.
 ///
 /// Caching follows TanStack Query semantics:
-/// - `staleTime`: `.Me` and `.Repo` stay fresh for 60s; all other queries are immediately stale.
+/// - `staleTime`: `.Me` and `.Repo` stay fresh for 60s; `.AllMyRepos` stays fresh for 5 minutes;
+///   all other queries are immediately stale.
 /// - `gcTime`: unused entries remain cached for 24 hours after leaving the active view (and across
 ///   restarts on disk), then are evicted by `sweep` (alongside the `ROOM` memory cap).
 /// - Stale-while-revalidate: revisiting a view (or refocusing the window) serves cached data
@@ -93,7 +94,7 @@ priv struct DiskMeta {
 /// - `used`: logical access counter for LRU eviction under `ROOM`.
 /// - `stale`: invalidated by `drop_issues` while in-flight, so the answer on its way is discarded.
 /// - `fetched_at_ms`: monotonic ms when the current cached answer landed.
-/// - `fresh_until_ms`: monotonic deadline until which `.Me`/`.Repo` stay fresh (`0` for stale queries).
+/// - `fresh_until_ms`: monotonic deadline until which queries with `staleTime > 0` stay fresh (`0` for stale queries).
 /// - `validated_epoch`: the visit epoch during which this key was last checked, fetched, or fresh.
 /// - `unused_since`: monotonic ms when this key stopped being in `active`, or `.None` while active.
 /// - `retries`: number of retries already scheduled in the current failure streak (`0..=MAX_RETRIES`).
@@ -128,7 +129,11 @@ priv fn is_notifications_key(key: str) -> bool {
     p.len() == 3 && p[0].starts_with("notifications")
 }
 
-priv fn is_app_stale_key(key: str) -> bool { key == "me" || key.starts_with("repo ") || is_notifications_key(key) }
+priv fn stale_time_for_key(key: str) -> u64 {
+    if key == "me" || key.starts_with("repo ") || is_notifications_key(key) { APP_STALE_MS }
+    else if key == "all-my-repos" { ALL_REPOS_STALE_MS }
+    else { 0 }
+}
 
 pub fn Store.new() -> Store {
     Store {
@@ -152,7 +157,8 @@ pub fn Store.seed_disk(mut s: Store, entries: Vec<(str, u64)>, now_ms: u64, wall
         let age_ms: u64 = if wall_now_ms > wall_ms { wall_now_ms - wall_ms } else { 0 }
         if age_ms >= GC_TIME_MS { continue }
         let expires_at_ms = now_ms + (GC_TIME_MS - age_ms)
-        let fresh_until_ms: u64 = if key != "me" && age_ms < APP_STALE_MS { now_ms + (APP_STALE_MS - age_ms) } else { 0 }
+        let stale_ms = if key == "me" { 0 } else { stale_time_for_key(key) }
+        let fresh_until_ms: u64 = if stale_ms > 0 && age_ms < stale_ms { now_ms + (stale_ms - age_ms) } else { 0 }
         s.disk.insert(key.clone(), DiskMeta { expires_at_ms, fresh_until_ms })
     }
 }
@@ -527,7 +533,8 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
                 s.cancel_disk_save(key)
                 s.disk_deletes.push(key.clone())
             }
-            let fresh_until_ms: u64 = if is_app_stale_key(key) { now_ms + APP_STALE_MS } else { 0 }
+            let stale_ms = stale_time_for_key(key)
+            let fresh_until_ms: u64 = if stale_ms > 0 { now_ms + stale_ms } else { 0 }
             s.reconcile_pending(key, answer)
             s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, fresh_until_ms, unused_since: .Some(now_ms), on_disk })
             s.answers.insert(key, move answer)
@@ -609,7 +616,8 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
                 s.cancel_disk_save(key)
                 s.disk_deletes.push(key.clone())
             }
-            let fresh_until_ms: u64 = if is_app_stale_key(key) { now_ms + APP_STALE_MS } else { 0 }
+            let stale_ms = stale_time_for_key(key)
+            let fresh_until_ms: u64 = if stale_ms > 0 { now_ms + stale_ms } else { 0 }
             s.reconcile_pending(key, answer)
             s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk })
             s.answers.insert(key, move answer)
@@ -1485,6 +1493,23 @@ pub fn Store.refresh_error(s: Store, q: Query) -> Option<view ApiError> { s.erro
 pub fn Store.repo(s: Store, id: RepoId) -> Option<view RepoInfo> {
     let .Some(a) = s.look(.Repo { repo: id.clone() }) else { return .None }
     if a is .Repo { info } { .Some(info) } else { .None }
+}
+
+/// All of the signed-in account's repositories once `Query.AllMyRepos` has loaded, falling back
+/// to the fast first page (`Query.MyRepos`) until then.
+pub fn Store.my_repos(s: Store) -> Option<view Vec<RepoCard>> {
+    if s.look(.AllMyRepos) is .Some(a) {
+        if a is .Repos { repos } { return .Some(repos) }
+    }
+    if s.look(.MyRepos) is .Some(a) {
+        if a is .Repos { repos } { return .Some(repos) }
+    }
+    .None
+}
+
+/// Whether the full paginated repository list (`Query.AllMyRepos`) is loaded in the store.
+pub fn Store.has_all_my_repos(s: Store) -> bool {
+    if s.look(.AllMyRepos) is .Some(a) { a is .Repos { .. } } else { false }
 }
 
 pub fn Store.dir(s: Store, repo: RepoId, rev: str, path: str) -> Option<view Vec<TreeEntry>> {

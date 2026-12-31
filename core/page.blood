@@ -431,6 +431,9 @@ pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
     let out: Vec<Query> = [.Me]
     push_wave1_wants(p, s, mut out)
     match p {
+        .Home { search } => {
+            if search.is_empty() { out.push(.AllMyRepos) }
+        }
         .Code { repo, rev, path } => {
             if s.dir(repo, rev, path) is .Some(entries) {
                 if !path.is_empty() && readme_of(entries) is .Some(_) {

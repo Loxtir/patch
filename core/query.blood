@@ -5,6 +5,8 @@ namespace patch
 pub enum Query {
     Me
     MyRepos
+    /// Every repository the signed-in account can access, paginated in the background.
+    AllMyRepos
     FindRepos { text: str }
     Repo { repo: RepoId }
     Contributors { repo: RepoId }
@@ -87,6 +89,7 @@ pub fn Query.key(q: Query) -> str {
     match q {
         .Me => "me"
         .MyRepos => "my-repos"
+        .AllMyRepos => "all-my-repos"
         .FindRepos { text } => "find-repos $text"
         .Repo { repo } => "repo ${repo.slug()}"
         .Contributors { repo } => "contributors ${repo.slug()}"
@@ -131,10 +134,17 @@ pub fn unread_notifications_query() -> Query {
     .Notifications { all: false, participating: false, page: 1 }
 }
 
+/// How long the full repository index (`AllMyRepos`) stays fresh before revisiting or refocusing asks again (5 minutes).
+pub const ALL_REPOS_STALE_MS: u64 = 300_000
+
+/// Maximum number of GraphQL pages fetched for `Query.AllMyRepos` (100 repos per page -> up to 2,000 repos).
+pub const MAX_ALL_REPOS_PAGES: u64 = 20
+
 /// How long an answer stays fresh before revisiting or refocusing asks again.
 pub fn Query.stale_time_ms(q: Query) -> u64 {
     match q {
         .Me | .Repo { .. } | .Notifications { .. } => APP_STALE_MS
+        .AllMyRepos => ALL_REPOS_STALE_MS
         _ => 0
     }
 }
@@ -144,6 +154,7 @@ pub fn Query.prefetch_cost(q: Query) -> u64 {
     match q {
         // Up to 5 pages of a run's jobs.
         .RunJobs { .. } => 5
+        .AllMyRepos => 5
         .PullCommits { .. } => 3
         .ReviewThreads { .. } => 3
         .Contributors { .. } => 2
@@ -245,6 +256,30 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
         .MyRepos => {
             let v = ask(.Graph { query: "$MY_REPOS $CARD", vars: [] })?
             .Repos { repos: each(v, "data.viewer.repositories.nodes") { r => read_card(r) } }
+        }
+        .AllMyRepos => {
+            let repos: Vec<RepoCard> = []
+            let seen_slugs: Set<str> = Set.new()
+            let seen_cursors: Set<str> = Set.new()
+            let after = ""
+            for _ in 0..MAX_ALL_REPOS_PAGES {
+                let req: Request = if after.is_empty() {
+                    .Graph { query: "$ALL_MY_REPOS_FIRST $CARD", vars: [] }
+                } else {
+                    .Graph { query: "$ALL_MY_REPOS_NEXT $CARD", vars: [("cursor", after.clone())] }
+                }
+                let v = ask(req)?
+                for r in move each(v, "data.viewer.repositories.nodes", { r => read_card(r) }) {
+                    if !r.id.owner.is_empty() && !r.id.name.is_empty() && seen_slugs.insert(r.id.slug()) {
+                        repos.push(move r)
+                    }
+                }
+                if !flag(v, "data.viewer.repositories.pageInfo.hasNextPage") { break }
+                let next = text(v, "data.viewer.repositories.pageInfo.endCursor")
+                if next.is_empty() || !seen_cursors.insert(next.clone()) { break }
+                after = next
+            }
+            .Repos { repos }
         }
         .FindRepos { text: words } => {
             let v = ask(.Graph { query: "$FIND_REPOS $CARD", vars: [("q", words.clone())] })?
@@ -558,6 +593,8 @@ priv const ACTOR: str = "fragment A on Actor{__typename login avatarUrl(size:80)
 priv const COMMIT: str = "fragment C on Commit{oid messageHeadline messageBody committedDate author{name avatarUrl(size:80) user{login avatarUrl(size:80)}}}"
 priv const CARD: str = "fragment R on Repository{owner{login} name description primaryLanguage{name color} stargazerCount forkCount isPrivate isFork isArchived pushedAt}"
 priv const MY_REPOS: str = "{viewer{repositories(first:60,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){nodes{...R}}}}"
+priv const ALL_MY_REPOS_FIRST: str = "{viewer{repositories(first:100,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){pageInfo{hasNextPage endCursor} nodes{...R}}}}"
+priv const ALL_MY_REPOS_NEXT: str = "query($$cursor:String!){viewer{repositories(first:100,after:$$cursor,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){pageInfo{hasNextPage endCursor} nodes{...R}}}}"
 priv const FIND_REPOS: str = "query($$q:String!){search(query:$$q,type:REPOSITORY,first:30){nodes{...R}}}"
 priv const REPO: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){name owner{login avatarUrl(size:80)} description homepageUrl isPrivate isArchived isFork isTemplate stargazerCount forkCount parent{nameWithOwner} watchers{totalCount} issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} licenseInfo{name spdxId} defaultBranchRef{name} repositoryTopics(first:20){nodes{topic{name}}} languages(first:20,orderBy:{field:SIZE,direction:DESC}){totalSize edges{size node{name color}}} releases{totalCount} latestRelease{name tagName publishedAt} branches:refs(refPrefix:\"refs/heads/\"){totalCount} tags:refs(refPrefix:\"refs/tags/\"){totalCount} packages{totalCount} deployments{totalCount} codeOfConduct{name} securityPolicyUrl contributingGuidelines{url} viewerHasStarred viewerSubscription}}"
 priv const ISSUE_META: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled viewerPermission labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color description}} assignableUsers(first:100){nodes{login avatarUrl(size:80)}}}}"
