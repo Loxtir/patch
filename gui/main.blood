@@ -39,7 +39,7 @@ pub fn read_flags(args: Vec<str>, kept: ThemeMode, scale: Scale = Scale.default(
 }
 
 /// Writes the icon font where the window can load it from.
-priv fn save_icons() -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn save_icons() -> str needs { std.sys.Env, std.sys.Fs } {
     let dir = std.path.join(std.sys.cache_dir() ?? std.sys.temp_dir(), "patch")
     let at = std.path.join(dir, "icons-1.ttf")
     std.sys.Fs.make_dir_all(dir) catch { _ => return at }

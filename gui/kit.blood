@@ -352,7 +352,14 @@ pub fn button_w(mut v: ui.View<Do>, sign: Option<Icon>, label: str, tail: Option
     let w = button_side(label, kind) * 2.0
     let parts: u64 = 0
     for x in [sign, tail] { if x is .Some(i) { w += v.measure_text(i.text(), ui.Font.sized(16.0, ICONS)); parts += 1 } }
-    if !label.is_empty() { w += wide(mut v, label, button_font(kind)); parts += 1 }
+    if !label.is_empty() {
+        let font = button_font(kind)
+        let side = std.f32.round(font.size_pt * 1.2)
+        for p in parts_of(label, font, Lean.of(label)) {
+            w += if p.emoji { side } else { v.measure_text(p.text, ui.Font { face: p.face, ..font }) }
+        }
+        parts += 1
+    }
     if parts > 1 { w += (parts - 1).to_f32() * BUTTON_GAP }
     w
 }
