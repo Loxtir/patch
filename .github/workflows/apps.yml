@@ -1,9 +1,11 @@
-# Checks the app on every push that touches it. On main, and on branches named preview/…, it also
-# builds it for Linux, macOS and Windows, tries the installers there, publishes it to release.smr.gg
-# (and creates a GitHub Release on main), and puts the website up again with it. Installed copies
-# poll their channel manifest on https://patch.smr.gg/release/desktop/<channel>.json and update
-# themselves. The stable version is 0.1.<run number> and preview versions are 0.0.0-preview.<run
-# number>, so this file has to keep its name.
+# Checks the app on every push that touches it. On main, preview, and branches named preview/…, it
+# also builds it for Linux, macOS and Windows, tries the installers there, publishes it to
+# release.smr.gg (and creates a GitHub Release on main and prerelease on preview), and puts the
+# website up again with it. Installed copies poll their channel manifest on
+# https://patch.smr.gg/release/desktop/<channel>.json and update themselves. Stable versions are
+# 0.1.<run number> (channel `stable`), preview branch versions are 0.1.0-preview.<run number>
+# (channel `beta`), and per-branch preview/* versions are 0.0.0-preview.<run number>, so this file
+# has to keep its name.
 name: Apps
 
 on:
@@ -35,7 +37,7 @@ jobs:
       - run: blood test
 
   build:
-    if: github.ref_name == 'main' || startsWith(github.ref_name, 'preview/')
+    if: github.ref_name == 'main' || github.ref_name == 'preview' || startsWith(github.ref_name, 'preview/')
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
@@ -57,6 +59,9 @@ jobs:
           if [ "$GITHUB_REF_NAME" = main ]; then
             channel=stable
             version="0.1.$GITHUB_RUN_NUMBER"
+          elif [ "$GITHUB_REF_NAME" = preview ]; then
+            channel=beta
+            version="0.1.0-preview.$GITHUB_RUN_NUMBER"
           else
             channel="preview-$(printf %s "$GITHUB_REF_NAME" | tr A-Z a-z | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//')"
             version="0.0.0-preview.$GITHUB_RUN_NUMBER"
@@ -99,6 +104,9 @@ jobs:
           if [ "$BRANCH" = main ]; then
             channel=stable
             version="0.1.$GITHUB_RUN_NUMBER"
+          elif [ "$BRANCH" = preview ]; then
+            channel=beta
+            version="0.1.0-preview.$GITHUB_RUN_NUMBER"
           else
             channel="preview-$(printf %s "$BRANCH" | tr A-Z a-z | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//')"
             version="0.0.0-preview.$GITHUB_RUN_NUMBER"
@@ -110,12 +118,16 @@ jobs:
           path: out
           merge-multiple: true
       - name: Create GitHub release
-        if: github.ref_name == 'main'
+        if: github.ref_name == 'main' || github.ref_name == 'preview'
         run: |
           cd out
           sha256sum patch-* | tee SHA256SUMS
           gh release delete "v$VERSION" --yes --cleanup-tag 2> /dev/null || true
-          gh release create "v$VERSION" patch-* SHA256SUMS --latest --target "$GITHUB_SHA" --title "Patch $VERSION" --generate-notes
+          if [ "$BRANCH" = main ]; then
+            gh release create "v$VERSION" patch-* SHA256SUMS --latest --target "$GITHUB_SHA" --title "Patch $VERSION" --generate-notes
+          else
+            gh release create "v$VERSION" patch-* SHA256SUMS --prerelease --target "$GITHUB_SHA" --title "Patch $VERSION" --generate-notes
+          fi
       - name: Publish to release.smr.gg
         run: |
           sed "s/^channel=\"stable\"/channel=\"$CHANNEL\"/" website/src/install/install.sh > out/install.sh
@@ -133,6 +145,8 @@ jobs:
           curl -fsSL --retry 5 https://release.smr.gg/client.sh -o "$RUNNER_TEMP/release.sh"
           if [ "$BRANCH" = main ]; then
             set -- --channel stable --version "$VERSION" --notes-url "https://github.com/smrdotgg/patch/releases/tag/v$VERSION"
+          elif [ "$BRANCH" = preview ]; then
+            set -- --channel beta --version "$VERSION" --notes-url "https://github.com/smrdotgg/patch/releases/tag/v$VERSION"
           else
             set -- --channel preview --version "$VERSION"
           fi

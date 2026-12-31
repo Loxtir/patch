@@ -1,7 +1,7 @@
 namespace patch.update_tests
 
 test "channel validation accepts only lowercase alphanumeric hyphen-separated names" {
-    for ok in ["stable", "preview-preview-cache-debugger", "a", "0", "beta-1-2"] {
+    for ok in ["stable", "beta", "preview-preview-cache-debugger", "a", "0", "beta-1-2"] {
         assert patch.is_valid_channel(ok)
     }
     for bad in ["", "-", "-a", "a-", "a--b", "Stable", "preview_1", "preview/foo", "../etc", "a b"] {
@@ -10,7 +10,7 @@ test "channel validation accepts only lowercase alphanumeric hyphen-separated na
 }
 
 test "version validation accepts semver and prerelease versions" {
-    for ok in ["0.1.35", "0.0.0-preview.35", "1.2.3", "10.20.30-rc.1-beta"] {
+    for ok in ["0.1.35", "0.1.0-preview.69", "0.0.0-preview.35", "1.2.3", "10.20.30-rc.1-beta"] {
         assert patch.is_valid_version(ok)
     }
     for bad in ["", "dev", "0.2", "0.1.2.3", "v0.1.35", "01.0.0", "0.1.35-", "0.1.35-.1", "0.1.35-preview.", "0.1.35-a..b", "0.1.35-bad space", "<html>"] {

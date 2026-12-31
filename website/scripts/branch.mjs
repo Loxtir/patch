@@ -18,12 +18,16 @@ export const hostOf = (branch) => (branch === "main" ? HOST : `${alias(branch)}-
 /** What SST keeps it under. No branch can be named so that it takes the place of the real site. */
 export const stageOf = (branch) => (branch === "main" ? "production" : `branch-${alias(branch)}`)
 
-/** The release.smr.gg channel for a branch: `stable` on main, `preview-<slug>` otherwise (no DNS truncation). */
+/** The release.smr.gg channel for a branch: `stable` on main, `beta` on preview, `preview-<slug>` otherwise. */
 export const channelOf = (branch) =>
-  branch === "main" ? "stable" : `preview-${plain(branch.replace(/[^A-Za-z0-9]+/g, "-")).toLowerCase()}`
+  branch === "main"
+    ? "stable"
+    : branch === "preview"
+      ? "beta"
+      : `preview-${plain(branch.replace(/[^A-Za-z0-9]+/g, "-")).toLowerCase()}`
 
 /** Legacy GitHub preview release tag, kept so `remove` can clean up pre-migration releases. */
-export const releaseOf = (branch) => (branch === "main" ? "" : `preview-${alias(branch)}`)
+export const releaseOf = (branch) => (branch === "main" || branch === "preview" ? "" : `preview-${alias(branch)}`)
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const branch = process.argv[2]

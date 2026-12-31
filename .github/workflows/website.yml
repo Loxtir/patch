@@ -123,8 +123,8 @@ jobs:
   remove:
     if: >-
       inputs.remove ||
-      (github.event_name == 'delete' && github.event.ref_type == 'branch') ||
-      (github.event_name == 'pull_request' && github.event.pull_request.merged && github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event_name == 'delete' && github.event.ref_type == 'branch' && github.event.ref != 'preview') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.merged && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref != 'preview')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -154,6 +154,7 @@ jobs:
         run: |
           stage="$(node scripts/branch.mjs "$BRANCH" | sed -n 's/^stage=//p')"
           if [ "$stage" = production ]; then echo "That is the site itself."; exit 1; fi
+          if [ "$BRANCH" = preview ] && [ -z "${{ inputs.remove }}" ]; then echo "The preview branch site stays up."; exit 0; fi
           npx sst remove --stage "$stage"
           release="$(node scripts/branch.mjs "$BRANCH" | sed -n 's/^release=//p')"
           if [ -n "$release" ]; then
