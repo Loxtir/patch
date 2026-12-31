@@ -1,0 +1,192 @@
+/// Which GitHub account Patch uses.
+///
+/// The choice is Patch's own. The GitHub CLI's accounts and the one it is switched to are only read,
+/// so that terminals and other programs keep theirs. What is remembered is a name, never a token.
+namespace patch_gui
+
+/// How the accounts stand when the window opens: `pinned` is the one chosen in Patch, and `error`
+/// why an earlier choice couldn't be used.
+pub struct Access { pub config: patch.GhConfig, pub pinned: str = "", pub error: str = "" }
+
+/// Whose answers to expect, as far as is known before GitHub says so.
+pub fn Access.expected(x: Access) -> str { if x.pinned.is_empty() { own_login(x.config) } else { x.pinned.clone() } }
+
+/// Has a worker read an account's token, which can take a while where a keyring holds it.
+pub struct AuthReq { pub id: u64, pub login: str }
+
+pub struct AuthRes { pub id: u64, pub login: str, pub result: Result<str, patch.ApiError> }
+
+/// The worker: reads tokens until `reqs` closes.
+pub fn auth_worker(gh: str, env: Vec<(str, str)>, reqs: std.sync.Channel<AuthReq>, out: std.sync.Channel<AuthRes>) needs { std.sys.Process } {
+    while (try reqs.recv()).ok() is .Some(r) {
+        let result: Result<str, patch.ApiError> = try patch.resolve_account_token_with_env(gh, r.login, env)
+        let _ = out.send(AuthRes { id: r.id, login: r.login.clone(), result: move result })
+    }
+}
+
+/// Whether two logins are the same account's: GitHub doesn't tell upper case from lower case.
+pub fn same_login(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// Whoever `gh` itself acts for. Empty when nobody is signed in, and when a token in the environment
+/// decides, which doesn't say whose it is.
+pub fn own_login(c: patch.GhConfig) -> str { if c.env_var.is_empty() { c.gh_default.clone() } else { "" } }
+
+/// What a new look at `gh`'s accounts means for Patch.
+@derive(Eq, Show)
+pub enum AuthChange {
+    None
+    /// Go over to `gh`'s own account, `login`, letting go of one chosen in Patch. It can be empty, as
+    /// `own_login` is.
+    Follow { login: str }
+    /// GitHub refused the chosen account's token. There may be a new one by now.
+    Renew
+}
+
+/// Compares `gh`'s accounts with how they `were`. `account` is whose answers Patch holds, and
+/// `signed_out` whether GitHub refused the last token.
+///
+/// Without a choice in Patch only a change counts, not that `gh` and GitHub call the account
+/// differently: `gh` keeps the old name of one that was renamed.
+pub fn auth_change(were: patch.GhConfig, are: patch.GhConfig, pinned: str, account: str, signed_out: bool) -> AuthChange {
+    if !pinned.is_empty() {
+        if !are.has_account(pinned) { return .Follow { login: own_login(are) } }
+        return if signed_out { .Renew } else { .None }
+    }
+    if !are.env_var.is_empty() { return .None }
+    let login = are.gh_default.clone()
+    let moved = !same_login(were.gh_default, login) && !same_login(account, login)
+    let is_back = account.is_empty() && signed_out && !login.is_empty()
+    if moved || is_back { .Follow { login } } else { .None }
+}
+
+/// Whose GitHub this is: the account chosen in Patch, or the one GitHub answered for, or `gh`'s.
+pub fn App.active_account(a: App) -> str {
+    if !a.auth_pinned.is_empty() { return a.auth_pinned.clone() }
+    if a.store.look(.Me) is .Some(.Me { me }) { return me.login.clone() }
+    own_login(a.auth)
+}
+
+/// Whether there is a choice of accounts, or one was made, or it couldn't be.
+pub fn App.has_accounts(a: App) -> bool { a.auth.accounts.len() > 1 || !a.auth_pinned.is_empty() || !a.auth.env_var.is_empty() || !a.auth_error.is_empty() }
+
+/// Whether an account is the one `gh` acts for by itself.
+pub fn App.is_gh_default(a: App, login: str) -> bool { a.auth.env_var.is_empty() && !login.is_empty() && same_login(login, a.auth.gh_default) }
+
+/// Whether an account of the list is the one in use.
+pub fn App.is_account_on(a: App, login: str) -> bool {
+    if !a.auth_pinned.is_empty() { return same_login(login, a.auth_pinned) }
+    if !a.auth.env_var.is_empty() { return false }
+    if !a.auth.gh_default.is_empty() { return same_login(login, a.auth.gh_default) }
+    a.store.look(.Me) is .Some(.Me { me }) && same_login(login, me.login)
+}
+
+/// Goes over to another account, or with no `login` back to what `gh` itself uses. The main loop does
+/// it, one at a time.
+pub fn App.switch_account(mut a: App, login: str) {
+    if !a.auth_switching.is_empty() { return }
+    let is_on = if login.is_empty() { a.auth_pinned.is_empty() }
+        else if a.auth_pinned.is_empty() { a.is_gh_default(login) }
+        else { same_login(login, a.auth_pinned) }
+    if is_on { return }
+    a.auth_switching = if login.is_empty() { "default" } else { login.clone() }
+    a.auth_error = ""
+    a.chores.push(.SwitchAccount { login: login.clone() })
+}
+
+/// Takes note of whether GitHub accepts the chosen account's token, from its answer to `Query.Me`.
+pub fn App.note_me(mut a: App, answer: Result<patch.Answer, patch.ApiError>) {
+    match answer {
+        .Ok(_) => a.auth_token_refused = false
+        .Err(e) => if e is .SignedOut && !a.auth_pinned.is_empty() { a.auth_token_refused = true }
+    }
+}
+
+/// Asks for an account's token, by the name `gh` has for it. Any that is still on the way comes too late.
+pub fn App.ask_token(mut a: App, login: str) -> AuthReq {
+    a.auth_id += 1
+    AuthReq { id: a.auth_id, login: a.auth.canonical(login) ?? login.clone() }
+}
+
+/// Takes a new look at `gh`'s accounts, and says what the main loop has to do. `account` is as in
+/// `auth_change`. A switch to an account that is gone ends here.
+pub fn App.look_again(mut a: App, move config: patch.GhConfig, account: str) -> AuthChange {
+    let refused = a.auth_token_refused || (a.store.error(.Me) is .Some(e) && e is .SignedOut)
+    let change = auth_change(a.auth, config, a.auth_pinned, account, refused)
+    a.auth = move config
+    let to = a.auth_switching.clone()
+    if !to.is_empty() && to != "default" && !a.auth.has_account(to) { a.lose_switch(to) }
+    // Its token is on the way already.
+    if change is .Renew && !a.auth_switching.is_empty() { return .None }
+    change
+}
+
+/// Ends a switch to an account that `gh` signed out of in the meantime.
+priv fn App.lose_switch(mut a: App, login: str) {
+    a.auth_id += 1
+    a.auth_switching = ""
+    a.auth_error = "The GitHub CLI is no longer signed in to $login."
+}
+
+/// What an account's token is for, once it is here: the login and the token to sign in with, or nothing.
+/// `config` is a new look at `gh`'s accounts, as the account may be gone by now, and `old` the token in use.
+pub fn App.take_token(mut a: App, move x: AuthRes, config: patch.GhConfig, old: Option<str>) -> Option<(str, str)> {
+    let AuthRes { id, login, result } = move x
+    if id != a.auth_id { return .None }
+    a.auth_switching = ""
+    match move result {
+        // Whoever was signed in still is.
+        .Err(e) => { a.auth_error = e.message(); .None }
+        .Ok(tok) => {
+            let .Some(name) = config.canonical(login) else {
+                a.lose_switch(login)
+                a.chores.push(.RefreshAuth)
+                return .None
+            }
+            a.auth_error = ""
+            // The chosen account's token was read again, and it is the one GitHub refused.
+            if same_login(name, a.auth_pinned) && old is .Some(t) && t == tok { return .None }
+            .Some((name, tok))
+        }
+    }
+}
+
+/// Prepares what an earlier run left on disk for whoever is `expected`, and returns whose it is. That
+/// is nobody as long as it isn't known who this is: then none of it may show, nor anything be added.
+pub fn claim_disk(mut disk: patch.DiskCache, expected: str) -> str needs { std.sys.Fs } {
+    if expected.is_empty() {
+        // Nobody can tell who saw these.
+        if disk.account.is_empty() && disk.len() > 0 { disk.clear_account() }
+        return ""
+    }
+    if !same_login(disk.account, expected) {
+        disk.clear_account()
+        let _ = disk.set_account(expected)
+    }
+    disk.account.clone()
+}
+
+/// GitHub said who this is, which wasn't known: what is on disk is used from here on if it is theirs,
+/// and is gone if not. Returns whose it is now.
+pub fn App.meet(mut a: App, mut disk: patch.DiskCache, login: str, wall_ms: u64) -> str needs { std.sys.Fs } {
+    if !same_login(disk.account, login) { let _ = disk.set_account(login) }
+    a.store.seed_disk(disk.seed_entries(), a.now_ms, wall_ms)
+    login.clone()
+}
+
+/// Applies queued disk deletions, rejected staged file removals, and commits from `Store` to
+/// `DiskCache`, propagating LRU evictions back to `Store`. Deletions run first so invalidated
+/// entries are cleared before commits or loads. Does not flush `index.json` (batched per turn).
+///
+/// While `account` is empty, what is on disk may be someone else's, so the rest waits in the store.
+pub fn sync_disk(mut a: App, mut disk: patch.DiskCache, account: str) needs { std.sys.Fs } {
+    let delete_files = a.store.take_disk_delete_files()
+    if delete_files.len() > 0 { disk.delete_files(delete_files) }
+    if account.is_empty() { return }
+    let deletes = a.store.take_disk_deletes()
+    if deletes.len() > 0 { disk.delete_keys(deletes) }
+    let saves = a.store.take_disk_saves()
+    for item in move saves {
+        let evicted = disk.commit(item.0, item.1)
+        if evicted.len() > 0 { a.store.forget_disk(evicted) }
+    }
+}

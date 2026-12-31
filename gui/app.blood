@@ -45,6 +45,8 @@ pub enum Do {
     Tick
     /// Something on the page is still running: ask how it stands now.
     Poll
+    /// Use another of the GitHub CLI's accounts, in Patch alone. An empty `login` is whichever `gh` uses.
+    SwitchAccount { login: str }
     CheckUpdate
     /// Open the version that was just installed, in place of this one.
     Restart
@@ -87,7 +89,7 @@ pub enum Menu { None, Refs, Clone, State, App, Theme, Assignees, Labels, CloseRe
 pub enum Field { GoTo, Ref, File, Search, Title, Pick }
 
 /// Something only the main loop can do.
-pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 } }
+pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth }
 
 /// Where each line of a long text starts, in rows, when lines wrap at `cols` columns. One more
 /// entry than there are lines: the last is the total.
@@ -156,6 +158,19 @@ pub struct App {
     /// When the last look for a new version ended, in seconds since 1970. 0 before that.
     pub update_checked: i64
     pub restart_failed: bool
+    /// The GitHub CLI's accounts, when last looked at.
+    pub auth: patch.GhConfig
+    /// The account chosen in Patch, or nothing while it follows `gh`.
+    pub auth_pinned: str
+    /// The account that is being switched to, or `default`.
+    pub auth_switching: str
+    /// Why the last switch failed.
+    pub auth_error: str
+    /// The number of the last token that was asked for. Others come too late.
+    pub auth_id: u64
+    /// Whether GitHub refused the chosen account's token. It stays until GitHub takes one, as asking
+    /// again forgets the store's error.
+    pub auth_token_refused: bool
     pub adv: f32
     pub chores: Vec<Chore>
     /// Counts the pages visited, so each has its own scroll position.
@@ -211,7 +226,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         scale: Scale.default(), prefetch_mode: .Viewport, prefetcher: Prefetcher.new(),
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
-        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, adv: 7.2, chores: [], visit: 0, copied: "",
+        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
         compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, pad_seq: 0,
     }
@@ -236,6 +251,8 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.edits.clear()
     a.turns.clear()
     a.trouble = Trouble {}
+    a.auth_token_refused = false
+    a.prefetcher = Prefetcher.new()
     // These two are about the app.
     if !(a.menu is .App | .Theme) { a.menu = .None }
     a.menu_on = ""
@@ -339,9 +356,15 @@ pub fn App.go(mut a: App, move page: patch.Page) {
     a.arrive()
 }
 
+/// Opens a menu, or none. The account's menu has shown why a switch failed once it closes.
+pub fn App.set_menu(mut a: App, menu: Menu) {
+    if a.menu == .App && menu != .App { a.auth_error = "" }
+    a.menu = menu
+}
+
 /// Between the tabs of one pull request, the views of one file: nothing else changes.
 pub fn App.arrive(mut a: App) {
-    a.menu = .None
+    a.set_menu(.None)
     a.visit += 1
     a.visit_epoch += 1
     a.scroll = 0.0
@@ -407,17 +430,18 @@ pub fn App.act(mut a: App, move act: Do) {
         .Browse { url } => a.chores.push(.Browse { url })
         .Pop { menu } => {
             if a.draft.sending && menu is .Assignees | .Labels { return }
-            a.menu = if a.menu == menu { .None } else { menu }
+            a.set_menu(if a.menu == menu { .None } else { menu })
             a.confirm = false
+            if a.menu == .App { a.chores.push(.RefreshAuth) }
             a.ref_words = ""
             a.draft.find = ""
             a.ask()
         }
-        .Shut => { a.menu = .None; a.confirm = false; a.go_words = ""; a.file_words = ""; a.ask() }
+        .Shut => { a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.ask() }
         .Dismiss => {
             // What is typed under "Go to file" is all that keeps its results open.
             if !a.menu_visible() { a.file_words = "" }
-            a.menu = .None
+            a.set_menu(.None)
             a.confirm = false
             a.ref_words = ""
             a.draft.find = ""
@@ -460,6 +484,8 @@ pub fn App.act(mut a: App, move act: Do) {
         .Refresh => {
             a.visit_epoch += 1
             a.store.refresh(a.page_wants(), a.visit_epoch, a.now_ms)
+            // The token GitHub refused would only be refused again.
+            if !a.auth_pinned.is_empty() && a.auth_token_refused { a.chores.push(.RefreshAuth) }
         }
         .Copy { text } => { a.copied = text.clone(); a.chores.push(.Copy { text }) }
         .Split { on } => { a.split = on; a.rows.clear() }
@@ -468,6 +494,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .Window { w, h, focused } => a.window_changed(w, h, focused)
         .Tick => {}
         .Poll => { for q in move a.page.live() { a.store.poll(move q, a.now_ms) } }
+        .SwitchAccount { login } => a.switch_account(login)
         .CheckUpdate => if !a.update.is_busy() {
             a.update = .Checking { manual: true }
             a.restart_failed = false
@@ -566,6 +593,8 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
             return
         }
         if !was {
+            // Reading `gh`'s accounts asks GitHub nothing, so it doesn't wait for the rest.
+            a.chores.push(.RefreshAuth)
             let cooled = match a.last_focus_refetch_ms {
                 .None => true
                 .Some(last) => a.now_ms >= last + FOCUS_COOLDOWN_MS
@@ -582,6 +611,7 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
 /// Files an answer from a worker.
 pub fn App.land(mut a: App, move l: patch.Landed) {
     if l.gen != a.store.account_gen { a.store.land(move l, a.now_ms); return }
+    if l.key == "me" { a.note_me(l.result) }
     // Nothing on screen waits for a prefetch.
     if a.store.is_prefetching(l.key) { a.store.land(move l, a.now_ms); return }
     // An answer that replaces another may read differently. Other layouts stay.
