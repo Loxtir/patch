@@ -182,7 +182,7 @@ priv fn App.prepare_thread(mut a: App, repo: patch.RepoId, number: u64, tab: pat
     }
     if tab == .Talk || tab == .Files {
         if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
-            let tw = if tab == .Talk { width - 18.0 } else { INLINE_W - 34.0 }
+            let tw = if tab == .Talk { width - 18.0 } else { std.num.max(80.0, a.inline_w() - 34.0) }
             for i in 0..threads.len() {
                 for k in 0..threads[i].comments.len() {
                     let key = "t$i/$k"
@@ -241,6 +241,8 @@ pub fn App.diff_w(a: App) -> f32 {
 pub fn App.log_w(a: App) -> f32 { if a.is_wide() { a.full() - 256.0 - 24.0 } else { a.full() } }
 /// A conversation inside a diff.
 pub const INLINE_W: f32 = 760.0
+/// How wide one is where a diff has less room than that: 8 points and an edge on each side.
+pub fn App.inline_w(a: App) -> f32 { std.num.min(INLINE_W, a.diff_w() - 18.0) }
 /// Where the page's document starts, for scrolling to a section.
 pub fn App.doc_top(a: App) -> f32 {
     match a.page {

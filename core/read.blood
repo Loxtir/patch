@@ -211,6 +211,7 @@ priv fn read_reactions(v: std.json.Value) -> Vec<Reaction> {
 }
 
 priv fn read_comment(v: std.json.Value) -> Comment {
+    let is_minimized = flag(v, "isMinimized")
     Comment {
         by: read_actor(v, "author"),
         role: role_of(text(v, "authorAssociation")),
@@ -223,6 +224,9 @@ priv fn read_comment(v: std.json.Value) -> Comment {
         can_delete: flag(v, "viewerCanDelete"),
         can_react: flag(v, "viewerCanReact"),
         is_mine: flag(v, "viewerDidAuthor"),
+        is_pending: text(v, "state") == "PENDING" || text(v, "pullRequestReview.state") == "PENDING",
+        is_minimized,
+        minimized_reason: if is_minimized { text(v, "minimizedReason") } else { "" },
     }
 }
 

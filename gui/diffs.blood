@@ -39,7 +39,11 @@ pub fn App.talk_open(a: App, i: u64, t: patch.ReviewThread) -> bool { a.open.con
 priv fn App.talk_h(a: App, i: u64, t: patch.ReviewThread) -> f32 {
     if !a.talk_open(i, t) { return 60.0 }
     let h: f32 = 34.0
-    for k in 0..t.comments.len() { h += 52.0 + (if a.laid.get_view("t$i/$k") is .Some(d) { d.h } else { 40.0 }) }
+    for k in 0..t.comments.len() {
+        h += said_h(t.comments[k], a.inline_w())
+        if a.is_tucked(t.comments[k], "t$i/$k") { continue }
+        h += 12.0 + (if a.laid.get_view("t$i/$k") is .Some(d) { d.h } else { 40.0 })
+    }
     h + 40.0
 }
 
@@ -267,7 +271,8 @@ pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) 
         if open {
             for k in 0..t.comments.len() {
                 let c = t.comments[k]
-                v.row("h$k", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => who_said(l, c, mut v) }
+                who_said(a, l, k, c, "t$i/$k", a.inline_w(), 16.0, mut v) { mut _v => {} }
+                if a.is_tucked(c, "t$i/$k") { continue }
                 v.col("b$k", ui.Box { pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 12.0, specified: true } }) { mut v => paper(a, l, mut v, "t$i/$k") }
             }
             rule(mut v, "r", l.soft)
@@ -281,15 +286,6 @@ pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) 
         on_act(mut v, .Flip { key: "talk/$i" })
     }
 }
-
-/// The picture, name and time on top of a comment.
-pub fn who_said(l: Look, c: patch.Comment, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    avatar(mut v, l, "p", c.by, 24.0)
-    link(mut v, "n", c.by.login, bold(14.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${c.by.login}" })
-    line(mut v, "at", patch.when(c.at, l.now), regular(14.0), l.muted, .Fill)
-    if !c.role.is_empty() { outline_pill(mut v, "role", c.role, l.muted, l.border) }
-}
-
 
 /// The changed files as folders. A folder that only holds one other folder shares its row.
 pub fn diff_tree(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {

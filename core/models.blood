@@ -287,6 +287,12 @@ pub struct Comment {
     pub can_delete: bool = false
     pub can_react: bool = false
     pub is_mine: bool = false
+    /// Whether this review or inline review comment is still an unpublished draft (`state == PENDING`).
+    pub is_pending: bool = false
+    /// Whether this comment or review has been hidden/minimized on GitHub (`isMinimized`).
+    pub is_minimized: bool = false
+    /// Why it was minimized, as returned by GitHub (e.g. `"outdated"`, `"off-topic"`, `"resolved"`, `"spam"`, `"abuse"`, `"duplicate"`), or `""`.
+    pub minimized_reason: str = ""
 }
 
 @derive(Copy, Eq, Show)
