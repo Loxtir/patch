@@ -4,7 +4,11 @@ namespace patch_gui
 
 /// A colour by its part, so a change of theme needs no new layout.
 @derive(Copy, Eq)
-pub enum Ink { Fg, Muted, Accent, Tone { tone: syntax.Tone }, Code, Subtle, Canvas, Border, Soft, Alert { kind: patch.AlertKind }, Clear, Hex { hex: u32 } }
+pub enum Ink {
+    Fg, Muted, Accent, Tone { tone: syntax.Tone }, Code, Subtle, Canvas, Border, Soft, Alert { kind: patch.AlertKind }, Clear, Hex { hex: u32 }
+    /// The colours of a diff: a line, its number, and the words that changed.
+    AddLine, AddNum, AddWord, DelLine, DelNum, DelWord
+}
 
 pub enum Mark {
     Words { x: f32, y: f32, w: f32, text: str, font: ui.Font, ink: Ink }
@@ -129,7 +133,8 @@ priv fn blocks_lean(list: Vec<patch.Block>) -> Lean {
             .Table { rows } => { for row in rows { for c in row { l = l.and(inline_lean(c.text)) } } }
             .Details { summary, blocks: inner, .. } => l = l.and(inline_lean(summary)).and(blocks_lean(inner))
             .Video { title, .. } => l = l.and(Lean.of(title))
-            .Code { .. } | .Suggestion { .. } | .Rule => {}
+            .Suggestion { lines } => { for x in lines { l = l.and(Lean.of(x.text)) } }
+            .Code { .. } | .Rule => {}
         }
     }
     l
@@ -163,6 +168,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 }
             }
             .Para { side, text } => y += flow(mut p, text, x, y, w, Way { side, ..way }, mut r, sh, facts)
+            .Suggestion { lines } => y += suggestion(mut p, lines, x, y, w, way.lean, mut r, sh)
             .Code { lines } => y += code_block(mut p, lines, x, y, w, way.size, way.lean, mut r, sh)
             .List { ordered, start, items } => {
                 y += list_block(mut p, ordered, start, items, x, y, w, way, mut r, sh, facts)
@@ -211,7 +217,6 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 p.marks.push(.Video { x: vx, y, w: vw, h: vh, url: url.clone(), poster: poster.clone(), title: title.clone() })
                 y += vh
             }
-            .Suggestion { .. } => {}
         }
     }
     y - y0
@@ -311,7 +316,7 @@ priv fn code_block(mut p: Pen, lines: Vec<patch.CodeLine>, x: f32, y0: f32, w: f
     let y = y0 + 16.0
     for l in lines {
         let n = patch.rows_for(l.text, cols)
-        code_line(mut p, l, x + 16.0, y, adv, row, cols, font, lean, mut r, sh)
+        code_line(mut p, l.text, l.tones, x + 16.0, y, adv, row, cols, font, lean, mut r, sh)
         y += row * n.to_f32()
     }
     let h = y + 16.0 - y0
@@ -319,14 +324,103 @@ priv fn code_block(mut p: Pen, lines: Vec<patch.CodeLine>, x: f32, y0: f32, w: f
     h
 }
 
+priv const SUGGESTION_HEAD: f32 = 32.0
+/// The room above and below the text of a suggested line.
+priv const SUGGESTION_PAD: f32 = 3.0
+
+/// A change that a reviewer suggests: a small diff in a box of its own, whose long lines go on below.
+priv fn suggestion(mut p: Pen, lines: Vec<patch.SuggestionLine>, x: f32, y0: f32, w: f32, lean: Lean, mut r: Ruler, sh: ui.Window) -> f32 needs { ui.WindowHost } {
+    let adv = r.mono(sh)
+    let font = mono(12.0)
+    // GitHub numbers these lines in one column. Two are only needed where a line has another number
+    // than it had.
+    let most: u64 = 0
+    let two = false
+    for l in lines {
+        most = std.num.max(most, std.num.max(l.old_line, l.new_line))
+        if l.old_line > 0 && l.new_line > 0 && l.old_line != l.new_line { two = true }
+    }
+    let column: f32 = if most == 0 { 0.0 } else { std.num.max("$most".len(), 3).to_f32() * adv + 16.0 }
+    let gutter = if two { column * 2.0 } else { column }
+    // Deep in lists there can be less room than the numbers take. There it sticks out of the page.
+    let w = std.num.max(w, gutter + 32.0 + adv * 8.0)
+    let cols = columns(w - gutter - 32.0, adv)
+    // Everything is inside the border.
+    let (left, wide) = (x + 1.0, w - 2.0)
+    let at = p.marks.len()
+    let title = regular(12.0)
+    p.marks.push(.Words { x: x + 9.0, y: y0 + 7.0, w: r.width(sh, "Suggested change", title), text: "Suggested change", font: title, ink: .Muted })
+    let y = y0 + SUGGESTION_HEAD
+    p.marks.push(.Slab { x: left, y, w: wide, h: 1.0, fill: .Border, edge: .Clear, radius: 0.0 })
+    y += 1.0
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let h = patch.rows_for(l.text, cols).to_f32() * ROW + SUGGESTION_PAD * 2.0
+        let (fill, num, word, sign): (Ink, Ink, Ink, str) = match l.kind {
+            .Del => (.DelLine, .DelNum, .DelWord, "-")
+            .Add => (.AddLine, .AddNum, .AddWord, "+")
+            .Same => (.Canvas, .Canvas, .Clear, "")
+        }
+        if i + 1 == lines.len() {
+            // The last line has the box's round corners at its bottom.
+            p.marks.push(.Slab { x: left, y, w: wide, h, fill, edge: .Clear, radius: 5.0 })
+            p.marks.push(.Slab { x: left, y, w: wide, h: h - 6.0, fill, edge: .Clear, radius: 0.0 })
+            if gutter > 0.0 {
+                p.marks.push(.Slab { x: left, y, w: gutter, h, fill: num, edge: .Clear, radius: 5.0 })
+                p.marks.push(.Slab { x: left, y, w: gutter, h: h - 6.0, fill: num, edge: .Clear, radius: 0.0 })
+                p.marks.push(.Slab { x: left + 6.0, y, w: gutter - 6.0, h, fill: num, edge: .Clear, radius: 0.0 })
+            }
+        } else {
+            p.marks.push(.Slab { x: left, y, w: wide, h, fill, edge: .Clear, radius: 0.0 })
+            if gutter > 0.0 { p.marks.push(.Slab { x: left, y, w: gutter, h, fill: num, edge: .Clear, radius: 0.0 }) }
+        }
+        let ty = y + SUGGESTION_PAD
+        let old = if l.kind == .Add { 0 } else { l.old_line }
+        let new = if l.kind == .Del || !two && old > 0 { 0 } else { l.new_line }
+        for n in [(old, left + column), (new, left + gutter)] {
+            if n.0 == 0 { continue }
+            let nw = "${n.0}".len().to_f32() * adv
+            p.marks.push(.Words { x: n.1 - 8.0 - nw, y: ty + 2.0, w: nw, text: "${n.0}", font, ink: .Muted })
+        }
+        let tx = left + gutter + 22.0
+        if !sign.is_empty() {
+            p.marks.push(.Words { x: tx - 15.0, y: ty + 2.0, w: adv, text: sign, font, ink: .Fg })
+            for part in stressed(l.text, l.from, l.to, cols) {
+                p.marks.push(.Slab { x: tx + part.0.to_f32() * adv, y: ty + part.1.to_f32() * ROW + 1.0, w: part.2.to_f32() * adv, h: ROW - 2.0, fill: word, edge: .Clear, radius: 3.0 })
+            }
+        }
+        code_line(mut p, l.text, l.tones, tx, ty + 2.0, adv, ROW, cols, font, lean, mut r, sh)
+        y += h
+    }
+    y += 1.0
+    let _ = try p.marks.insert(at, .Slab { x, y: y0, w, h: y - y0, fill: .Subtle, edge: .Border, radius: 6.0 })
+    y - y0
+}
+
+/// Where the bytes `from..to` of a line of code are when it is wrapped at `cols`: a column, a row and
+/// how many columns, for each row they are on.
+pub fn stressed(s: str, from: u64, to: u64, cols: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    if to <= from { return out }
+    let c = patch.cells(s[0..from].clone())
+    let stop = c + patch.cells(s[from..to].clone())
+    while c < stop {
+        let row = c / cols
+        let end = std.num.min((row + 1) * cols, stop)
+        out.push((c - row * cols, row, end - c))
+        c = end
+    }
+    out
+}
+
 pub fn columns(w: f32, adv: f32) -> u64 {
     if !(adv > 0.5) || w < adv * 8.0 { return 8 }
     (w / adv).to_u64()
 }
 
-priv fn code_line(mut p: Pen, l: patch.CodeLine, x: f32, y: f32, adv: f32, row: f32, cols: u64, font: ui.Font, lean: Lean, mut r: Ruler, sh: ui.Window) needs { ui.WindowHost } {
-    let own = Lean.of(l.text).or(lean)
-    patch.each_run(l.text, l.tones, cols, { (col: u64, line: u64, s: str, tone: syntax.Tone) -> () =>
+priv fn code_line(mut p: Pen, text: str, tones: Vec<syntax.Span>, x: f32, y: f32, adv: f32, row: f32, cols: u64, font: ui.Font, lean: Lean, mut r: Ruler, sh: ui.Window) needs { ui.WindowHost } {
+    let own = Lean.of(text).or(lean)
+    patch.each_run(text, tones, cols, { (col: u64, line: u64, s: str, tone: syntax.Tone) -> () =>
         if has_script(s) {
             for g in grid_parts(r.parts(s, font, own), font.face) {
                 let f = ui.Font { face: g.face, ..font }

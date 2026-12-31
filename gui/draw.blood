@@ -433,6 +433,12 @@ priv fn ink_color(l: Look, i: Ink) -> ui.Color {
         }
         .Clear => ui.Color.clear()
         .Hex { hex } => rgb(hex)
+        .AddLine => l.add_line
+        .AddNum => l.add_num
+        .AddWord => l.add_word
+        .DelLine => l.del_line
+        .DelNum => l.del_num
+        .DelWord => l.del_word
     }
 }
 

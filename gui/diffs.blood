@@ -204,15 +204,10 @@ priv fn line_text(a: App, l: Look, r: patch.DiffRow, x: f32, y: f32, cols: u64, 
     }
     if r.to > r.from {
         let (_, _, word) = shades(l, r.kind)
-        let c = patch.cells(r.text[0..r.from].clone())
-        let stop = c + patch.cells(r.text[r.from..r.to].clone())
-        while c < stop {
-            let row = c / cols
-            let to = if (row + 1) * cols < stop { (row + 1) * cols } else { stop }
+        for part in stressed(r.text, r.from, r.to, cols) {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect { x: x + (c - row * cols).to_f32() * a.adv, y: y + row.to_f32() * ROW + 1.0, w: (to - c).to_f32() * a.adv, h: ROW - 2.0 }, fill: word, radius: 3.0,
+                at: ui.Rect { x: x + part.0.to_f32() * a.adv, y: y + part.1.to_f32() * ROW + 1.0, w: part.2.to_f32() * a.adv, h: ROW - 2.0 }, fill: word, radius: 3.0,
             })
-            c = to
         }
     }
     let sign = match r.kind { .Added => "+", .Removed => "-", _ => "" }
