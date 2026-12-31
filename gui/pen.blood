@@ -125,7 +125,8 @@ priv fn blocks_lean(list: Vec<patch.Block>) -> Lean {
             .List { items, .. } => { for x in items { l = l.and(blocks_lean(x.blocks)) } }
             .Quote { blocks: inner } | .Alert { blocks: inner, .. } => l = l.and(blocks_lean(inner))
             .Table { rows } => { for row in rows { for c in row { l = l.and(inline_lean(c.text)) } } }
-            .Details { summary, blocks: inner } => l = l.and(inline_lean(summary)).and(blocks_lean(inner))
+            .Details { summary, blocks: inner, .. } => l = l.and(inline_lean(summary)).and(blocks_lean(inner))
+            .Video { title, .. } => l = l.and(Lean.of(title))
             .Code { .. } | .Rule => {}
         }
     }
@@ -185,7 +186,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 y += 4.0
                 gap = 24.0
             }
-            .Details { summary, blocks: inner } => {
+            .Details { summary, blocks: inner, .. } => {
                 p.folds += 1
                 let key = "${facts.key}/fold${p.folds}"
                 let is_open = facts.open.contains(key)
@@ -195,6 +196,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 y += h
                 if is_open && inner.len() > 0 { y += 8.0; y += blocks(mut p, inner, x, y, w, way, mut r, sh, facts) }
             }
+            .Video { .. } => {}
         }
     }
     y - y0

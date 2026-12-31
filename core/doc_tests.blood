@@ -37,7 +37,8 @@ fn shape(blocks: Vec<patch.Block>) -> str {
                 out.push(")")
             }
             .Rule => out.push("rule")
-            .Details { summary, blocks: inner } => out.push("details(${inline(summary)}: ${shape(inner)})")
+            .Details { summary, blocks: inner, open } => out.push(if open { "details*(${inline(summary)}: ${shape(inner)})" } else { "details(${inline(summary)}: ${shape(inner)})" })
+            .Video { url, title, .. } => out.push("video($title<$url>)")
         }
     }
     out
@@ -97,7 +98,7 @@ test "centred images and their links" {
 }
 
 test "broken HTML ends" {
-    for bad in ["<", "<p", "<p>x", "</p>", "<ul><li>", "<table><tr><td>x", "<details>", "<a href=\"", "<!-- x", "<h1></div>x", "<b></i></b>"] {
+    for bad in ["<", "<p", "<p>x", "</p>", "<ul><li>", "<table><tr><td>x", "<details>", "<a href=\"", "<!-- x", "<h1></div>x", "<b></i></b>", "<video", "<video src=\"https://example.com/a.mp4\"", "<video><source src=\"https://example.com/a.mp4\">"] {
         let _ = read(bad)
     }
 }
@@ -168,4 +169,88 @@ test "images are asked for by where they are" {
     assert asked("assets/icon.svg") == "nothing"
     assert patch.raw_on_api("https://github.com/a/b/raw/main/i/x.png") is .Some("https://api.github.com/repos/a/b/contents/i/x.png?ref=main")
     assert patch.raw_on_api("https://github.com/a/b/blob/main/x.png") is .None
+}
+
+test "GitHub video attachment in open details" {
+    let html = "<details open=\"\" class=\"details-reset border rounded-2\"><summary class=\"tmp-px-3 py-2\"><svg class=\"octicon octicon-device-camera-video\"><path d=\"M\"/></svg><span class=\"m-1\">blood-launch-web.mp4</span><span class=\"dropdown-caret\"></span></summary><video src=\"https://private-user-images.githubusercontent.com/123/blood-launch-web.mp4?jwt=tok\" data-canonical-src=\"https://private-user-images.githubusercontent.com/123/blood-launch-web.mp4?jwt=tok\" controls=\"controls\" muted=\"muted\" style=\"max-height:640px; min-height: 200px\"></video></details>"
+    let d = patch.Doc.from_html(html)
+    assert d.blocks.len() == 1
+    let .Details { open, summary, blocks } = d.blocks[0] else { assert false; return }
+    assert open
+    assert patch.plain(summary) == "blood-launch-web.mp4"
+    assert blocks.len() == 1
+    let .Video { url, poster, title, side, width, height } = blocks[0] else { assert false; return }
+    assert url == "https://private-user-images.githubusercontent.com/123/blood-launch-web.mp4?jwt=tok"
+    assert poster.is_empty()
+    assert title == "blood-launch-web.mp4"
+    assert side == .Left
+    assert width == 0 && height == 0
+}
+
+test "video source element, poster, dimensions and Doc.images" {
+    let html = "<div align=\"center\"><video poster=\"https://example.com/thumb.png\" width=\"1280\" height=\"720\"><source src=\"https://example.com/clip.webm\" type=\"video/webm\"><a href=\"https://example.com/clip.webm\">fallback</a></video></div>"
+    let d = patch.Doc.from_html(html)
+    assert d.blocks.len() == 1
+    let .Video { url, poster, title, side, width, height } = d.blocks[0] else { assert false; return }
+    assert url == "https://example.com/clip.webm"
+    assert poster == "https://example.com/thumb.png"
+    assert title == "clip.webm"
+    assert side == .Center
+    assert width == 1280 && height == 720
+    let imgs = d.images()
+    assert imgs.len() == 1 && imgs[0] == "https://example.com/thumb.png"
+}
+
+test "relative video and poster resolve against Place" {
+    let place = patch.Place { repo: patch.RepoId { owner: "a", name: "b" }, rev: "main", dir: "docs" }
+    let d = patch.Doc.from_file("<video src=\"demo.mp4\" poster=\"thumb.png\"></video>", place)
+    assert d.blocks.len() == 1
+    let .Video { url, poster, title, .. } = d.blocks[0] else { assert false; return }
+    assert url == "https://api.github.com/repos/a/b/contents/docs/demo.mp4?ref=main"
+    assert poster == "https://api.github.com/repos/a/b/contents/docs/thumb.png?ref=main"
+    assert title == "demo.mp4"
+    let imgs = d.images()
+    assert imgs.len() == 1 && imgs[0] == "https://api.github.com/repos/a/b/contents/docs/thumb.png?ref=main"
+}
+
+test "video rejects unsafe schemes and falls back to children" {
+    assert patch.Doc.from_html("<video src=\"javascript:alert(1)\"></video>").blocks.len() == 0
+    assert patch.Doc.from_html("<video src=\"data:video/mp4;base64,AA==\"></video>").blocks.len() == 0
+    assert read("<video src=\"javascript:alert(1)\"><p>Fallback</p></video>") == "p(Fallback)"
+    let d = patch.Doc.from_html("<video src=\"https://example.com/a.mp4\" poster=\"javascript:alert(1)\"></video>")
+    let .Video { url, poster, .. } = d.blocks[0] else { assert false; return }
+    assert url == "https://example.com/a.mp4"
+    assert poster.is_empty()
+}
+
+test "details open attribute and video title fallbacks" {
+    let closed = patch.Doc.from_html("<details class=\"a open b\"><summary>More</summary><p>in</p></details>")
+    let .Details { open: c_open, .. } = closed.blocks[0] else { assert false; return }
+    assert !c_open
+
+    let open_bare = patch.Doc.from_html("<details open><summary>demo-clip.mp4</summary><video src=\"https://github.com/user-attachments/assets/550e8400-e29b-41d4-a716-446655440000\"></video></details>")
+    let .Details { open: o_open, blocks: o_blocks, .. } = open_bare.blocks[0] else { assert false; return }
+    assert o_open
+    let .Video { title: t_sum, .. } = o_blocks[0] else { assert false; return }
+    assert t_sum == "demo-clip.mp4"
+
+    let standalone_uuid = patch.Doc.from_html("<video src=\"https://github.com/user-attachments/assets/550e8400-e29b-41d4-a716-446655440000\"></video>")
+    let .Video { title: t_def, .. } = standalone_uuid.blocks[0] else { assert false; return }
+    assert t_def == "Video"
+
+    let explicit = patch.Doc.from_html("<video src=\"https://example.com/a.mp4\" title=\"Walkthrough\"></video>")
+    let .Video { title: t_exp, .. } = explicit.blocks[0] else { assert false; return }
+    assert t_exp == "Walkthrough"
+
+    let aria = patch.Doc.from_html("<video data-canonical-src=\"https://example.com/b.mp4\" aria-label=\"Aria Clip\"></video>")
+    let .Video { url: u_aria, title: t_aria, .. } = aria.blocks[0] else { assert false; return }
+    assert u_aria == "https://example.com/b.mp4" && t_aria == "Aria Clip"
+
+    let second_src = patch.Doc.from_html("<video><source src=\"javascript:alert(1)\"><source src=\"https://example.com/second.mov\"></video>")
+    let .Video { url: u_sec, title: t_sec, .. } = second_src.blocks[0] else { assert false; return }
+    assert u_sec == "https://example.com/second.mov" && t_sec == "second.mov"
+
+    assert read("<p>Before <span><video src=\"https://example.com/a.mp4\"></video></span> after</p>") == "p(Before) video(a.mp4<https://example.com/a.mp4>) p(after)"
+    assert read("<video src=\"https://example.com/self.mp4\"/>") == "video(self.mp4<https://example.com/self.mp4>)"
+    assert read("<table><tr><td><video src=\"https://example.com/cell.mp4\"></video></td></tr></table>") == "table(cell.mp4<https://example.com/cell.mp4>,/)"
 }
