@@ -5,6 +5,11 @@ namespace patch_gui
 @derive(Copy, Eq, Show)
 pub enum Anchor { Start, Middle, End }
 
+/// The kind of letters a `font-family` asks for. Patch has a font of each kind, at five weights
+/// (sans also light); a family it doesn't have falls back to the next one in the list, then sans.
+@derive(Copy, Eq, Show)
+pub enum Family { Sans, Serif, Mono }
+
 /// One piece of text in one look. Lengths are in the units of the drawing's `viewBox`.
 pub struct SvgText {
     pub text: str
@@ -15,8 +20,9 @@ pub struct SvgText {
     pub anchor: Anchor
     pub joins: bool
     pub size: f32
-    pub heavy: bool
-    pub mono: bool
+    /// The CSS weight, 100 to 900: 400 is normal and 700 bold.
+    pub weight: u16
+    pub family: Family
     pub color: u32
     pub alpha: f32
     /// The width it is stretched or squeezed to, or 0 for its own.
@@ -48,8 +54,8 @@ priv struct Brush {
     color: u32 = 0
     alpha: f64 = 1.0
     size: f64 = 16.0
-    heavy: bool = false
-    mono: bool = false
+    weight: u16 = 400
+    family: Family = Family.Sans
     anchor: Anchor = Anchor.Start
     /// How far below the given point the baseline is, in font sizes.
     drop: f64 = 0.0
@@ -68,6 +74,7 @@ pub fn read_texts(data: [u8], port: svg.Viewport) -> Vec<SvgText> {
     let scan = xml.Scanner.new()
     scan.push(data)
     scan.finish()
+    let grads = gradient_colors(data)
     let open: Vec<Brush> = [Brush { tf: svg.tf_identity() }]
     let at = Pencil {}
     let total_bytes: u64 = 0
@@ -77,7 +84,7 @@ pub fn read_texts(data: [u8], port: svg.Viewport) -> Vec<SvgText> {
         let .Token { token } = step else { break }
         match token.kind {
             .StartTag | .EmptyTag => {
-                let brush = read_tag(token, scan.buffer(), open[open.len() - 1], port, open.len() == 1, mut at)
+                let brush = read_tag(token, scan.buffer(), open[open.len() - 1], port, open.len() == 1, mut at, grads)
                 if token.kind is .StartTag {
                     if open.len() >= MOST_DEPTH { break }
                     open.push(brush)
@@ -93,7 +100,7 @@ pub fn read_texts(data: [u8], port: svg.Viewport) -> Vec<SvgText> {
 }
 
 /// The look inside an element. A `<text>` or `<tspan>` also moves the pencil.
-priv fn read_tag(token: xml.Token, buf: [u8], outer: Brush, port: svg.Viewport, is_root: bool, mut at: Pencil) -> Brush {
+priv fn read_tag(token: xml.Token, buf: [u8], outer: Brush, port: svg.Viewport, is_root: bool, mut at: Pencil, grads: Map<str, u32>) -> Brush {
     let b = outer
     let name = std.text.from_utf8_lossy(token.local(buf))
     match name {
@@ -110,14 +117,14 @@ priv fn read_tag(token: xml.Token, buf: [u8], outer: Brush, port: svg.Viewport, 
     }
     for p in props {
         if p.0 == "transform" { b.tf = svg.tf_mul(b.tf, svg.parse_transform(std.bytes.of_str(p.1), svg.Span { start: 0, end: p.1.len() })) }
-        else { paint(mut b, outer, p.0, p.1) }
+        else { paint(mut b, outer, p.0, p.1, grads) }
     }
     // What `style` says goes before the attributes.
     for p in props {
         if p.0 != "style" { continue }
         for one in p.1.split(";") {
             let cut = one.find(":") catch { _ => continue }
-            paint(mut b, outer, std.text.ascii_lower_str(one[0..cut].trim()), one[(cut + 1)..one.len()].clone().replace("!important", ""))
+            paint(mut b, outer, std.text.ascii_lower_str(one[0..cut].trim()), one[(cut + 1)..one.len()].clone().replace("!important", ""), grads)
         }
     }
     // Text in a drawing inside the drawing would need that one's own scale.
@@ -144,8 +151,9 @@ priv fn read_tag(token: xml.Token, buf: [u8], outer: Brush, port: svg.Viewport, 
     b
 }
 
-/// Takes in one property. `outer` is the look around the element.
-priv fn paint(mut b: Brush, outer: Brush, key: str, raw: str) {
+/// Takes in one property. `outer` is the look around the element, and `grads` the colour each
+/// gradient comes to.
+priv fn paint(mut b: Brush, outer: Brush, key: str, raw: str, grads: Map<str, u32>) {
     let v = raw.trim()
     let low = std.text.ascii_lower_str(v)
     match key {
@@ -154,6 +162,8 @@ priv fn paint(mut b: Brush, outer: Brush, key: str, raw: str) {
                 .Some(.None) => b.filled = false
                 .Some(.Color(c)) => { b.fill = hex_of(c); b.color_alpha = c.a.to_f64() / 255.0; b.filled = c.a > 0 }
                 .Some(.CurrentColor) => { b.fill = b.color; b.color_alpha = 1.0; b.filled = true }
+                // Text is drawn in one colour, so a gradient's is the one its stops come to.
+                .Some(.Url(at)) => if grads.lookup(v[at.start..at.end]) is .Some(c) { b.fill = c; b.color_alpha = 1.0; b.filled = true }
                 _ => {}
             }
         }
@@ -162,11 +172,14 @@ priv fn paint(mut b: Brush, outer: Brush, key: str, raw: str) {
         "opacity" => { if length(v, 0.0, 1.0) is .Some(n) { b.alpha = outer.alpha * std.num.clamp(n, 0.0, 1.0) } }
         "font-size" => { if length(v, outer.size, outer.size) is .Some(n) { b.size = n } }
         "font-weight" => {
-            if low == "bold" || low == "bolder" { b.heavy = true }
-            else if low == "normal" || low == "lighter" { b.heavy = false }
-            else if length(low, 0.0, 0.0) is .Some(n) { b.heavy = n >= 600.0 }
+            if low == "bold" { b.weight = 700 }
+            else if low == "normal" { b.weight = 400 }
+            // As CSS has them: a step heavier or lighter than the text around.
+            else if low == "bolder" { b.weight = if outer.weight < 350 { 400 } else if outer.weight < 550 { 700 } else { 900 } }
+            else if low == "lighter" { b.weight = if outer.weight < 550 { 100 } else if outer.weight < 750 { 400 } else { 700 } }
+            else if length(low, 0.0, 0.0) is .Some(n) { if n >= 1.0 && n <= 1000.0 { b.weight = n.to_u64().to_u16() } }
         }
-        "font-family" => b.mono = low.contains("mono") || low.contains("consolas") || low.contains("menlo") || low.contains("courier")
+        "font-family" => b.family = family_of(low)
         "text-anchor" => match low { "start" => b.anchor = .Start, "middle" => b.anchor = .Middle, "end" => b.anchor = .End, _ => {} }
         "dominant-baseline" | "alignment-baseline" => match low {
             "central" => b.drop = 0.35
@@ -181,6 +194,61 @@ priv fn paint(mut b: Brush, outer: Brush, key: str, raw: str) {
         "visibility" => { if low == "hidden" || low == "collapse" { b.hidden = true } }
         _ => {}
     }
+}
+
+/// The colour each gradient of a drawing comes to, by its `id`: its stops' colours mixed evenly.
+pub fn gradient_colors(data: [u8]) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    if !std.text.from_utf8_lossy(data).contains("Gradient") { return out }
+    let scan = xml.Scanner.new()
+    scan.push(data)
+    scan.finish()
+    let id = ""
+    let stops: Vec<u32> = []
+    loop {
+        // A broken end keeps the gradients before it.
+        let step = scan.next() catch { _ => break }
+        let .Token { token } = step else { break }
+        let buf = scan.buffer()
+        let name = std.text.from_utf8_lossy(token.local(buf))
+        let is_grad = name == "linearGradient" || name == "radialGradient"
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if is_grad { id = attr_of(token, buf, "id"); stops.clear() }
+                else if name == "stop" && !id.is_empty() {
+                    let c = attr_of(token, buf, "stop-color")
+                    for one in attr_of(token, buf, "style").split(";") {
+                        let cut = one.find(":") catch { _ => continue }
+                        if std.text.ascii_lower_str(one[0..cut].trim()) == "stop-color" { c = one[(cut + 1)..one.len()].trim() }
+                    }
+                    if svg.parse_color(std.bytes.of_str(c), svg.Span { start: 0, end: c.len() }) is .Some(rgba) { stops.push(hex_of(rgba)) }
+                }
+            }
+            .EndTag => {
+                if is_grad && !id.is_empty() {
+                    if stops.len() > 0 { out.insert(id.clone(), mix(stops)) }
+                    id = ""
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The value of attribute `key` of a tag, or nothing.
+priv fn attr_of(token: xml.Token, buf: [u8], key: str) -> str {
+    let it = token.attrs(buf)
+    while it.next(buf) is .Some(a) { if std.text.from_utf8_lossy(a.local(buf)) == key { return a.value(buf) } }
+    ""
+}
+
+/// Colours mixed evenly.
+priv fn mix(colors: Vec<u32>) -> u32 {
+    let (r, g, b): (u32, u32, u32) = (0, 0, 0)
+    for c in colors { r += c >> 16 & 0xFF; g += c >> 8 & 0xFF; b += c & 0xFF }
+    let n = colors.len().to_u32()
+    (r / n) << 16 | (g / n) << 8 | b / n
 }
 
 priv fn hex_of(c: svg.Rgba8) -> u32 { c.r.to_u32() << 16 | c.g.to_u32() << 8 | c.b.to_u32() }
@@ -219,7 +287,7 @@ priv fn put_text(mut out: Vec<SvgText>, mut total_bytes: u64, mut at: Pencil, b:
     let p = b.tf.apply(at.x + at.dx, at.y)
     out.push(SvgText {
         text, x: (if at.fresh { p.x } else { at.dx * sx }).to_f32(), y: (p.y + b.drop * b.size * sy).to_f32(), anchor: b.anchor, joins: !at.fresh,
-        size: (b.size * sy).to_f32(), heavy: b.heavy, mono: b.mono, color: b.fill, alpha: alpha.to_f32(), length: (at.length * sx).to_f32(),
+        size: (b.size * sy).to_f32(), weight: b.weight, family: b.family, color: b.fill, alpha: alpha.to_f32(), length: (at.length * sx).to_f32(),
     })
     at.fresh = false
     at.dx = 0.0
@@ -227,8 +295,30 @@ priv fn put_text(mut out: Vec<SvgText>, mut total_bytes: u64, mut at: Pencil, b:
 }
 
 pub fn SvgText.font(t: SvgText, size: f32) -> ui.Font {
-    let f = if t.mono { mono(size) } else if t.heavy { bold(size) } else { regular(size) }
+    let f = ui.Font.sized(size, svg_face(t.family, t.weight))
     if t.face == 0 { f } else { ui.Font { face: t.face, ..f } }
+}
+
+/// The window's own face nearest to the text's: what a script's font is chosen to look like.
+priv fn SvgText.near_face(t: SvgText) -> u8 {
+    if t.family == .Mono { ui.FACE_MONO } else { svg_face(.Sans, t.weight) }
+}
+
+/// What a `font-family` list asks for: the first family in it that Patch knows the kind of.
+pub fn family_of(list: str) -> Family {
+    for one in std.text.ascii_lower_str(list).split(",") {
+        // "Arial Unicode MS" isn't a font for code.
+        let name = one.trim().replace("\"", "").replace("'", "").replace("unicode", "")
+        if has_any(name, ["mono", "consolas", "menlo", "monaco", "courier", "code", "inconsolata", "hack"]) { return .Mono }
+        if name.contains("sans") || has_any(name, ["system-ui", "apple-system", "blinkmacsystemfont", "segoe", "arial", "helvetica", "verdana", "geneva", "tahoma", "trebuchet", "roboto", "inter", "ubuntu", "cantarell"]) { return .Sans }
+        if name.contains("serif") || has_any(name, ["times", "georgia", "garamond", "palatino", "cambria", "baskerville", "didot", "charter", "book antiqua"]) { return .Serif }
+    }
+    .Sans
+}
+
+priv fn has_any(name: str, words: Vec<str>) -> bool {
+    for w in words { if name.contains(w) { return true } }
+    false
 }
 
 /// Cuts the pieces where their script changes. What was cut off joins the piece before it.
@@ -238,7 +328,7 @@ pub fn cut_scripts(mut texts: Vec<SvgText>, scripts: Scripts) {
     if !any { return }
     let out: Vec<SvgText> = []
     for t in move std.mem.take(mut texts) {
-        let parts = face_spans(t.text, t.font(1.0).face, Lean.of(t.text), { script, c, face => scripts.face(script, c, face) })
+        let parts = face_spans(t.text, t.near_face(), Lean.of(t.text), { script, c, face => scripts.face(script, c, face) })
         for i in 0..parts.len() {
             let one = t.clone()
             one.text = parts[i].0.clone()
@@ -274,8 +364,10 @@ pub fn line_up(mut texts: Vec<SvgText>, natural: Vec<f32>) {
         let end = i + 1
         while end < texts.len() && texts[end].joins { end += 1 }
         let all: f32 = 0.0
+        let is_mixed = false
+        for k in (i + 1)..end { if texts[k].font(1.0).face != texts[i].font(1.0).face { is_mixed = true } }
         // Pieces of several faces can't be spaced out to a length, but they mustn't be longer.
-        if texts[i].length > 0.0 && end > i + 1 && texts[i + 1].face != texts[i].face {
+        if texts[i].length > 0.0 && is_mixed {
             let sum: f32 = 0.0
             for k in i..end { sum += wide[k] + (if k > i { texts[k].x } else { 0.0 }) }
             let by = if sum > texts[i].length { texts[i].length / sum } else { 1.0 }
