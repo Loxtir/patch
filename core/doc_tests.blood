@@ -206,11 +206,66 @@ test "relative video and poster resolve against Place" {
     let d = patch.Doc.from_file("<video src=\"demo.mp4\" poster=\"thumb.png\"></video>", place)
     assert d.blocks.len() == 1
     let .Video { url, poster, title, .. } = d.blocks[0] else { assert false; return }
-    assert url == "https://api.github.com/repos/a/b/contents/docs/demo.mp4?ref=main"
+    assert url == "https://github.com/a/b/raw/main/docs/demo.mp4"
     assert poster == "https://api.github.com/repos/a/b/contents/docs/thumb.png?ref=main"
     assert title == "demo.mp4"
     let imgs = d.images()
     assert imgs.len() == 1 && imgs[0] == "https://api.github.com/repos/a/b/contents/docs/thumb.png?ref=main"
+
+    assert place.video("../media/demo.mp4") == "https://github.com/a/b/raw/main/media/demo.mp4"
+    assert place.video("/a/b/raw/main/demo.mp4") == "https://github.com/a/b/raw/main/demo.mp4"
+    assert place.video("/user-attachments/assets/123") == "https://github.com/user-attachments/assets/123"
+    assert place.video("//cdn.example.com/clip.mp4") == "https://cdn.example.com/clip.mp4"
+    assert place.video("https://example.com/clip.mp4") == "https://example.com/clip.mp4"
+
+    let head_place = patch.Place { repo: patch.RepoId { owner: "a", name: "b" }, rev: "", dir: "docs" }
+    assert head_place.video("demo.mp4") == "https://github.com/a/b/raw/HEAD/docs/demo.mp4"
+
+    let enc_place = patch.Place { repo: patch.RepoId { owner: "a", name: "b" }, rev: "feat/my branch", dir: "docs" }
+    assert enc_place.video("my clip.mp4") == "https://github.com/a/b/raw/feat/my%20branch/docs/my%20clip.mp4"
+}
+
+test "video only uses direct source children and skips nested containers" {
+    let pic = patch.Doc.from_html("<video><picture><source src=\"img.webp\"></picture><source src=\"https://example.com/v.mp4\"></video>")
+    assert pic.blocks.len() == 1
+    let .Video { url: u_pic, title: t_pic, .. } = pic.blocks[0] else { assert false; return }
+    assert u_pic == "https://example.com/v.mp4" && t_pic == "v.mp4"
+
+    let tmpl = patch.Doc.from_html("<video><template><source src=\"https://example.com/bad.mp4\"></template><source src=\"https://example.com/good.mp4\"></video>")
+    assert tmpl.blocks.len() == 1
+    let .Video { url: u_tmpl, title: t_tmpl, .. } = tmpl.blocks[0] else { assert false; return }
+    assert u_tmpl == "https://example.com/good.mp4" && t_tmpl == "good.mp4"
+
+    let wrapped = patch.Doc.from_html("<video><div><source src=\"https://example.com/nested.mp4\"></div><source src=\"https://example.com/direct.mp4\"></video>")
+    assert wrapped.blocks.len() == 1
+    let .Video { url: u_wrap, .. } = wrapped.blocks[0] else { assert false; return }
+    assert u_wrap == "https://example.com/direct.mp4"
+
+    let after_void = patch.Doc.from_html("<video><script>var x = 1;</script><style>.a{}</style><svg><path d=\"M\"/></svg><track kind=\"captions\" src=\"subs.vtt\"><source src=\"https://example.com/after-track.mp4\"></video>")
+    assert after_void.blocks.len() == 1
+    let .Video { url: u_track, .. } = after_void.blocks[0] else { assert false; return }
+    assert u_track == "https://example.com/after-track.mp4"
+
+    assert read("<video><picture><source src=\"https://example.com/img.webp\"><img src=\"https://example.com/fallback.png\"></picture></video>") == "p(!https://example.com/fallback.png)"
+}
+
+test "video normalizes mixed-case schemes and rejects empty-authority URLs" {
+    let upper = patch.Doc.from_html("<video src=\"HTTPS://example.com/a.mp4\" poster=\"HTTP://example.com/p.png\"></video>")
+    assert upper.blocks.len() == 1
+    let .Video { url: u_up, poster: p_up, title: t_up, .. } = upper.blocks[0] else { assert false; return }
+    assert u_up == "https://example.com/a.mp4"
+    assert p_up == "http://example.com/p.png"
+    assert t_up == "a.mp4"
+
+    for bad in ["https://", "https://#bad", "https://?x", "https:///path", "https://:8080/a.mp4", "http://#bad"] {
+        assert patch.Doc.from_html("<video src=\"$bad\"></video>").blocks.len() == 0
+    }
+
+    let fallback = patch.Doc.from_html("<video poster=\"https://#bad\"><source src=\"https://#bad\"><source src=\"HTTPS://example.com/a.mp4\"></video>")
+    assert fallback.blocks.len() == 1
+    let .Video { url: u_fb, poster: p_fb, .. } = fallback.blocks[0] else { assert false; return }
+    assert u_fb == "https://example.com/a.mp4"
+    assert p_fb.is_empty()
 }
 
 test "video rejects unsafe schemes and falls back to children" {
@@ -249,6 +304,28 @@ test "details open attribute and video title fallbacks" {
     let second_src = patch.Doc.from_html("<video><source src=\"javascript:alert(1)\"><source src=\"https://example.com/second.mov\"></video>")
     let .Video { url: u_sec, title: t_sec, .. } = second_src.blocks[0] else { assert false; return }
     assert u_sec == "https://example.com/second.mov" && t_sec == "second.mov"
+
+    let explicit_video = patch.Doc.from_html("<details><summary>Demo</summary><video title=\"Video\" src=\"https://github.com/user-attachments/assets/550e8400-e29b-41d4-a716-446655440000\"></video></details>")
+    let .Details { blocks: ev_blocks, .. } = explicit_video.blocks[0] else { assert false; return }
+    let .Video { title: t_ev, .. } = ev_blocks[0] else { assert false; return }
+    assert t_ev == "Video"
+
+    let aria_video = patch.Doc.from_html("<details><summary>Demo</summary><video aria-label=\"Video\" src=\"https://github.com/user-attachments/assets/550e8400-e29b-41d4-a716-446655440000\"></video></details>")
+    let .Details { blocks: av_blocks, .. } = aria_video.blocks[0] else { assert false; return }
+    let .Video { title: t_av, .. } = av_blocks[0] else { assert false; return }
+    assert t_av == "Video"
+
+    let nested_details = patch.Doc.from_html("<details><summary>Outer</summary><details><video src=\"https://github.com/user-attachments/assets/550e8400-e29b-41d4-a716-446655440000\"></video></details><video src=\"https://github.com/user-attachments/assets/550e8400-e29b-41d4-a716-446655440000\"></video></details>")
+    let .Details { blocks: nd_blocks, .. } = nested_details.blocks[0] else { assert false; return }
+    assert nd_blocks.len() == 2
+    let .Details { blocks: inner_blocks, .. } = nd_blocks[0] else { assert false; return }
+    let .Video { title: t_inner, .. } = inner_blocks[0] else { assert false; return }
+    let .Video { title: t_outer, .. } = nd_blocks[1] else { assert false; return }
+    assert t_inner == "Video" && t_outer == "Outer"
+
+    assert read("<details open>Visible text</details>") == "details*(Details: p(Visible text))"
+    assert read("<details>Plain body</details>") == "details(Details: p(Plain body))"
+    assert read("<details open>\n  <summary>Heading</summary><p>Body</p></details>") == "details*(Heading: p(Body))"
 
     assert read("<p>Before <span><video src=\"https://example.com/a.mp4\"></video></span> after</p>") == "p(Before) video(a.mp4<https://example.com/a.mp4>) p(after)"
     assert read("<video src=\"https://example.com/self.mp4\"/>") == "video(self.mp4<https://example.com/self.mp4>)"

@@ -99,6 +99,18 @@ pub fn Place.image(at: Place, src: str) -> str {
     if path.is_empty() { src.clone() } else { file_url(at.repo, at.rev, path) }
 }
 
+/// A video's whole address, suitable for opening in a browser. One inside the repository becomes
+/// its raw address on github.com rather than a Contents API endpoint.
+pub fn Place.video(at: Place, src: str) -> str {
+    if src.is_empty() || src.starts_with("#") || src.starts_with("?") || has_scheme(src) { return src.clone() }
+    if src.starts_with("//") { return "https:$src" }
+    if src.starts_with("/") { return "https://github.com$src" }
+    let path = path_from(at.dir, src)
+    if path.is_empty() { return src.clone() }
+    let rev = if at.rev.is_empty() { "HEAD" } else { encoded(at.rev) }
+    "https://github.com/${at.repo.slug()}/raw/$rev/${encoded(path)}"
+}
+
 /// `REV/path`, as addresses on github.com end.
 priv fn raw_file(repo: RepoId, tail: str) -> Option<str> {
     let cut = tail.find("/") catch { _ => return .None }
@@ -185,7 +197,7 @@ priv fn images_of(text: Vec<Inline>, mut out: Vec<str>) {
 
 // The reader. GitHub's HTML is balanced, so one pass with the names of the open elements is enough.
 
-priv struct Reader { src: str, at: u64 = 0, place: Option<Place> = Option.None }
+priv struct Reader { src: str, at: u64 = 0, place: Option<Place> = Option.None, video_fallback: str = "" }
 
 /// One tag or run of text. `attrs` is the tag's inside after its name.
 priv enum Token {
@@ -236,7 +248,7 @@ priv fn is_attr_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c =
 
 priv fn is_void(name: str) -> bool {
     match name {
-        "br" | "img" | "hr" | "input" | "source" | "wbr" | "col" | "meta" | "link" => true
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr" => true
         _ => false
     }
 }
@@ -454,31 +466,29 @@ priv fn read_details(mut p: Reader, attrs: str, alone: bool, side: Side, depth: 
         summary.words("Details")
         return .Details { summary: move summary.text, blocks: [], open }
     }
+    let prev_fallback = p.video_fallback.clone()
+    p.video_fallback = ""
     let back = p.at
     let first = next(mut p)
-    if first is .Words { .. } {
-        back = p.at
-        first = next(mut p)
+    loop {
+        if first is .Words { text } && text.trim().is_empty() {
+            back = p.at
+            first = next(mut p)
+        } else {
+            break
+        }
     }
-    if first is .Open { name, .. } && name == "summary" {
+    if first is .Open { name, alone: sa, .. } && name == "summary" {
         has_summary = true
-        read_inline(mut p, mut summary, 0, "", "summary")
+        if !sa { read_inline(mut p, mut summary, 0, "", "summary") }
     } else {
         p.at = back
         summary.words("Details")
     }
     summary.trim()
+    if has_summary { p.video_fallback = plain(summary.text).trim().clone() }
     let blocks = read_blocks(mut p, "details", side, depth + 1)
-    if has_summary {
-        let label = plain(summary.text).trim().clone()
-        if !label.is_empty() {
-            for i in 0..blocks.len() {
-                if blocks[i] is .Video { url, poster, title, side: vs, width, height } && (title.is_empty() || title == "Video") {
-                    blocks[i] = .Video { url: url.clone(), poster: poster.clone(), title: label.clone(), side: vs, width, height }
-                }
-            }
-        }
-    }
+    p.video_fallback = prev_fallback
     .Details { summary: move summary.text, blocks, open }
 }
 
@@ -491,8 +501,8 @@ priv fn read_video(mut p: Reader, attrs: str, alone: bool, side: Side, depth: u6
         }
         return
     }
-    let poster = resolve_media_url(p.place, attr(attrs, "poster") ?? "")
-    let title = video_title(attrs, url)
+    let poster = resolve_poster_url(p.place, attr(attrs, "poster") ?? "")
+    let title = video_title(attrs, url, p.video_fallback)
     out.push(.Video {
         url, poster, title, side: s,
         width: number(attrs, "width"), height: number(attrs, "height"),
@@ -502,21 +512,30 @@ priv fn read_video(mut p: Reader, attrs: str, alone: bool, side: Side, depth: u6
 /// Finds the first valid video URL on `<video>` or its direct `<source>` children and advances past
 /// `</video>` when `!alone`. If no valid URL is found and `!alone`, rewinds to right after `<video>`.
 priv fn scan_video_url(mut p: Reader, attrs: str, alone: bool) -> str {
-    let url = resolve_media_url(p.place, attr(attrs, "src") ?? "")
-    if url.is_empty() { url = resolve_media_url(p.place, attr(attrs, "data-canonical-src") ?? "") }
+    let url = resolve_video_url(p.place, attr(attrs, "src") ?? "")
+    if url.is_empty() { url = resolve_video_url(p.place, attr(attrs, "data-canonical-src") ?? "") }
     let body_start = p.at
     if !alone {
-        let nest: u64 = 1
-        while nest > 0 {
+        let open: Vec<str> = ["video"]
+        while open.len() > 0 {
             match next(mut p) {
                 .Open { name, attrs: sa, alone: a } => {
-                    if name == "video" && !a { nest += 1 }
-                    else if nest == 1 && name == "source" && url.is_empty() {
-                        url = resolve_media_url(p.place, attr(sa, "src") ?? "")
-                        if url.is_empty() { url = resolve_media_url(p.place, attr(sa, "data-canonical-src") ?? "") }
+                    if name == "template" || name == "script" || name == "style" || name == "svg" || name == "picture" {
+                        if !a { skip(mut p, name) }
+                    } else if open.len() == 1 && name == "source" {
+                        if url.is_empty() {
+                            url = resolve_video_url(p.place, attr(sa, "src") ?? "")
+                            if url.is_empty() { url = resolve_video_url(p.place, attr(sa, "data-canonical-src") ?? "") }
+                        }
+                    } else if !a {
+                        open.push(name)
                     }
                 }
-                .Close { name } => { if name == "video" { nest -= 1 } }
+                .Close { name } => {
+                    let at = open.len()
+                    while at > 0 && open[at - 1] != name { at -= 1 }
+                    if at > 0 { open.truncate(at - 1) }
+                }
                 .Words { .. } => {}
                 .End => break
             }
@@ -526,26 +545,72 @@ priv fn scan_video_url(mut p: Reader, attrs: str, alone: bool) -> str {
     url
 }
 
-/// Resolves a media URL against `place` when relative and allows only `https://` / `http://`.
-priv fn resolve_media_url(place: Option<Place>, raw: str) -> str {
+/// Resolves a video URL against `place` (using browser-accessible raw URLs) and allows only
+/// `https://` / `http://` URLs with a non-empty host authority.
+priv fn resolve_video_url(place: Option<Place>, raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.is_empty() { return "" }
+    let url = if place is .Some(pl) { pl.video(s) }
+        else if s.starts_with("//") { "https:$s" }
+        else { s }
+    normalize_http_url(url)
+}
+
+/// Resolves a video poster URL against `place` (using `Place.image`) and allows only `https://` /
+/// `http://` URLs with a non-empty host authority.
+priv fn resolve_poster_url(place: Option<Place>, raw: str) -> str {
     let s = raw.trim().clone()
     if s.is_empty() { return "" }
     let url = if place is .Some(pl) { pl.image(s) }
         else if s.starts_with("//") { "https:$s" }
         else { s }
-    let low = std.text.ascii_lower_str(url)
-    if low.starts_with("https://") && url.len() > 8 { return url }
-    if low.starts_with("http://") && url.len() > 7 { return url }
-    ""
+    normalize_http_url(url)
 }
 
-priv fn video_title(attrs: str, url: str) -> str {
+/// Normalizes an `http://` or `https://` scheme to lowercase and rejects URLs without a host.
+priv fn normalize_http_url(url: str) -> str {
+    let low = std.text.ascii_lower_str(url)
+    let prefix = if low.starts_with("https://") { "https://" }
+        else if low.starts_with("http://") { "http://" }
+        else { return "" }
+    let rest = url[prefix.len()..url.len()].clone()
+    if !has_authority_host(rest) { return "" }
+    "$prefix$rest"
+}
+
+priv fn has_authority_host(rest: str) -> bool {
+    let end: u64 = 0
+    while end < rest.len() {
+        let c = rest.byte(end)
+        if c == '/' || c == '?' || c == '#' || c == '\\' { break }
+        if is_attr_space(c) { return false }
+        end += 1
+    }
+    if end == 0 { return false }
+    let auth: view str = rest[0..end]
+    let host_start: u64 = 0
+    for i in 0..auth.len() {
+        if auth.byte(i) == '@' { host_start = i + 1 }
+    }
+    if host_start >= auth.len() { return false }
+    if auth.byte(host_start) == '[' {
+        let close = host_start + 1
+        while close < auth.len() && auth.byte(close) != ']' { close += 1 }
+        return close < auth.len() && close > host_start + 1
+    }
+    let host_end = host_start
+    while host_end < auth.len() && auth.byte(host_end) != ':' { host_end += 1 }
+    host_end > host_start
+}
+
+priv fn video_title(attrs: str, url: str, fallback: str) -> str {
     let explicit = (attr(attrs, "title") ?? "").trim().clone()
     if !explicit.is_empty() { return explicit }
     let label = (attr(attrs, "aria-label") ?? "").trim().clone()
     if !label.is_empty() { return label }
     let file = video_filename(url)
-    if !file.is_empty() { file } else { "Video" }
+    if !file.is_empty() { return file }
+    if !fallback.is_empty() { fallback.clone() } else { "Video" }
 }
 
 priv fn video_filename(url: str) -> str {
@@ -747,7 +812,7 @@ priv fn read_inline(mut p: Reader, mut f: Flow, marks0: u8, link0: str, until: s
                         }
                         let url = scan_video_url(mut p, attrs, alone)
                         if !url.is_empty() {
-                            f.put(video_title(attrs, url), m, url)
+                            f.put(video_title(attrs, url, p.video_fallback), m, url)
                             continue
                         }
                         if alone { continue }
