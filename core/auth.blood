@@ -1,0 +1,407 @@
+/// Local GitHub CLI account discovery and app-local token resolution.
+///
+/// Reads `gh`'s local `hosts.yml` directly (0 API calls, works offline) and resolves tokens
+/// on demand via `gh auth token --hostname github.com --user <login>` (0 API calls, reads
+/// `hosts.yml` or OS keyring). Never mutates global `gh` state (`hosts.yml` or `gh auth switch`),
+/// never persists tokens to disk, and never exposes tokens in `Show` output or error messages.
+namespace patch
+
+/// Local GitHub CLI account configuration discovered from `hosts.yml` and process env.
+/// Never stores or exposes OAuth tokens.
+@derive(Eq, Show)
+pub struct GhConfig {
+    /// All valid `github.com` logins found in `hosts.yml`, preserving order and
+    /// case-insensitively deduplicated.
+    pub accounts: Vec<str> = []
+    /// Active `user:` value under `github.com:` in `hosts.yml`, or `""` when missing/invalid.
+    pub gh_default: str = ""
+    /// `"GH_TOKEN"` when `GH_TOKEN` is set and non-empty, else `"GITHUB_TOKEN"` when set and
+    /// non-empty, else `""`.
+    pub env_var: str = ""
+}
+
+/// Whether `login` is present in `c.accounts` (case-insensitive match).
+pub fn GhConfig.has_account(c: GhConfig, login: str) -> bool {
+    if login.is_empty() { return false }
+    let low = std.text.ascii_lower_str(login)
+    for a in c.accounts {
+        if std.text.ascii_lower_str(a) == low { return true }
+    }
+    false
+}
+
+/// Whether more than one `github.com` account is configured.
+pub fn GhConfig.can_switch(c: GhConfig) -> bool {
+    c.accounts.len() > 1
+}
+
+/// Whether `login` is a valid GitHub username: 1..=39 ASCII `[A-Za-z0-9-]` bytes,
+/// not starting or ending with `-` (which also prevents CLI flag injection).
+pub fn is_valid_login(login: str) -> bool {
+    let n = login.len()
+    if n == 0 || n > 39 { return false }
+    if login.byte(0) == '-' || login.byte(n - 1) == '-' { return false }
+    for i in 0..n {
+        let b = login.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Where `gh` stores `hosts.yml`, matching `gh`'s own config path lookup.
+pub fn gh_hosts_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("GH_CONFIG_DIR") is .Some(d) && !d.is_empty() {
+        return .Some(std.path.join(d, "hosts.yml"))
+    }
+    if std.os.windows() {
+        let base = if std.sys.Env.var("AppData") is .Some(a) && !a.is_empty() {
+            a
+        } else if std.sys.Env.var("APPDATA") is .Some(a) && !a.is_empty() {
+            a
+        } else if std.sys.config_dir() is .Some(c) && !c.is_empty() {
+            c
+        } else {
+            return .None
+        }
+        return .Some(std.path.join(std.path.join(base, "GitHub CLI"), "hosts.yml"))
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) && !x.is_empty() {
+        return .Some(std.path.join(std.path.join(x, "gh"), "hosts.yml"))
+    }
+    if std.sys.Env.var("HOME") is .Some(h) && !h.is_empty() {
+        return .Some(std.path.join(std.path.join(std.path.join(h, ".config"), "gh"), "hosts.yml"))
+    }
+    .None
+}
+
+/// Pure parser for `gh`'s `hosts.yml` file. Extracts `github.com` accounts and default user
+/// without ever retaining `oauth_token` values. `env_var` is always `""` in the pure parser.
+pub fn parse_hosts_yml(src: str) -> GhConfig {
+    let text = if src.len() >= 3 && src.byte(0) == 0xEF && src.byte(1) == 0xBB && src.byte(2) == 0xBF {
+        src[3..src.len()].clone()
+    } else {
+        src.clone()
+    }
+    let accounts: Vec<str> = []
+    let seen_lower: Set<str> = Set.new()
+    let gh_default = ""
+    let in_github = false
+    let section_indent: Option<u64> = .None
+    let in_users = false
+    let users_key_indent: Option<u64> = .None
+
+    for raw_line in text.split("\n") {
+        let line = strip_trailing_cr(raw_line)
+        let indent = count_leading_spaces(line)
+        let rest_start = skip_spaces_and_tabs(line, indent)
+        if rest_start >= line.len() || line.byte(rest_start) == '#' { continue }
+        // YAML forbids tabs for indentation; ignore malformed tab-indented lines safely.
+        if rest_start > indent { continue }
+        let content = line[indent..line.len()].clone()
+
+        if indent == 0 {
+            in_github = false
+            section_indent = .None
+            in_users = false
+            users_key_indent = .None
+            if content == "---" || content == "..." || content.starts_with("--- ") || content.starts_with("... ") {
+                continue
+            }
+            if split_yaml_mapping(content) is .Some((host, _)) {
+                if std.text.ascii_lower_str(host) == "github.com" {
+                    in_github = true
+                }
+            }
+            continue
+        }
+
+        if !in_github { continue }
+
+        let sec_ind = match section_indent {
+            .Some(v) => v
+            .None => {
+                section_indent = .Some(indent)
+                indent
+            }
+        }
+
+        if indent < sec_ind {
+            in_users = false
+            users_key_indent = .None
+            continue
+        }
+
+        if indent == sec_ind {
+            in_users = false
+            users_key_indent = .None
+            if split_yaml_mapping(content) is .Some((key, val)) {
+                if key == "users" {
+                    if val.is_empty() { in_users = true }
+                } else if key == "user" {
+                    if is_valid_login(val) { gh_default = val }
+                }
+            }
+            continue
+        }
+
+        // indent > sec_ind
+        if !in_users { continue }
+        let u_ind = match users_key_indent {
+            .Some(v) => v
+            .None => {
+                users_key_indent = .Some(indent)
+                indent
+            }
+        }
+        if indent == u_ind {
+            if split_yaml_mapping(content) is .Some((login, _)) {
+                if is_valid_login(login) {
+                    push_unique_login(mut accounts, mut seen_lower, login)
+                }
+            }
+        }
+    }
+
+    if !gh_default.is_empty() {
+        push_unique_login(mut accounts, mut seen_lower, gh_default.clone())
+    }
+    GhConfig { accounts, gh_default, env_var: "" }
+}
+
+/// Reads `hosts.yml` from `gh_hosts_path()` and fills `env_var` from `GH_TOKEN` / `GITHUB_TOKEN`.
+/// Purely local: missing or unreadable files cleanly yield empty accounts, and no subprocess or
+/// network call is ever made.
+pub fn read_gh_config() -> GhConfig needs { std.sys.Env, std.sys.Fs } {
+    let cfg = GhConfig {}
+    if gh_hosts_path() is .Some(path) {
+        if (try std.sys.Fs.read(path)) is .Ok(bytes) && bytes.len() <= 1_048_576 {
+            cfg = parse_hosts_yml(std.text.from_utf8_lossy(bytes))
+        }
+    }
+    if std.sys.Env.var("GH_TOKEN") is .Some(v) && !v.is_empty() {
+        cfg.env_var = "GH_TOKEN"
+    } else if std.sys.Env.var("GITHUB_TOKEN") is .Some(v) && !v.is_empty() {
+        cfg.env_var = "GITHUB_TOKEN"
+    }
+    cfg
+}
+
+/// Arguments for `gh` to resolve a stored account token locally (0 API calls).
+pub fn auth_token_args(login: str) -> Vec<str> {
+    ["auth", "token", "--hostname", "github.com", "--user", login.clone()]
+}
+
+/// Builds `KEY=VALUE` environment entries for `std.sys.Command.env`:
+/// - Drops Blood's internal profiling variables and malformed entries (empty key, `=` in key, NUL).
+/// - Strips `GH_TOKEN` and `GITHUB_TOKEN` (case-insensitively) when `strip_gh_tokens` is true or
+///   `token` is `.Some(_)`.
+/// - Appends `GH_TOKEN=<tok>` when `token` is `.Some(tok)` with a non-empty, NUL-free value.
+pub fn env_with_gh_token(base: Vec<(str, str)>, token: Option<str>, strip_gh_tokens: bool) -> Vec<str> {
+    let strip = strip_gh_tokens || token is .Some(_)
+    let out: Vec<str> = []
+    for entry in base {
+        let (k, v) = entry
+        if k.is_empty() || contains_byte(k, '=') || contains_byte(k, 0u8) || contains_byte(v, 0u8) {
+            continue
+        }
+        let upper = std.text.ascii_upper_str(k)
+        if is_blood_profile_var(upper) { continue }
+        if strip && (upper == "GH_TOKEN" || upper == "GITHUB_TOKEN") { continue }
+        out.push("$k=$v")
+    }
+    if token is .Some(t) {
+        if !t.is_empty() && !contains_byte(t, 0u8) {
+            out.push("GH_TOKEN=$t")
+        }
+    }
+    out
+}
+
+/// Captures the current process environment as valid UTF-8 `(key, value)` pairs.
+pub fn capture_env() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for entry in std.sys.Env.vars_bytes() {
+        if (try entry.key.to_str()) is .Ok(k) {
+            if (try entry.value.to_str()) is .Ok(v) {
+                out.push((move k, move v))
+            }
+        }
+    }
+    out
+}
+
+/// Resolves the stored token for `login` locally via `gh auth token --hostname github.com --user <login>`
+/// (0 API calls; reads `hosts.yml` or the OS keyring) using a pre-captured `base_env` (from
+/// `capture_env()`), so it can run inside `fork` background workers without requiring non-shareable
+/// `std.sys.Env`. Strips inherited `GH_TOKEN` / `GITHUB_TOKEN` so `gh` returns `login`'s own stored
+/// token rather than echoing an environment variable. Never includes stdout or token bytes in errors.
+pub fn resolve_account_token_with_env(program: str, login: str, base_env: Vec<(str, str)>) -> str needs { std.sys.Process } fails { ApiError } {
+    if !is_valid_login(login) { fail .Refused { why: "Invalid account name." } }
+    let cmd = std.sys.command(program)
+    for a in auth_token_args(login) { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(env_with_gh_token(base_env, .None, true))
+    cmd.timeout_ns = 10_000_000_000
+    let out = std.sys.run_bytes(cmd, 0) catch { e => fail not_run(e) }
+    if !(out.status is .Code(0)) {
+        fail read_error(std.text.from_utf8_lossy(out.stderr))
+    }
+    let raw = std.text.from_utf8(out.stdout) catch { _ => fail .Refused { why: "Could not read GitHub CLI token." } }
+    let tok = strip_trailing_crlf(raw)
+    if tok.is_empty() { fail .SignedOut }
+    if contains_byte(tok, '\n') || contains_byte(tok, '\r') || contains_byte(tok, 0u8) {
+        fail .Refused { why: "Invalid token returned by GitHub CLI." }
+    }
+    tok
+}
+
+/// Resolves the stored token for `login` locally via `gh auth token --hostname github.com --user <login>`
+/// (0 API calls; reads `hosts.yml` or the OS keyring). Strips inherited `GH_TOKEN` / `GITHUB_TOKEN`
+/// so `gh` returns `login`'s own stored token rather than echoing an environment variable.
+/// Never includes stdout or token bytes in any error message.
+pub fn resolve_account_token(program: str, login: str) -> str needs { std.sys.Env, std.sys.Process } fails { ApiError } {
+    resolve_account_token_with_env(program, login, capture_env())?
+}
+
+priv fn is_blood_profile_var(upper: str) -> bool {
+    upper == "BLOOD_PROFILE_STATS_FD"
+        || upper == "BLOOD_PROFILE_ALLOC_SITES"
+        || upper == "BLOOD_PROFILE_STATS_PPID"
+}
+
+priv fn contains_byte(s: str, target: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == target { return true }
+    }
+    false
+}
+
+priv fn strip_trailing_cr(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '\r' { end -= 1 }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
+priv fn strip_trailing_crlf(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') { end -= 1 }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
+priv fn count_leading_spaces(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == ' ' { i += 1 }
+    i
+}
+
+priv fn skip_spaces_and_tabs(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn trim_spaces_and_tabs(s: str) -> str {
+    let start = skip_spaces_and_tabs(s, 0)
+    let end = s.len()
+    while end > start && (s.byte(end - 1) == ' ' || s.byte(end - 1) == '\t') { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn push_unique_login(mut accounts: Vec<str>, mut seen_lower: Set<str>, login: str) {
+    let low = std.text.ascii_lower_str(login)
+    if seen_lower.insert(low) {
+        accounts.push(login.clone())
+    }
+}
+
+/// Parses a single- or double-quoted YAML scalar starting at `start`.
+/// Returns `(unquoted_value, index_after_closing_quote)` or `.None` if unterminated.
+priv fn parse_quoted(s: str, start: u64) -> Option<(str, u64)> {
+    if start >= s.len() { return .None }
+    let quote = s.byte(start)
+    if quote != '"' && quote != '\'' { return .None }
+    let buf = std.bytes.Bytes.new()
+    let i = start + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote == '\'' {
+            if b == '\'' {
+                if i + 1 < s.len() && s.byte(i + 1) == '\'' {
+                    buf.push_byte('\'')
+                    i += 2
+                    continue
+                }
+                let text = buf.to_str() catch { _ => return .None }
+                return .Some((text, i + 1))
+            }
+            buf.push_byte(b)
+            i += 1
+        } else {
+            if b == '"' {
+                let text = buf.to_str() catch { _ => return .None }
+                return .Some((text, i + 1))
+            }
+            if b == '\\' && i + 1 < s.len() {
+                let next = s.byte(i + 1)
+                match next {
+                    '"' => buf.push_byte('"')
+                    '\\' => buf.push_byte('\\')
+                    'n' => buf.push_byte('\n')
+                    'r' => buf.push_byte('\r')
+                    't' => buf.push_byte('\t')
+                    _ => buf.push_byte(next)
+                }
+                i += 2
+                continue
+            }
+            buf.push_byte(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Splits a trimmed YAML mapping line into `(key, value)`.
+/// Handles quoted keys/values and inline `#` comments.
+priv fn split_yaml_mapping(s: str) -> Option<(str, str)> {
+    if s.is_empty() { return .None }
+    let first = s.byte(0)
+    if first == '"' || first == '\'' {
+        let .Some((key, after_quote)) = parse_quoted(s, 0) else { return .None }
+        let pos = skip_spaces_and_tabs(s, after_quote)
+        if pos >= s.len() || s.byte(pos) != ':' { return .None }
+        if pos + 1 < s.len() && s.byte(pos + 1) != ' ' && s.byte(pos + 1) != '\t' { return .None }
+        let val = parse_yaml_value(s[(pos + 1)..s.len()].clone())
+        return .Some((key, val))
+    }
+    for i in 0..s.len() {
+        if s.byte(i) == ':' && (i + 1 == s.len() || s.byte(i + 1) == ' ' || s.byte(i + 1) == '\t') {
+            let key = trim_spaces_and_tabs(s[0..i].clone())
+            if key.is_empty() { return .None }
+            let val = parse_yaml_value(s[(i + 1)..s.len()].clone())
+            return .Some((key, val))
+        }
+    }
+    .None
+}
+
+priv fn parse_yaml_value(raw: str) -> str {
+    let start = skip_spaces_and_tabs(raw, 0)
+    if start >= raw.len() || raw.byte(start) == '#' { return "" }
+    let first = raw.byte(start)
+    if first == '"' || first == '\'' {
+        if parse_quoted(raw, start) is .Some((unq, after_quote)) {
+            let tail = skip_spaces_and_tabs(raw, after_quote)
+            if tail >= raw.len() || raw.byte(tail) == '#' { return unq }
+        }
+        return ""
+    }
+    let end = raw.len()
+    for i in start..raw.len() {
+        if raw.byte(i) == '#' && i > start && (raw.byte(i - 1) == ' ' || raw.byte(i - 1) == '\t') {
+            end = i
+            break
+        }
+    }
+    trim_spaces_and_tabs(raw[start..end].clone())
+}

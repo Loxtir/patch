@@ -62,26 +62,83 @@ pub shareable service GitHub {
     fn send(r: Request) -> Vec<u8> fails { ApiError }
 }
 
+/// Thread-safe, in-memory token override for app-local GitHub CLI account switching.
+/// Never implements `Show`, never logs the token, and never writes to disk or mutates parent env.
+pub struct AuthOverride {
+    priv token: std.sync.Shared<std.sync.Mutex<Option<str>>>
+}
+
+/// Creates an empty `AuthOverride` (follows the default `gh` CLI account / env).
+pub fn AuthOverride.new() -> AuthOverride {
+    AuthOverride { token: std.sync.Shared.new_mutex<Option<str>>(.None) }
+}
+
+/// Returns another handle sharing the same underlying in-memory token override.
+pub fn AuthOverride.share(o: AuthOverride) -> AuthOverride {
+    AuthOverride { token: o.token.share() }
+}
+
+/// Releases this handle; frees the underlying lock when the last handle is released.
+pub fn AuthOverride.release(move o: AuthOverride) {
+    let AuthOverride { token } = move o
+    std.sync.Shared.release_mutex<Option<str>>(move token)
+}
+
+/// Sets (`.Some(token)`) or clears (`.None`) the in-memory token override.
+pub fn AuthOverride.set(o: AuthOverride, token: Option<str>) {
+    o.token.with_mutex { mut slot =>
+        slot = token.clone()
+    }
+}
+
+/// Reads a copy of the current in-memory token override, or `.None` if unset.
+pub fn AuthOverride.get(o: AuthOverride) -> Option<str> {
+    o.token.with_mutex { mut slot =>
+        slot.clone()
+    }
+}
+
 /// Signed by the GitHub CLI: every request is one `gh api` run. `program` is its path.
 pub layer GitHub.Cli(move program: str): GitHub needs { std.sys.Process } {
     fn send(r: Request) -> Vec<u8> fails { ApiError } {
-        if r is .Post { body, .. } { return post_gh(program, r, body)? }
-        let out = run_gh(program, r, true)?
-        // Versions of `gh` from before the flag don't need it.
-        if !(out.status is .Code(0)) && std.text.from_utf8_lossy(out.stderr).contains("unknown flag") { out = run_gh(program, r, false)? }
-        if out.status is .Code(0) { return out.stdout }
-        // A query can answer in part and fail in part, such as when one organization needs SSO.
-        if r is .Graph { .. } && has_data(out.stdout) { return out.stdout }
-        fail read_error(std.text.from_utf8_lossy(out.stderr))
+        send_gh(program, r, .None)?
     }
+}
+
+/// Signed by the GitHub CLI with an optional in-memory token override for app-local account
+/// switching. `base_env` is captured once from `capture_env()` so this `shareable` layer can run
+/// safely across worker threads without requiring non-shareable `std.sys.Env`.
+/// When `override.get()` is `.None`, inherits process env identically to `GitHub.Cli`.
+/// When `.Some(tok)`, injects `GH_TOKEN=<tok>` ONLY into child `gh api` processes, never mutating
+/// parent env or `hosts.yml`.
+pub layer GitHub.CliWithOverride(move program: str, override: AuthOverride, move base_env: Vec<(str, str)>): GitHub needs { std.sys.Process } {
+    fn send(r: Request) -> Vec<u8> fails { ApiError } {
+        let env: Option<Vec<str>> = match override.get() {
+            .Some(tok) => .Some(env_with_gh_token(base_env, .Some(tok), true))
+            .None => .None
+        }
+        send_gh(program, r, move env)?
+    }
+}
+
+priv fn send_gh(program: str, r: Request, move env: Option<Vec<str>>) -> Vec<u8> needs { std.sys.Process } fails { ApiError } {
+    if r is .Post { body, .. } { return post_gh(program, r, body, move env)? }
+    let out = run_gh(program, r, true, env.clone())?
+    // Versions of `gh` from before the flag don't need it.
+    if !(out.status is .Code(0)) && std.text.from_utf8_lossy(out.stderr).contains("unknown flag") { out = run_gh(program, r, false, move env)? }
+    if out.status is .Code(0) { return out.stdout }
+    // A query can answer in part and fail in part, such as when one organization needs SSO.
+    if r is .Graph { .. } && has_data(out.stdout) { return out.stdout }
+    fail read_error(std.text.from_utf8_lossy(out.stderr))
 }
 
 /// `gh` refuses to print terminal escape sequences, which files and logs can hold, unless told that
 /// its output goes to a program. It does: the logs reader drops them and the screens draw text only.
-priv fn run_gh(program: str, r: Request, allow_escapes: bool) -> std.sys.BytesOutput needs { std.sys.Process } fails { ApiError } {
+priv fn run_gh(program: str, r: Request, allow_escapes: bool, move env: Option<Vec<str>>) -> std.sys.BytesOutput needs { std.sys.Process } fails { ApiError } {
     let cmd = std.sys.command(program)
     for a in gh_args(r) { std.sys.arg(mut cmd, a) }
     if allow_escapes && r is .Rest { .. } { std.sys.arg(mut cmd, "--allow-escape-sequences") }
+    cmd.env = move env
     cmd.timeout_ns = 60_000_000_000
     std.sys.run_bytes(cmd, 0) catch { e => fail not_run(e) }
 }
@@ -89,9 +146,10 @@ priv fn run_gh(program: str, r: Request, allow_escapes: bool) -> std.sys.BytesOu
 /// Sends what the person wrote through `gh`'s standard input: other programs can read a command's
 /// arguments, and those have a length limit. It is sent once, whatever happens, so that nothing is
 /// posted twice.
-priv fn post_gh(program: str, r: Request, body: str) -> Vec<u8> needs { std.sys.Process } fails { ApiError } {
+priv fn post_gh(program: str, r: Request, body: str, move env: Option<Vec<str>>) -> Vec<u8> needs { std.sys.Process } fails { ApiError } {
     let cmd = std.sys.command(program)
     for a in gh_args(r) { std.sys.arg(mut cmd, a) }
+    cmd.env = move env
     cmd.timeout_ns = 60_000_000_000
     let gh = std.sys.spawn_stdin(cmd) catch { e => fail not_run(e) }
     let wrote = try gh.write_all(std.bytes.of_str(body))
@@ -121,7 +179,7 @@ priv fn post_gh(program: str, r: Request, body: str) -> Vec<u8> needs { std.sys.
 priv fn unsure() -> ApiError { .Refused { why: "GitHub didn't answer in time. It may have gone through, so check before you try again." } }
 
 /// Why `gh` didn't get to answer.
-priv fn not_run(e: std.sys.IoError) -> ApiError {
+fn not_run(e: std.sys.IoError) -> ApiError {
     if e.kind is .NotFound { return .NoCli }
     if e.kind is .TimedOut { return .Offline }
     .Refused { why: "The GitHub CLI didn't start (${e.kind})." }
