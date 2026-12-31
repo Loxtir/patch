@@ -389,6 +389,8 @@ pub struct CheckRun {
     pub url: str
     /// Whether GitHub considers this check required for the pull request.
     pub required: bool = false
+    /// Whether `required` came explicitly from GitHub's `isRequired` field.
+    pub required_known: bool = false
 }
 
 pub struct Workflow { pub id: u64, pub name: str, pub path: str, pub is_on: bool }

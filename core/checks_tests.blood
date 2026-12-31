@@ -192,3 +192,23 @@ test "CheckRun parses isRequired for both CheckRun and StatusContext and round-t
         && p.merge_state == "BLOCKED"
         && p.required_checks == ["fixture/validate"]
 }
+
+test "explicit isRequired false does not satisfy required check and 100-context pages suppress false expected rows" {
+    let optional_same_name = patch.CheckRun {
+        name: "fixture/validate", group: "Other", check: .Passed, about: "",
+        started: 0, ended: 0, run: 0, job: 0, url: "", required: false, required_known: true,
+    }
+    assert !patch.is_check_required(optional_same_name, ["fixture/validate"])
+    assert patch.expected_checks(["fixture/validate"], [optional_same_name]) == ["fixture/validate"]
+
+    let unknown_same_name = patch.CheckRun {
+        name: "fixture/validate", group: "Other", check: .Passed, about: "",
+        started: 0, ended: 0, run: 0, job: 0, url: "", required: false, required_known: false,
+    }
+    assert patch.is_check_required(unknown_same_name, ["fixture/validate"])
+    assert patch.expected_checks(["fixture/validate"], [unknown_same_name]).len() == 0
+
+    let many: Vec<patch.CheckRun> = []
+    for i in 0..100u64 { many.push(check_run("other-$i", .Passed, false)) }
+    assert patch.expected_checks(["fixture/validate"], many).len() == 0
+}

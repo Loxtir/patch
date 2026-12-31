@@ -476,11 +476,12 @@ priv fn read_review_thread(v: std.json.Value) -> ReviewThread {
 }
 
 priv fn read_check(v: std.json.Value) -> CheckRun {
+    let required_known = has(v, "isRequired")
     let required = flag(v, "isRequired")
     if text(v, "__typename") == "StatusContext" {
         return CheckRun {
             name: text(v, "context"), group: "", check: Check.read(text(v, "state"), ""), about: text(v, "description"),
-            started: 0, ended: 0, run: 0, job: 0, url: text(v, "targetUrl"), required,
+            started: 0, ended: 0, run: 0, job: 0, url: text(v, "targetUrl"), required, required_known,
         }
     }
     let run = count(v, "checkSuite.workflowRun.databaseId")
@@ -488,7 +489,7 @@ priv fn read_check(v: std.json.Value) -> CheckRun {
         name: text(v, "name"), group: either(text(v, "checkSuite.workflowRun.workflow.name"), text(v, "checkSuite.app.name")),
         check: Check.read(text(v, "status"), text(v, "conclusion")), about: text(v, "title"),
         started: epoch(text(v, "startedAt")), ended: epoch(text(v, "completedAt")), run, job: if run == 0 { 0 } else { count(v, "databaseId") },
-        url: text(v, "detailsUrl"), required,
+        url: text(v, "detailsUrl"), required, required_known,
     }
 }
 

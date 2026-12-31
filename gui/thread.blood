@@ -292,13 +292,15 @@ priv fn commit_event(l: Look, repo: patch.RepoId, i: u64, c: patch.Commit, mut v
 priv fn merge_box(a: App, l: Look, repo: patch.RepoId, number: u64, state: patch.TicketState, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let list: Vec<patch.CheckRun> = []
     // A commit without a status has no checks, so there is nothing to wait for before saying what is missing.
+    let loaded = false
     let known = p.check == .None
-    if a.store.look(.PullChecks { repo: repo.clone(), number }) is .Some(.Checks { checks: found }) { list = found.clone(); known = true }
+    if a.store.look(.PullChecks { repo: repo.clone(), number }) is .Some(.Checks { checks: found }) { list = found.clone(); loaded = true; known = true }
     let expected = if known { p.expected_checks(list) } else { [] }
     let (good, bad, live, other) = patch.tally_checks(list)
     v.row("merge", ui.Box { gap: 16.0, align: .Start }) { mut v =>
-        let ok = (p.check == .Passed || p.check == .None) && live == 0 && expected.len() == 0
-        let fill = if state == .Draft { if l.dark { rgb(0x656C76) } else { rgb(0x59636E) } } else if p.check == .Failed || bad > 0 { l.danger_fill } else if ok { l.success_fill } else { l.warn }
+        let is_bad = if loaded { bad > 0 } else { p.check == .Failed }
+        let ok = if loaded { !is_bad && live == 0 && expected.len() == 0 } else { (p.check == .Passed || p.check == .None) && expected.len() == 0 }
+        let fill = if state == .Draft { if l.dark { rgb(0x656C76) } else { rgb(0x59636E) } } else if is_bad { l.danger_fill } else if ok { l.success_fill } else { l.warn }
         v.row("sign", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(fill), radius: 6.0 }) }) { mut v => icon(mut v, .GitMerge, 24.0, rgb(0xFFFFFF)) }
         v.col("box", ui.Box { style: frame(mut v, l) }) { mut v =>
             match p.decision {

@@ -40,10 +40,15 @@ pub fn tally_checks(list: Vec<CheckRun>) -> (u64, u64, u64, u64) {
 
 /// Required status check context names that have not yet reported among `reported`.
 /// Matched ASCII case-insensitively against `CheckRun.name`, preserving order and original casing.
+/// Checks explicitly marked `isRequired: false` do not satisfy a required context of the same name,
+/// and a full 100-context page is treated as potentially truncated rather than missing checks.
 pub fn expected_checks(required: Vec<str>, reported: Vec<CheckRun>) -> Vec<str> {
+    if reported.len() >= 100 { return [] }
     let have: Set<str> = Set.new()
     for c in reported {
-        if !c.name.is_empty() { let _ = have.insert(std.text.ascii_lower_str(c.name)) }
+        if !c.name.is_empty() && (!c.required_known || c.required) {
+            let _ = have.insert(std.text.ascii_lower_str(c.name))
+        }
     }
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
@@ -62,9 +67,10 @@ pub fn Pull.expected_checks(p: Pull, reported: Vec<CheckRun>) -> Vec<str> {
     expected_checks(p.required_checks, reported)
 }
 
-/// Whether a reported check is required for the pull request, either from GitHub's `isRequired`
-/// flag or by matching a context name in `required` (ASCII case-insensitively).
+/// Whether a reported check is required for the pull request, trusting GitHub's explicit
+/// `isRequired` flag when present and falling back to context-name matching otherwise.
 pub fn is_check_required(check: CheckRun, required: Vec<str>) -> bool {
+    if check.required_known { return check.required }
     if check.required { return true }
     if check.name.is_empty() { return false }
     let low = std.text.ascii_lower_str(check.name)
