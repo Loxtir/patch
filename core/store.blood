@@ -76,6 +76,9 @@ pub struct Store {
     priv disk_deletes: Vec<str>
     /// Staged worker `.bin` filenames rejected by `land`, waiting to be deleted by `DiskCache`.
     priv disk_delete_files: Vec<str>
+    /// Newly added comments awaiting reconciliation while a paginated thread's tail isn't cached yet,
+    /// keyed by `"${repo.slug()}#$number"`.
+    priv pending_comments: Map<str, Vec<Comment>>
 }
 
 /// Monotonic deadlines for an unhydrated disk cache entry (avoids `u64` underflow across reboots).
@@ -128,6 +131,7 @@ pub fn Store.new() -> Store {
         inflight: Map.new(), retrying: Map.new(), jobs: [], turn: 0, flying: 0,
         prefetch_queue: [], prefetch_inflight: Set.new(), prefetch_stale: Set.new(), prefetch_failed: Map.new(), prefetch_paused_until_ms: 0, prefetch_flying: 0,
         account_gen: 0, disk: Map.new(), hydrated: Set.new(), disk_loads: [], disk_saves: [], disk_deletes: [], disk_delete_files: [],
+        pending_comments: Map.new(),
     }
 }
 
@@ -257,6 +261,7 @@ pub fn Store.reset_for_account_switch(mut s: Store, keep_me: Option<Answer>, now
     s.disk_saves.clear()
     s.disk_deletes.clear()
     s.disk_delete_files.clear()
+    s.pending_comments.clear()
     if keep_me is .Some(me_ans) {
         let is_active = s.active.contains("me")
         let unused_since: Option<u64> = if is_active { .None } else { .Some(now_ms) }
@@ -518,6 +523,7 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
                 s.disk_deletes.push(key.clone())
             }
             let fresh_until_ms: u64 = if is_app_stale_key(key) { now_ms + APP_STALE_MS } else { 0 }
+            s.reconcile_pending(key, answer)
             s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, fresh_until_ms, unused_since: .Some(now_ms), on_disk })
             s.answers.insert(key, move answer)
             s.make_room()
@@ -571,6 +577,7 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
             let _ = s.errors.remove(key)
             let _ = s.asked.remove(key)
             let _ = s.hydrated.remove(key)
+            s.drop_pending_for_thread_key(key)
         }
         return
     }
@@ -598,6 +605,7 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
                 s.disk_deletes.push(key.clone())
             }
             let fresh_until_ms: u64 = if is_app_stale_key(key) { now_ms + APP_STALE_MS } else { 0 }
+            s.reconcile_pending(key, answer)
             s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk })
             s.answers.insert(key, move answer)
             s.make_room()
@@ -668,6 +676,7 @@ pub fn Store.sweep(mut s: Store, now_ms: u64) {
         let _ = s.errors.remove(key)
         let _ = s.asked.remove(key)
         let _ = s.hydrated.remove(key)
+        s.drop_pending_for_thread_key(key)
         if on_disk {
             s.cancel_disk_save(key)
             s.disk_deletes.push(key.clone())
@@ -763,6 +772,7 @@ pub fn Store.invalidate_thread(mut s: Store, repo: RepoId, number: u64, state_ch
             let _ = s.errors.remove(o.0)
             let _ = s.asked.remove(o.0)
             let _ = s.hydrated.remove(o.0)
+            s.drop_pending_for_thread_key(o.0)
         }
     }
     s.drop_tickets(repo, true, state_changed)
@@ -805,6 +815,18 @@ pub fn Store.apply_reaction(mut s: Store, repo: RepoId, number: u64, subject_id:
         s.answers.insert(move key, move next)
         if hit { updated = true }
     }
+    let pkey = thread_pending_key(repo, number)
+    if s.pending_comments.remove(pkey) is .Some(list) {
+        let next_list: Vec<Comment> = []
+        for c in move list {
+            if c.id == subject_id {
+                c.reactions = reactions.clone()
+                updated = true
+            }
+            next_list.push(move c)
+        }
+        s.pending_comments.insert(pkey, move next_list)
+    }
     if updated { s.invalidate_thread(repo, number, false) }
     updated
 }
@@ -846,13 +868,26 @@ pub fn Store.apply_comment_edit(mut s: Store, repo: RepoId, number: u64, comment
         s.answers.insert(move key, move next)
         if hit { updated = true }
     }
+    let pkey = thread_pending_key(repo, number)
+    if s.pending_comments.remove(pkey) is .Some(list) {
+        let next_list: Vec<Comment> = []
+        for c in move list {
+            if c.id == comment_id {
+                c.raw = raw.clone()
+                c.body = body.clone()
+                updated = true
+            }
+            next_list.push(move c)
+        }
+        s.pending_comments.insert(pkey, move next_list)
+    }
     if updated { s.invalidate_thread(repo, number, false) }
     updated
 }
 
-/// Immediately removes the matching `Event.Comment` (in `Thread.events` or paginated `Events`) or
-/// `ReviewThread` comment in memory, decrements `Thread.comments` (saturating) for `IssueComment`,
-/// and invalidates the thread for background reconciliation.
+/// Immediately removes every copy of `comment_id` across `Thread.events`, cached `Events` pages,
+/// pending comments, and `ReviewThreads` in memory, decrements `Thread.comments` at most once
+/// (saturating) when at least one `IssueComment` copy was removed, and invalidates the thread.
 pub fn Store.apply_comment_delete(mut s: Store, repo: RepoId, number: u64, comment_id: str) -> bool {
     if comment_id.is_empty() { return false }
     let slug = repo.slug()
@@ -861,7 +896,7 @@ pub fn Store.apply_comment_delete(mut s: Store, repo: RepoId, number: u64, comme
         if is_thread_key(key, slug, number) { keys.push(key.clone()) }
     }
     let updated = false
-    let removed_issue_comments: u64 = 0
+    let removed_issue_comment = false
     for key in move keys {
         let .Some(ans) = s.answers.remove(key) else { continue }
         let (next, hit, removed_n): (Answer, bool, u64) = match move ans {
@@ -882,14 +917,27 @@ pub fn Store.apply_comment_delete(mut s: Store, repo: RepoId, number: u64, comme
         }
         s.answers.insert(move key, move next)
         if hit { updated = true }
-        removed_issue_comments += removed_n
+        if removed_n > 0 { removed_issue_comment = true }
     }
-    if removed_issue_comments > 0 {
+    let pkey = thread_pending_key(repo, number)
+    if s.pending_comments.remove(pkey) is .Some(list) {
+        let next_list: Vec<Comment> = []
+        for c in move list {
+            if c.id == comment_id {
+                updated = true
+                removed_issue_comment = true
+            } else {
+                next_list.push(move c)
+            }
+        }
+        if next_list.len() > 0 { s.pending_comments.insert(pkey, move next_list) }
+    }
+    if removed_issue_comment {
         let tkey = Query.Thread { repo: repo.clone(), number }.key()
         if s.answers.remove(tkey) is .Some(ans) {
             let next: Answer = match move ans {
                 .Thread { thread } => {
-                    thread.comments = if thread.comments >= removed_issue_comments { thread.comments - removed_issue_comments } else { 0 }
+                    if thread.comments > 0 { thread.comments -= 1 }
                     .Thread { thread: move thread }
                 }
                 other => move other
@@ -902,9 +950,21 @@ pub fn Store.apply_comment_delete(mut s: Store, repo: RepoId, number: u64, comme
 }
 
 /// Immediately appends a newly created comment to the cached thread (or its loaded tail page of
-/// events), increments `Thread.comments`, and invalidates the thread for background reconciliation.
+/// events, or `pending_comments` if the tail page isn't cached yet), increments `Thread.comments`,
+/// and invalidates the thread for background reconciliation.
 pub fn Store.apply_comment_add(mut s: Store, repo: RepoId, number: u64, move comment: Comment) -> bool {
     let tkey = Query.Thread { repo: repo.clone(), number }.key()
+    if !(s.answers.get_view(tkey) is .Some(.Thread { .. })) { return false }
+    if !comment.id.is_empty() {
+        let already = false
+        s.each_event(repo, number) { _, e =>
+            if e is .Comment { comment: existing } && existing.id == comment.id { already = true }
+        }
+        if already {
+            s.invalidate_thread(repo, number, false)
+            return true
+        }
+    }
     let .Some(ans) = s.answers.remove(tkey) else { return false }
     let pending: Option<Comment> = .Some(move comment)
     let (next, tail_after, hit): (Answer, str, bool) = match move ans {
@@ -948,36 +1008,41 @@ pub fn Store.apply_comment_add(mut s: Store, repo: RepoId, number: u64, move com
             after = next_after
         }
     }
+    if move pending is .Some(c) {
+        let pkey = thread_pending_key(repo, number)
+        let list = s.pending_comments.remove(pkey) ?? []
+        if c.id.is_empty() || !list.any({ x => x.id == c.id }) {
+            list.push(move c)
+        }
+        s.pending_comments.insert(pkey, move list)
+    }
     s.invalidate_thread(repo, number, false)
     true
 }
 
-/// Immediately updates `Thread.state` (and optimistically flips `can_close`/`can_reopen`) in
-/// memory, cancels pending disk saves, and invalidates the thread, ticket lists, and repo counts.
-pub fn Store.apply_thread_state(mut s: Store, repo: RepoId, number: u64, state: TicketState) -> bool {
+/// Immediately updates `Thread.state` in memory, applying authoritative `can_close`/`can_reopen`
+/// permissions when provided (falling back to flipping permissions only when omitted), cancels
+/// pending disk saves, and invalidates the thread, ticket lists, and repo counts.
+pub fn Store.apply_thread_state(
+    mut s: Store,
+    repo: RepoId,
+    number: u64,
+    state: TicketState,
+    can_close: Option<bool> = .None,
+    can_reopen: Option<bool> = .None,
+) -> bool {
     let tkey = Query.Thread { repo: repo.clone(), number }.key()
     let .Some(ans) = s.answers.remove(tkey) else { return false }
     let (next, hit): (Answer, bool) = match move ans {
         .Thread { thread } => {
             thread.state = state
-            match state {
-                .Closed | .NotPlanned => {
-                    if thread.can_close {
-                        thread.can_close = false
-                        thread.can_reopen = true
-                    }
-                }
-                .Open | .Draft => {
-                    if thread.can_reopen {
-                        thread.can_reopen = false
-                        thread.can_close = true
-                    }
-                }
-                .Merged => {
-                    thread.can_close = false
-                    thread.can_reopen = false
-                }
+            let (fallback_close, fallback_reopen): (bool, bool) = match state {
+                .Closed | .NotPlanned => if thread.can_close { (false, true) } else { (thread.can_close, thread.can_reopen) }
+                .Open | .Draft => if thread.can_reopen { (true, false) } else { (thread.can_close, thread.can_reopen) }
+                .Merged => (false, false)
             }
+            thread.can_close = can_close ?? fallback_close
+            thread.can_reopen = can_reopen ?? fallback_reopen
             (.Thread { thread: move thread }, true)
         }
         other => (move other, false)
@@ -1175,6 +1240,62 @@ priv fn is_thread_key(key: str, slug: str, number: u64) -> bool {
     p.len() >= 4 && p[0] == "events" && p[1] == slug && p[2] == n
 }
 
+priv fn thread_pending_key(repo: RepoId, number: u64) -> str { "${repo.slug()}#$number" }
+
+priv fn pending_key_of(query_key: str) -> Option<str> {
+    let p = query_key.split(" ")
+    if p.len() >= 3 && (p[0] == "thread" || p[0] == "events") {
+        return .Some("${p[1]}#${p[2]}")
+    }
+    .None
+}
+
+priv fn Store.drop_pending_for_thread_key(mut s: Store, query_key: str) {
+    if query_key.starts_with("thread ") && pending_key_of(query_key) is .Some(pkey) {
+        let _ = s.pending_comments.remove(pkey)
+    }
+}
+
+priv fn Store.reconcile_pending(mut s: Store, query_key: str, answer: Answer) {
+    let .Some(pkey) = pending_key_of(query_key) else { return }
+    if !s.pending_comments.contains(pkey) { return }
+    match answer {
+        .Thread { thread } => {
+            if thread.more.is_empty() {
+                let _ = s.pending_comments.remove(pkey)
+            } else {
+                s.prune_pending_events(pkey, thread.events)
+            }
+        }
+        .Events { events, more } => {
+            if more.is_empty() {
+                let _ = s.pending_comments.remove(pkey)
+            } else {
+                s.prune_pending_events(pkey, events)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Store.prune_pending_events(mut s: Store, pkey: str, events: Vec<Event>) {
+    let landed_ids: Set<str> = Set.new()
+    for e in events {
+        if e is .Comment { comment } && !comment.id.is_empty() {
+            let _ = landed_ids.insert(comment.id.clone())
+        }
+    }
+    if landed_ids.len() == 0 { return }
+    let .Some(list) = s.pending_comments.remove(pkey) else { return }
+    let kept: Vec<Comment> = []
+    for c in move list {
+        if c.id.is_empty() || !landed_ids.contains(c.id) {
+            kept.push(move c)
+        }
+    }
+    if kept.len() > 0 { s.pending_comments.insert(pkey.clone(), move kept) }
+}
+
 priv fn Store.make_room(mut s: Store) {
     if s.asked.len() <= ROOM { return }
     let old: Vec<(u64, str)> = []
@@ -1194,6 +1315,7 @@ priv fn Store.make_room(mut s: Store) {
         let _ = s.errors.remove(o.1)
         let _ = s.asked.remove(o.1)
         let _ = s.hydrated.remove(o.1)
+        s.drop_pending_for_thread_key(o.1)
     }
 }
 
@@ -1377,18 +1499,37 @@ pub fn Store.find_files(s: Store, repo: RepoId, rev: str, typed: str, most: u64)
     out
 }
 
-/// Visits a thread's events in order, however many answers they came in.
+/// Visits a thread's events in order, however many answers they came in, followed by any
+/// newly added comments waiting for uncached tail pages (skipping IDs already present).
 pub fn Store.each_event(s: Store, repo: RepoId, number: u64, f: (u64, Event) -> () from { f }) {
     let .Some(t) = s.thread(repo, number) else { return }
+    let pkey = thread_pending_key(repo, number)
+    let has_pending = s.pending_comments.contains(pkey)
+    let seen_ids: Set<str> = Set.new()
     let i: u64 = 0
-    for e in t.events { f(i, e); i += 1 }
+    for e in t.events {
+        if has_pending && e is .Comment { comment } && !comment.id.is_empty() { let _ = seen_ids.insert(comment.id.clone()) }
+        f(i, e)
+        i += 1
+    }
     let after = t.more.clone()
     let seen: Set<str> = Set.new()
     while !after.is_empty() && seen.insert(after.clone()) {
-        let .Some(answer) = s.look(.Events { repo: repo.clone(), number, after: after.clone() }) else { return }
-        let .Events { events, more } = answer else { return }
-        for e in events { f(i, e); i += 1 }
+        let .Some(answer) = s.look(.Events { repo: repo.clone(), number, after: after.clone() }) else { break }
+        let .Events { events, more } = answer else { break }
+        for e in events {
+            if has_pending && e is .Comment { comment } && !comment.id.is_empty() { let _ = seen_ids.insert(comment.id.clone()) }
+            f(i, e)
+            i += 1
+        }
         after = more.clone()
+    }
+    if s.pending_comments.get_view(pkey) is .Some(pending) {
+        for c in pending {
+            if !c.id.is_empty() && seen_ids.contains(c.id) { continue }
+            f(i, .Comment { comment: c.clone() })
+            i += 1
+        }
     }
 }
 

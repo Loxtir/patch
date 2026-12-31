@@ -324,7 +324,7 @@ pub fn run_turn(at: Place, subject: str, turn: Turn, reason: patch.CloseReason, 
             .Err(e) => return .Turned { at: at.clone(), turn, posted: .None, comment_failed: true, result: .Err(e) }
         }
     }
-    let result: Result<patch.TicketState, patch.ApiError> = match turn {
+    let result: Result<patch.ThreadStateUpdate, patch.ApiError> = match turn {
         .CloseIssue => try patch.close_issue(subject, reason)
         .ReopenIssue => try patch.reopen_issue(subject)
         .ClosePull => try patch.close_pull(subject)
@@ -491,8 +491,8 @@ pub fn App.report_thread(mut a: App, id: u64, move outcome: Outcome) {
                 if is_mine { a.clear_reply() }
             }
             match move result {
-                .Ok(state) => {
-                    if a.is_ours(at) { let _ = a.store.apply_thread_state(at.repo, at.number, state) }
+                .Ok(upd) => {
+                    if a.is_ours(at) { let _ = a.store.apply_thread_state(at.repo, at.number, upd.state, upd.can_close, upd.can_reopen) }
                     if is_mine { a.compose.reason = .Completed }
                     a.renew(at, true)
                 }

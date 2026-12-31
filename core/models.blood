@@ -185,6 +185,15 @@ pub struct Ticket {
 @derive(Copy, Eq, Show)
 pub enum TicketState { Open, Draft, Merged, Closed, NotPlanned }
 
+/// Updated thread state returned by close/reopen mutations, along with authoritative
+/// viewer permissions when GitHub returned them.
+@derive(Copy, Eq, Show)
+pub struct ThreadStateUpdate {
+    pub state: TicketState
+    pub can_close: Option<bool> = .None
+    pub can_reopen: Option<bool> = .None
+}
+
 pub fn TicketState.word(s: TicketState) -> str {
     match s {
         .Open => "Open"

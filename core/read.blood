@@ -138,12 +138,25 @@ priv fn read_release(v: std.json.Value) -> Release {
     }
 }
 
-priv fn read_ticket_state(v: std.json.Value) -> TicketState {
+priv fn try_read_ticket_state(v: std.json.Value) -> Option<TicketState> {
     match text(v, "state") {
-        "MERGED" => .Merged
-        "CLOSED" => if text(v, "stateReason") == "NOT_PLANNED" || text(v, "stateReason") == "DUPLICATE" { .NotPlanned } else { .Closed }
-        _ => if flag(v, "isDraft") { .Draft } else { .Open }
+        "MERGED" => .Some(.Merged)
+        "CLOSED" => .Some(if text(v, "stateReason") == "NOT_PLANNED" || text(v, "stateReason") == "DUPLICATE" { .NotPlanned } else { .Closed })
+        "OPEN" => .Some(if flag(v, "isDraft") { .Draft } else { .Open })
+        _ => .None
     }
+}
+
+priv fn read_ticket_state(v: std.json.Value) -> TicketState {
+    try_read_ticket_state(v) ?? if flag(v, "isDraft") { .Draft } else { .Open }
+}
+
+priv fn read_thread_state_update(v: std.json.Value) -> Option<ThreadStateUpdate> {
+    if !v.is_object() { return .None }
+    let .Some(state) = try_read_ticket_state(v) else { return .None }
+    let can_close: Option<bool> = if at(v, "viewerCanClose") is .Some(x) { x.as_bool() } else { .None }
+    let can_reopen: Option<bool> = if at(v, "viewerCanReopen") is .Some(x) { x.as_bool() } else { .None }
+    .Some(ThreadStateUpdate { state, can_close, can_reopen })
 }
 
 priv fn read_ticket(v: std.json.Value) -> Ticket {
@@ -168,6 +181,12 @@ priv fn role_of(association: str) -> str {
         "FIRST_TIME_CONTRIBUTOR" | "FIRST_TIMER" => "First-time contributor"
         _ => ""
     }
+}
+
+priv fn try_read_reactions(v: std.json.Value) -> Option<Vec<Reaction>> {
+    let .Some(groups) = at(v, "reactionGroups") else { return .None }
+    if !groups.is_array() { return .None }
+    .Some(read_reactions(v))
 }
 
 priv fn read_reactions(v: std.json.Value) -> Vec<Reaction> {

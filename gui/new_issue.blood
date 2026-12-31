@@ -52,7 +52,7 @@ pub enum Outcome {
     Drawn { target: PadTarget, result: Result<patch.Doc, patch.ApiError> }
     Commented { at: Place, result: Result<patch.Comment, patch.ApiError> }
     /// `posted` is the comment that was added first. Where that failed, nothing else was tried.
-    Turned { at: Place, turn: Turn, posted: Option<patch.Comment>, comment_failed: bool, result: Result<patch.TicketState, patch.ApiError> }
+    Turned { at: Place, turn: Turn, posted: Option<patch.Comment>, comment_failed: bool, result: Result<patch.ThreadStateUpdate, patch.ApiError> }
     Edited { at: Place, id: str, result: Result<patch.Comment, patch.ApiError> }
     Deleted { at: Place, id: str, result: Result<(), patch.ApiError> }
     Reacted { at: Place, subject: str, kind: patch.ReactionKind, add: bool, result: Result<Vec<patch.Reaction>, patch.ApiError> }

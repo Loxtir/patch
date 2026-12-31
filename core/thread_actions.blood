@@ -12,12 +12,14 @@ priv const REVIEW_COMMENT_FIELDS: str = "id author{...A} authorAssociation creat
 pub fn quote_markdown(raw: str) -> str {
     if raw.trim().is_empty() { return "" }
     let norm = raw.replace("\r\n", "\n").replace("\r", "\n")
-    while norm.ends_with("\n") {
-        norm = norm[0..(norm.len() - 1)].clone()
+    let end = norm.len()
+    while end > 0 && norm.byte(end - 1) == '\n' {
+        end -= 1
     }
+    let body = if end < norm.len() { norm[0..end].clone() } else { norm }
     let out = ""
     let first = true
-    for line in norm.split("\n") {
+    for line in body.split("\n") {
         if !first { out.push("\n") }
         first = false
         if line.trim().is_empty() {
@@ -40,34 +42,38 @@ priv fn graphql_error(errs: std.json.Value) -> ApiError {
     let kind = text(first, "type")
     match kind {
         "NOT_FOUND" => return .NotFound
-        "RATE_LIMITED" | "MAX_NODE_LIMIT_EXCEEDED" => return .RateLimited
+        "RATE_LIMITED" => return .RateLimited
+        "MAX_NODE_LIMIT_EXCEEDED" => return .Refused { why: if msg.is_empty() { "GitHub refused the request." } else { msg } }
         "FORBIDDEN" => return .Refused { why: if msg.is_empty() { "You don't have permission to do that." } else { msg } }
         _ => {}
     }
     if msg.is_empty() { return .Refused { why: "GitHub refused the request." } }
     let parsed = read_error(msg)
-    // We received a 200-OK GraphQL JSON response from GitHub, so don't misclassify it as offline.
+    // We received a structured GraphQL JSON response from GitHub, so don't misclassify it as offline.
     if parsed is .Offline { .Refused { why: msg } } else { parsed }
 }
 
 /// Sends a GraphQL mutation via `POST /graphql` over stdin so large bodies avoid arg limits
-/// and preserve single-send timeout semantics.
-priv fn mutate(query: str, variables_json: str) -> std.json.Value needs { GitHub } fails { ApiError } {
+/// and preserve single-send timeout semantics. Callers inspect the primary returned payload
+/// before failing on partial `"errors"` so confirmed mutations aren't treated as failed.
+priv fn mutate_raw(query: str, variables_json: str) -> std.json.Value needs { GitHub } fails { ApiError } {
     let body = "{\"query\":${quoted(query)},\"variables\":$variables_json}"
     let raw = GitHub.send(.Post { path: "graphql", body, accept: "" })?
-    let v = std.json.Value.parse_bytes(raw) catch {
+    std.json.Value.parse_bytes(raw) catch {
         _ => fail .Refused { why: "GitHub's answer couldn't be read." }
     }
+}
+
+/// Explains why a mutation didn't yield its expected payload: prefers structured GraphQL
+/// `"errors"`, then missing/non-object `"data"`, then `missing_why`.
+priv fn fail_mutation(v: std.json.Value, missing_why: str) -> ApiError {
     if at(v, "errors") is .Some(errs) && errs.is_array() && errs.len() > 0 {
-        fail graphql_error(errs)
+        return graphql_error(errs)
     }
-    let .Some(data) = at(v, "data") else {
-        fail .Refused { why: "GitHub didn't return data for this action." }
+    if !(at(v, "data") is .Some(data) && data.is_object()) {
+        return .Refused { why: "GitHub didn't return data for this action." }
     }
-    if !data.is_object() {
-        fail .Refused { why: "GitHub didn't return data for this action." }
-    }
-    v
+    .Refused { why: missing_why.clone() }
 }
 
 /// Posts a new comment on an issue or pull request and returns the created `Comment`.
@@ -75,11 +81,11 @@ pub fn add_comment(subject_id: str, body: str) -> Comment needs { GitHub } fails
     if subject_id.trim().is_empty() { fail .Refused { why: "Missing thread ID." } }
     let query = "mutation($$subjectId:ID!,$$body:String!){addComment(input:{subjectId:$$subjectId,body:$$body}){commentEdge{node{$DELETABLE_COMMENT_FIELDS}}}} $ACTOR"
     let vars = "{\"subjectId\":${quoted(subject_id)},\"body\":${quoted(body)}}"
-    let v = mutate(query, vars)?
-    let .Some(node) = at(v, "data.addComment.commentEdge.node") else {
-        fail .Refused { why: "GitHub didn't return the new comment." }
+    let v = mutate_raw(query, vars)?
+    if at(v, "data.addComment.commentEdge.node") is .Some(node) && node.is_object() && !text(node, "id").trim().is_empty() {
+        return read_comment(node)
     }
-    read_comment(node)
+    fail fail_mutation(v, "GitHub didn't return the new comment.")
 }
 
 /// Edits the body of an issue, pull request, issue comment, PR review, or PR review comment.
@@ -112,11 +118,11 @@ pub fn edit_comment(target: CommentTarget, id: str, body: str) -> Comment needs 
             "data.updatePullRequestReviewComment.pullRequestReviewComment",
         )
     }
-    let v = mutate(query, vars)?
-    let .Some(node) = at(v, path) else {
-        fail .Refused { why: "GitHub didn't return the updated comment." }
+    let v = mutate_raw(query, vars)?
+    if at(v, path) is .Some(node) && node.is_object() && !text(node, "id").trim().is_empty() {
+        return read_comment(node)
     }
-    read_comment(node)
+    fail fail_mutation(v, "GitHub didn't return the updated comment.")
 }
 
 /// Deletes an issue comment or pull request review comment. Refuses non-deletable targets.
@@ -134,62 +140,61 @@ pub fn delete_comment(target: CommentTarget, id: str) needs { GitHub } fails { A
         .Issue | .Pull | .Review => fail .Refused { why: "This item cannot be deleted." }
     }
     let vars = "{\"id\":${quoted(id)}}"
-    let v = mutate(query, vars)?
-    if !has(v, path) {
-        fail .Refused { why: "GitHub didn't confirm deleting this comment." }
-    }
+    let v = mutate_raw(query, vars)?
+    if at(v, path) is .Some(node) && node.is_object() { return }
+    fail fail_mutation(v, "GitHub didn't confirm deleting this comment.")
 }
 
-/// Closes an issue as completed or not planned and returns its updated `TicketState`.
-pub fn close_issue(issue_id: str, reason: CloseReason) -> TicketState needs { GitHub } fails { ApiError } {
+/// Closes an issue as completed or not planned and returns its updated state and viewer permissions.
+pub fn close_issue(issue_id: str, reason: CloseReason) -> ThreadStateUpdate needs { GitHub } fails { ApiError } {
     if issue_id.trim().is_empty() { fail .Refused { why: "Missing issue ID." } }
     let reason_str = match reason {
         .Completed => "COMPLETED"
         .NotPlanned => "NOT_PLANNED"
     }
-    let query = "mutation($$issueId:ID!,$$reason:IssueClosedStateReason){closeIssue(input:{issueId:$$issueId,stateReason:$$reason}){issue{state stateReason}}}"
+    let query = "mutation($$issueId:ID!,$$reason:IssueClosedStateReason){closeIssue(input:{issueId:$$issueId,stateReason:$$reason}){issue{state stateReason viewerCanClose viewerCanReopen}}}"
     let vars = "{\"issueId\":${quoted(issue_id)},\"reason\":${quoted(reason_str)}}"
-    let v = mutate(query, vars)?
-    let .Some(node) = at(v, "data.closeIssue.issue") else {
-        fail .Refused { why: "GitHub didn't return the updated issue state." }
+    let v = mutate_raw(query, vars)?
+    if at(v, "data.closeIssue.issue") is .Some(node) && read_thread_state_update(node) is .Some(upd) {
+        return upd
     }
-    read_ticket_state(node)
+    fail fail_mutation(v, "GitHub didn't return the updated issue state.")
 }
 
-/// Reopens a closed issue and returns its updated `TicketState`.
-pub fn reopen_issue(issue_id: str) -> TicketState needs { GitHub } fails { ApiError } {
+/// Reopens a closed issue and returns its updated state and viewer permissions.
+pub fn reopen_issue(issue_id: str) -> ThreadStateUpdate needs { GitHub } fails { ApiError } {
     if issue_id.trim().is_empty() { fail .Refused { why: "Missing issue ID." } }
-    let query = "mutation($$issueId:ID!){reopenIssue(input:{issueId:$$issueId}){issue{state stateReason}}}"
+    let query = "mutation($$issueId:ID!){reopenIssue(input:{issueId:$$issueId}){issue{state stateReason viewerCanClose viewerCanReopen}}}"
     let vars = "{\"issueId\":${quoted(issue_id)}}"
-    let v = mutate(query, vars)?
-    let .Some(node) = at(v, "data.reopenIssue.issue") else {
-        fail .Refused { why: "GitHub didn't return the updated issue state." }
+    let v = mutate_raw(query, vars)?
+    if at(v, "data.reopenIssue.issue") is .Some(node) && read_thread_state_update(node) is .Some(upd) {
+        return upd
     }
-    read_ticket_state(node)
+    fail fail_mutation(v, "GitHub didn't return the updated issue state.")
 }
 
-/// Closes a pull request and returns its updated `TicketState`.
-pub fn close_pull(pull_id: str) -> TicketState needs { GitHub } fails { ApiError } {
+/// Closes a pull request and returns its updated state and viewer permissions.
+pub fn close_pull(pull_id: str) -> ThreadStateUpdate needs { GitHub } fails { ApiError } {
     if pull_id.trim().is_empty() { fail .Refused { why: "Missing pull request ID." } }
-    let query = "mutation($$pullRequestId:ID!){closePullRequest(input:{pullRequestId:$$pullRequestId}){pullRequest{state isDraft}}}"
+    let query = "mutation($$pullRequestId:ID!){closePullRequest(input:{pullRequestId:$$pullRequestId}){pullRequest{state isDraft viewerCanClose viewerCanReopen}}}"
     let vars = "{\"pullRequestId\":${quoted(pull_id)}}"
-    let v = mutate(query, vars)?
-    let .Some(node) = at(v, "data.closePullRequest.pullRequest") else {
-        fail .Refused { why: "GitHub didn't return the updated pull request state." }
+    let v = mutate_raw(query, vars)?
+    if at(v, "data.closePullRequest.pullRequest") is .Some(node) && read_thread_state_update(node) is .Some(upd) {
+        return upd
     }
-    read_ticket_state(node)
+    fail fail_mutation(v, "GitHub didn't return the updated pull request state.")
 }
 
-/// Reopens a closed pull request and returns its updated `TicketState`.
-pub fn reopen_pull(pull_id: str) -> TicketState needs { GitHub } fails { ApiError } {
+/// Reopens a closed pull request and returns its updated state and viewer permissions.
+pub fn reopen_pull(pull_id: str) -> ThreadStateUpdate needs { GitHub } fails { ApiError } {
     if pull_id.trim().is_empty() { fail .Refused { why: "Missing pull request ID." } }
-    let query = "mutation($$pullRequestId:ID!){reopenPullRequest(input:{pullRequestId:$$pullRequestId}){pullRequest{state isDraft}}}"
+    let query = "mutation($$pullRequestId:ID!){reopenPullRequest(input:{pullRequestId:$$pullRequestId}){pullRequest{state isDraft viewerCanClose viewerCanReopen}}}"
     let vars = "{\"pullRequestId\":${quoted(pull_id)}}"
-    let v = mutate(query, vars)?
-    let .Some(node) = at(v, "data.reopenPullRequest.pullRequest") else {
-        fail .Refused { why: "GitHub didn't return the updated pull request state." }
+    let v = mutate_raw(query, vars)?
+    if at(v, "data.reopenPullRequest.pullRequest") is .Some(node) && read_thread_state_update(node) is .Some(upd) {
+        return upd
     }
-    read_ticket_state(node)
+    fail fail_mutation(v, "GitHub didn't return the updated pull request state.")
 }
 
 /// Adds or removes an emoji reaction on `subject_id` and returns the fresh authoritative reaction list.
@@ -207,9 +212,9 @@ pub fn toggle_reaction(subject_id: str, kind: ReactionKind, add: bool) -> Vec<Re
         )
     }
     let vars = "{\"subjectId\":${quoted(subject_id)},\"content\":${quoted(kind.api())}}"
-    let v = mutate(query, vars)?
-    let .Some(node) = at(v, path) else {
-        fail .Refused { why: "GitHub didn't return the updated reactions." }
+    let v = mutate_raw(query, vars)?
+    if at(v, path) is .Some(node) && try_read_reactions(node) is .Some(reactions) {
+        return reactions
     }
-    read_reactions(node)
+    fail fail_mutation(v, "GitHub didn't return the updated reactions.")
 }
