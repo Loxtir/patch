@@ -18,16 +18,26 @@ pub struct GhConfig {
     /// `"GH_TOKEN"` when `GH_TOKEN` is set and non-empty, else `"GITHUB_TOKEN"` when set and
     /// non-empty, else `""`.
     pub env_var: str = ""
+    /// Whether `github.com:` in `hosts.yml` contained a `users:` map with at least one valid
+    /// account entry (false for legacy single-account `hosts.yml` files with only `user:`).
+    pub has_users_map: bool = false
+}
+
+/// Returns the exact-case login stored in `c.accounts` matching `login` case-insensitively,
+/// or `.None` when not present. Pass this canonical spelling to `resolve_account_token_with_env`
+/// so `gh auth token --user` matches the exact key spelling in `hosts.yml`.
+pub fn GhConfig.canonical(c: GhConfig, login: str) -> Option<str> {
+    if login.is_empty() { return .None }
+    let low = std.text.ascii_lower_str(login)
+    for a in c.accounts {
+        if std.text.ascii_lower_str(a) == low { return .Some(a.clone()) }
+    }
+    .None
 }
 
 /// Whether `login` is present in `c.accounts` (case-insensitive match).
 pub fn GhConfig.has_account(c: GhConfig, login: str) -> bool {
-    if login.is_empty() { return false }
-    let low = std.text.ascii_lower_str(login)
-    for a in c.accounts {
-        if std.text.ascii_lower_str(a) == low { return true }
-    }
-    false
+    c.canonical(login) is .Some(_)
 }
 
 /// Whether more than one `github.com` account is configured.
@@ -35,44 +45,55 @@ pub fn GhConfig.can_switch(c: GhConfig) -> bool {
     c.accounts.len() > 1
 }
 
-/// Whether `login` is a valid GitHub username: 1..=39 ASCII `[A-Za-z0-9-]` bytes,
-/// not starting or ending with `-` (which also prevents CLI flag injection).
+/// Whether `login` is a valid GitHub username (including Enterprise Managed Users with `_`):
+/// 1..=39 ASCII bytes, starting with `[A-Za-z0-9]`, remaining bytes `[A-Za-z0-9_-]`, and not
+/// ending with `-` (which also prevents CLI flag injection).
 pub fn is_valid_login(login: str) -> bool {
     let n = login.len()
     if n == 0 || n > 39 { return false }
-    if login.byte(0) == '-' || login.byte(n - 1) == '-' { return false }
-    for i in 0..n {
+    let first = login.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
+    if !first_ok || login.byte(n - 1) == '-' { return false }
+    for i in 1..n {
         let b = login.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
         if !ok { return false }
     }
     true
 }
 
-/// Where `gh` stores `hosts.yml`, matching `gh`'s own config path lookup.
-pub fn gh_hosts_path() -> Option<str> needs { std.sys.Env } {
+/// Resolves `gh`'s `hosts.yml` path using upstream `go-gh` precedence:
+/// `GH_CONFIG_DIR` -> `XDG_CONFIG_HOME` (all platforms, including Windows) -> Windows
+/// `AppData`/`APPDATA`/`fallback_config_dir` (`GitHub CLI/hosts.yml`) -> POSIX `HOME` (`.config/gh/hosts.yml`).
+pub fn gh_hosts_path_for(is_windows: bool, fallback_config_dir: Option<str>) -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("GH_CONFIG_DIR") is .Some(d) && !d.is_empty() {
         return .Some(std.path.join(d, "hosts.yml"))
     }
-    if std.os.windows() {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) && !x.is_empty() {
+        return .Some(std.path.join(std.path.join(x, "gh"), "hosts.yml"))
+    }
+    if is_windows {
         let base = if std.sys.Env.var("AppData") is .Some(a) && !a.is_empty() {
             a
         } else if std.sys.Env.var("APPDATA") is .Some(a) && !a.is_empty() {
             a
-        } else if std.sys.config_dir() is .Some(c) && !c.is_empty() {
-            c
+        } else if fallback_config_dir is .Some(c) && !c.is_empty() {
+            c.clone()
         } else {
             return .None
         }
         return .Some(std.path.join(std.path.join(base, "GitHub CLI"), "hosts.yml"))
     }
-    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) && !x.is_empty() {
-        return .Some(std.path.join(std.path.join(x, "gh"), "hosts.yml"))
-    }
     if std.sys.Env.var("HOME") is .Some(h) && !h.is_empty() {
         return .Some(std.path.join(std.path.join(std.path.join(h, ".config"), "gh"), "hosts.yml"))
     }
     .None
+}
+
+/// Where `gh` stores `hosts.yml`, matching `gh`'s own config path lookup.
+pub fn gh_hosts_path() -> Option<str> needs { std.sys.Env } {
+    let fallback: Option<str> = if std.os.windows() { std.sys.config_dir() } else { .None }
+    gh_hosts_path_for(std.os.windows(), fallback)
 }
 
 /// Pure parser for `gh`'s `hosts.yml` file. Extracts `github.com` accounts and default user
@@ -86,6 +107,7 @@ pub fn parse_hosts_yml(src: str) -> GhConfig {
     let accounts: Vec<str> = []
     let seen_lower: Set<str> = Set.new()
     let gh_default = ""
+    let has_users_map = false
     let in_github = false
     let section_indent: Option<u64> = .None
     let in_users = false
@@ -157,6 +179,7 @@ pub fn parse_hosts_yml(src: str) -> GhConfig {
         if indent == u_ind {
             if split_yaml_mapping(content) is .Some((login, _)) {
                 if is_valid_login(login) {
+                    has_users_map = true
                     push_unique_login(mut accounts, mut seen_lower, login)
                 }
             }
@@ -166,7 +189,7 @@ pub fn parse_hosts_yml(src: str) -> GhConfig {
     if !gh_default.is_empty() {
         push_unique_login(mut accounts, mut seen_lower, gh_default.clone())
     }
-    GhConfig { accounts, gh_default, env_var: "" }
+    GhConfig { accounts, gh_default, env_var: "", has_users_map }
 }
 
 /// Reads `hosts.yml` from `gh_hosts_path()` and fills `env_var` from `GH_TOKEN` / `GITHUB_TOKEN`.
@@ -194,9 +217,10 @@ pub fn auth_token_args(login: str) -> Vec<str> {
 
 /// Builds `KEY=VALUE` environment entries for `std.sys.Command.env`:
 /// - Drops Blood's internal profiling variables and malformed entries (empty key, `=` in key, NUL).
-/// - Strips `GH_TOKEN` and `GITHUB_TOKEN` (case-insensitively) when `strip_gh_tokens` is true or
-///   `token` is `.Some(_)`.
-/// - Appends `GH_TOKEN=<tok>` when `token` is `.Some(tok)` with a non-empty, NUL-free value.
+/// - Strips `GH_TOKEN`, `GITHUB_TOKEN`, and `GH_HOST` (case-insensitively) when `strip_gh_tokens`
+///   is true or `token` is `.Some(_)`.
+/// - Appends `GH_TOKEN=<tok>` and `GH_HOST=github.com` when `token` is `.Some(tok)` with a
+///   non-empty, NUL-free value, ensuring pinned `github.com` tokens are never sent to a GHES host.
 pub fn env_with_gh_token(base: Vec<(str, str)>, token: Option<str>, strip_gh_tokens: bool) -> Vec<str> {
     let strip = strip_gh_tokens || token is .Some(_)
     let out: Vec<str> = []
@@ -207,12 +231,13 @@ pub fn env_with_gh_token(base: Vec<(str, str)>, token: Option<str>, strip_gh_tok
         }
         let upper = std.text.ascii_upper_str(k)
         if is_blood_profile_var(upper) { continue }
-        if strip && (upper == "GH_TOKEN" || upper == "GITHUB_TOKEN") { continue }
+        if strip && (upper == "GH_TOKEN" || upper == "GITHUB_TOKEN" || upper == "GH_HOST") { continue }
         out.push("$k=$v")
     }
     if token is .Some(t) {
         if !t.is_empty() && !contains_byte(t, 0u8) {
             out.push("GH_TOKEN=$t")
+            out.push("GH_HOST=github.com")
         }
     }
     out
@@ -234,8 +259,10 @@ pub fn capture_env() -> Vec<(str, str)> needs { std.sys.Env } {
 /// Resolves the stored token for `login` locally via `gh auth token --hostname github.com --user <login>`
 /// (0 API calls; reads `hosts.yml` or the OS keyring) using a pre-captured `base_env` (from
 /// `capture_env()`), so it can run inside `fork` background workers without requiring non-shareable
-/// `std.sys.Env`. Strips inherited `GH_TOKEN` / `GITHUB_TOKEN` so `gh` returns `login`'s own stored
-/// token rather than echoing an environment variable. Never includes stdout or token bytes in errors.
+/// `std.sys.Env`. Callers should pass the exact-case spelling from `GhConfig.canonical(login)` so
+/// `--user` matches `hosts.yml`; never falls back to another account's token. Strips inherited
+/// `GH_TOKEN` / `GITHUB_TOKEN` / `GH_HOST` so `gh` returns `login`'s own stored token rather than
+/// echoing an environment variable. Never echoes arbitrary `stderr`, `stdout`, or token bytes in errors.
 pub fn resolve_account_token_with_env(program: str, login: str, base_env: Vec<(str, str)>) -> str needs { std.sys.Process } fails { ApiError } {
     if !is_valid_login(login) { fail .Refused { why: "Invalid account name." } }
     let cmd = std.sys.command(program)
@@ -244,15 +271,23 @@ pub fn resolve_account_token_with_env(program: str, login: str, base_env: Vec<(s
     cmd.timeout_ns = 10_000_000_000
     let out = std.sys.run_bytes(cmd, 0) catch { e => fail not_run(e) }
     if !(out.status is .Code(0)) {
-        fail read_error(std.text.from_utf8_lossy(out.stderr))
+        fail token_read_error(std.text.from_utf8_lossy(out.stderr))
     }
-    let raw = std.text.from_utf8(out.stdout) catch { _ => fail .Refused { why: "Could not read GitHub CLI token." } }
+    let raw = std.text.from_utf8(out.stdout) catch { _ => fail .Refused { why: "Couldn't read the GitHub CLI token for that account." } }
     let tok = strip_trailing_crlf(raw)
     if tok.is_empty() { fail .SignedOut }
     if contains_byte(tok, '\n') || contains_byte(tok, '\r') || contains_byte(tok, 0u8) {
         fail .Refused { why: "Invalid token returned by GitHub CLI." }
     }
     tok
+}
+
+priv fn token_read_error(stderr: str) -> ApiError {
+    let low = std.text.ascii_lower_str(stderr)
+    if low.contains("gh auth login") || low.contains("no oauth token") || low.contains("not logged in") {
+        return .SignedOut
+    }
+    .Refused { why: "Couldn't read the GitHub CLI token for that account." }
 }
 
 /// Resolves the stored token for `login` locally via `gh auth token --hostname github.com --user <login>`

@@ -24,11 +24,16 @@ test "parse_hosts_yml handles real multi-account hosts.yml with keyring entry, 2
     assert cfg.accounts == ["smrdotgg", "johnrobertsimpson"]
     assert cfg.gh_default == "smrdotgg"
     assert cfg.env_var == ""
+    assert cfg.has_users_map
     assert cfg.can_switch()
     assert cfg.has_account("smrdotgg")
     assert cfg.has_account("SMRDOTGG")
     assert cfg.has_account("johnrobertsimpson")
     assert cfg.has_account("JohnRobertSimpson")
+    assert cfg.canonical("SMRDOTGG") == .Some("smrdotgg")
+    assert cfg.canonical("JohnRobertSimpson") == .Some("johnrobertsimpson")
+    assert cfg.canonical("other") is .None
+    assert cfg.canonical("") is .None
     assert !cfg.has_account("other")
     assert !cfg.has_account("")
     // Ensure oauth_token is never captured or shown anywhere in GhConfig.
@@ -39,6 +44,7 @@ test "parse_hosts_yml handles real multi-account hosts.yml with keyring entry, 2
     let cfg2 = patch.parse_hosts_yml(crlf_2space)
     assert cfg2.accounts == ["alice", "bob"]
     assert cfg2.gh_default == "bob"
+    assert cfg2.has_users_map
     assert cfg2.can_switch()
     assert !"$cfg2".contains("gho_secret_a")
 }
@@ -48,8 +54,10 @@ test "parse_hosts_yml handles legacy single-account hosts.yml without users bloc
     let cfg = patch.parse_hosts_yml(legacy)
     assert cfg.accounts == ["alice"]
     assert cfg.gh_default == "alice"
+    assert !cfg.has_users_map
     assert !cfg.can_switch()
     assert cfg.has_account("alice")
+    assert cfg.canonical("ALICE") == .Some("alice")
     assert !"$cfg".contains("gho_legacy_secret")
 }
 
@@ -65,11 +73,15 @@ test "parse_hosts_yml handles quoted keys/values, comments, document markers, an
     assert !"$cfg".contains("gho_quoted_secret")
 }
 
-test "parse_hosts_yml deduplicates case-insensitively, rejects invalid logins, and handles empty or missing content" {
-    let messy = "github.com:\n    users:\n        Alice:\n            oauth_token: validLookingTokenName\n        alice:\n        --flag-inject:\n        -leading:\n        trailing-:\n        has space:\n        owner/repo:\n        aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:\n        valid-user-2:\n    user: ALICE\n    oauth_token: anotherValidLookingToken\n"
+test "parse_hosts_yml deduplicates case-insensitively, preserves canonical casing, parses EMU logins, rejects invalid logins, and handles empty or missing content" {
+    let messy = "github.com:\n    users:\n        Alice:\n            oauth_token: validLookingTokenName\n        alice:\n        alice_corp:\n        --flag-inject:\n        -leading:\n        _leading:\n        trailing-:\n        has space:\n        owner/repo:\n        aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:\n        valid-user-2:\n    user: ALICE\n    oauth_token: anotherValidLookingToken\n"
     let cfg = patch.parse_hosts_yml(messy)
-    assert cfg.accounts == ["Alice", "valid-user-2"]
+    assert cfg.accounts == ["Alice", "alice_corp", "valid-user-2"]
     assert cfg.gh_default == "ALICE"
+    assert cfg.has_users_map
+    assert cfg.canonical("ALICE") == .Some("Alice")
+    assert cfg.canonical("alice") == .Some("Alice")
+    assert cfg.canonical("ALICE_CORP") == .Some("alice_corp")
     assert !"$cfg".contains("validLookingTokenName")
     assert !"$cfg".contains("anotherValidLookingToken")
 
@@ -78,6 +90,7 @@ test "parse_hosts_yml deduplicates case-insensitively, rejects invalid logins, a
     let cfg_bad = patch.parse_hosts_yml(bad_default)
     assert cfg_bad.accounts == []
     assert cfg_bad.gh_default == ""
+    assert !cfg_bad.has_users_map
 
     // Empty file, comments only, inline empty users, or other hosts only.
     for empty_src in ["", "   \n# comment\n", "github.com:\n    users: {}\n", "ghe.corp.com:\n    user: alice\n"] {
@@ -87,27 +100,65 @@ test "parse_hosts_yml deduplicates case-insensitively, rejects invalid logins, a
     }
 }
 
-test "is_valid_login accepts valid GitHub usernames and rejects invalid or flag-injecting values" {
+test "is_valid_login accepts standard and Enterprise Managed User logins and rejects invalid or flag-injecting values" {
     assert patch.is_valid_login("a")
     assert patch.is_valid_login("alice")
     assert patch.is_valid_login("Alice-123")
     assert patch.is_valid_login("a-b-c")
+    assert patch.is_valid_login("alice_corp")
+    assert patch.is_valid_login("Alice_123-corp")
     assert patch.is_valid_login("a".repeat(39))
 
     assert !patch.is_valid_login("")
     assert !patch.is_valid_login("-")
+    assert !patch.is_valid_login("_")
+    assert !patch.is_valid_login("-u")
     assert !patch.is_valid_login("-alice")
+    assert !patch.is_valid_login("_alice")
     assert !patch.is_valid_login("alice-")
     assert !patch.is_valid_login("--user")
     assert !patch.is_valid_login("--hostname")
     assert !patch.is_valid_login("alice bob")
     assert !patch.is_valid_login("alice\nbob")
     assert !patch.is_valid_login("alice\tbob")
-    assert !patch.is_valid_login("alice_bob")
     assert !patch.is_valid_login("alice.bob")
     assert !patch.is_valid_login("alice/bob")
     assert !patch.is_valid_login("a".repeat(40))
     assert !patch.is_valid_login("älice")
+}
+
+test "gh_hosts_path_for follows go-gh precedence on POSIX and Windows (XDG_CONFIG_HOME before AppData)" {
+    let win_gh_dir = fixed_env([("GH_CONFIG_DIR", "C:/gh-custom"), ("XDG_CONFIG_HOME", "C:/xdg"), ("AppData", "C:/AppData")])
+    provide { std.sys.Env.Fixed(move win_gh_dir) } {
+        assert patch.gh_hosts_path_for(true, .Some("C:/Fallback")) == .Some(std.path.join("C:/gh-custom", "hosts.yml"))
+    }
+    // On Windows, XDG_CONFIG_HOME must take precedence over AppData / APPDATA (matching go-gh).
+    let win_xdg = fixed_env([("XDG_CONFIG_HOME", "C:/xdg"), ("AppData", "C:/AppData"), ("APPDATA", "C:/APPDATA")])
+    provide { std.sys.Env.Fixed(move win_xdg) } {
+        assert patch.gh_hosts_path_for(true, .Some("C:/Fallback")) == .Some(std.path.join(std.path.join("C:/xdg", "gh"), "hosts.yml"))
+    }
+    let win_appdata = fixed_env([("AppData", "C:/AppData"), ("APPDATA", "C:/APPDATA")])
+    provide { std.sys.Env.Fixed(move win_appdata) } {
+        assert patch.gh_hosts_path_for(true, .Some("C:/Fallback")) == .Some(std.path.join(std.path.join("C:/AppData", "GitHub CLI"), "hosts.yml"))
+    }
+    let win_upper = fixed_env([("APPDATA", "C:/APPDATA")])
+    provide { std.sys.Env.Fixed(move win_upper) } {
+        assert patch.gh_hosts_path_for(true, .Some("C:/Fallback")) == .Some(std.path.join(std.path.join("C:/APPDATA", "GitHub CLI"), "hosts.yml"))
+    }
+    let win_fallback = fixed_env([])
+    provide { std.sys.Env.Fixed(move win_fallback) } {
+        assert patch.gh_hosts_path_for(true, .Some("C:/Fallback")) == .Some(std.path.join(std.path.join("C:/Fallback", "GitHub CLI"), "hosts.yml"))
+        assert patch.gh_hosts_path_for(true, .None) is .None
+    }
+    // On POSIX: GH_CONFIG_DIR > XDG_CONFIG_HOME > HOME.
+    let posix_xdg = fixed_env([("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")])
+    provide { std.sys.Env.Fixed(move posix_xdg) } {
+        assert patch.gh_hosts_path_for(false, .None) == .Some(std.path.join(std.path.join("/xdg", "gh"), "hosts.yml"))
+    }
+    let posix_home = fixed_env([("HOME", "/home/u")])
+    provide { std.sys.Env.Fixed(move posix_home) } {
+        assert patch.gh_hosts_path_for(false, .None) == .Some(std.path.join(std.path.join(std.path.join("/home/u", ".config"), "gh"), "hosts.yml"))
+    }
 }
 
 test "gh_hosts_path and read_gh_config resolve local config and env_var without spawning processes" {
@@ -164,13 +215,15 @@ test "gh_hosts_path and read_gh_config resolve local config and env_var without 
     }
 }
 
-test "env_with_gh_token preserves unrelated vars, strips token & profiling vars, injects GH_TOKEN, and rejects invalid entries" {
+test "env_with_gh_token preserves unrelated vars, strips token, GH_HOST & profiling vars, injects GH_TOKEN + GH_HOST=github.com, and rejects invalid entries" {
     let base: Vec<(str, str)> = [
         ("PATH", "/usr/bin:/bin"),
         ("HOME", "/home/alice"),
         ("GH_TOKEN", "old_gh_token"),
         ("GITHUB_TOKEN", "old_github_token"),
         ("gh_token", "lower_token"),
+        ("GH_HOST", "ghe.corp.com"),
+        ("gh_host", "ghe2.corp.com"),
         ("BLOOD_PROFILE_STATS_FD", "9"),
         ("BLOOD_PROFILE_ALLOC_SITES", "1"),
         ("BLOOD_PROFILE_STATS_PPID", "1234"),
@@ -184,13 +237,22 @@ test "env_with_gh_token preserves unrelated vars, strips token & profiling vars,
     assert stripped == ["PATH=/usr/bin:/bin", "HOME=/home/alice", "CUSTOM=k=v"]
 
     let injected = patch.env_with_gh_token(base.clone(), .Some("fresh_tok"), false)
-    assert injected == ["PATH=/usr/bin:/bin", "HOME=/home/alice", "CUSTOM=k=v", "GH_TOKEN=fresh_tok"]
+    assert injected == ["PATH=/usr/bin:/bin", "HOME=/home/alice", "CUSTOM=k=v", "GH_TOKEN=fresh_tok", "GH_HOST=github.com"]
 
-    // Without strip and without token, existing GH_TOKEN/GITHUB_TOKEN are preserved while invalid & profile vars are still stripped.
+    // Without strip and without token, existing GH_TOKEN/GITHUB_TOKEN/GH_HOST are preserved while invalid & profile vars are still stripped.
     let kept = patch.env_with_gh_token(base.clone(), .None, false)
-    assert kept == ["PATH=/usr/bin:/bin", "HOME=/home/alice", "GH_TOKEN=old_gh_token", "GITHUB_TOKEN=old_github_token", "gh_token=lower_token", "CUSTOM=k=v"]
+    assert kept == [
+        "PATH=/usr/bin:/bin",
+        "HOME=/home/alice",
+        "GH_TOKEN=old_gh_token",
+        "GITHUB_TOKEN=old_github_token",
+        "gh_token=lower_token",
+        "GH_HOST=ghe.corp.com",
+        "gh_host=ghe2.corp.com",
+        "CUSTOM=k=v",
+    ]
 
-    // Token containing NUL is rejected (never injected), while existing token vars are still stripped.
+    // Token containing NUL is rejected (never injected), while existing token and GH_HOST vars are still stripped.
     let bad_tok = patch.env_with_gh_token(base.clone(), .Some("bad\0tok"), false)
     assert bad_tok == ["PATH=/usr/bin:/bin", "HOME=/home/alice", "CUSTOM=k=v"]
 }
@@ -199,10 +261,13 @@ test "auth_token_args builds exact gh auth token arguments" {
     assert patch.auth_token_args("alice") == ["auth", "token", "--hostname", "github.com", "--user", "alice"]
 }
 
-test "AuthOverride supports thread-safe set, get, share, and clear round-trip" {
+test "AuthOverride supports thread-safe set, set_for, get, generation tracking, share, and clear round-trip" {
     let auth = patch.AuthOverride.new()
     defer patch.AuthOverride.release(move auth)
     assert auth.get() is .None
+    assert auth.current_gen() == 0
+    assert auth.is_current(0)
+    assert !auth.is_current(1)
 
     let shared = auth.share()
     defer patch.AuthOverride.release(move shared)
@@ -210,32 +275,49 @@ test "AuthOverride supports thread-safe set, get, share, and clear round-trip" {
     auth.set(.Some("tok-one"))
     assert auth.get() == .Some("tok-one")
     assert shared.get() == .Some("tok-one")
+    assert auth.current_gen() == 0
+    assert shared.is_current(0)
 
-    shared.set(.Some("tok-two"))
+    shared.set_for(.Some("tok-two"), 3)
     assert auth.get() == .Some("tok-two")
+    assert auth.current_gen() == 3
+    assert auth.is_current(3)
+    assert !auth.is_current(0)
 
-    auth.set(.None)
+    auth.set_for(.None, 4)
     assert auth.get() is .None
     assert shared.get() is .None
+    assert shared.current_gen() == 4
+    assert shared.is_current(4)
+    assert !shared.is_current(3)
 
     // Verify visibility across worker tasks under scope/fork.
     provide { std.tasks.PoolTasks } {
-        let seen = std.sync.Channel.new<Option<str>>(2)
+        let seen = std.sync.Channel.new<(Option<str>, u64)>(2)
         defer std.sync.Channel.release(move seen)
-        auth.set(.Some("tok-worker"))
+        auth.set_for(.Some("tok-worker"), 7)
         scope {
             let t = fork {
-                let _ = seen.try_send(auth.get())
-                auth.set(.Some("tok-from-worker"))
+                let _ = seen.try_send((auth.get(), auth.current_gen()))
+                auth.set_for(.Some("tok-from-worker"), 8)
             }
             let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
         }
-        assert seen.try_recv() is .Ok(.Some("tok-worker"))
+        assert seen.try_recv() is .Ok((.Some("tok-worker"), 7))
         assert auth.get() == .Some("tok-from-worker")
+        assert auth.current_gen() == 8
+        assert auth.is_current(8)
     }
 }
 
-test "resolve_account_token validates login, strips inherited token env, trims CRLF, and never leaks tokens in errors" {
+test "scrub_secret redacts all occurrences of a non-empty secret and leaves text unchanged for None or empty" {
+    assert patch.scrub_secret("token gho_abc failed with gho_abc again", .Some("gho_abc")) == "token [redacted] failed with [redacted] again"
+    assert patch.scrub_secret("nothing sensitive here", .Some("gho_abc")) == "nothing sensitive here"
+    assert patch.scrub_secret("keep as is", .Some("")) == "keep as is"
+    assert patch.scrub_secret("keep as is", .None) == "keep as is"
+}
+
+test "resolve_account_token validates login, strips inherited token & host env, trims CRLF, and never leaks stderr or stdout in errors" {
     if !std.os.windows() {
         provide { std.sys.Host } {
             // Invalid login fails immediately without launching a binary.
@@ -246,12 +328,15 @@ test "resolve_account_token validates login, strips inherited token env, trims C
             let missing = try patch.resolve_account_token("/nowhere/gh", "alice")
             assert missing is .Err(.NoCli)
 
-            // Valid script verifies exact args and that GH_TOKEN/GITHUB_TOKEN were stripped.
-            let ok_gh = stand_in("if [ -n \"$$GH_TOKEN\" ] || [ -n \"$$GITHUB_TOKEN\" ]; then echo 'leaked env' >&2; exit 1; fi; if [ \"$$*\" = 'auth token --hostname github.com --user alice' ]; then printf 'gho_alice_123\\r\\n'; else echo 'bad args' >&2; exit 1; fi")
+            // Valid script verifies exact canonical args and that GH_TOKEN/GITHUB_TOKEN/GH_HOST were stripped.
+            let ok_gh = stand_in("if [ -n \"$$GH_TOKEN\" ] || [ -n \"$$GITHUB_TOKEN\" ] || [ -n \"$$GH_HOST\" ]; then echo 'leaked env' >&2; exit 1; fi; if [ \"$$*\" = 'auth token --hostname github.com --user Alice_corp' ]; then printf 'gho_alice_123\\r\\n'; else echo 'bad args' >&2; exit 1; fi")
             defer tidy(ok_gh)
-            let env_with_tokens = fixed_env([("PATH", "/usr/bin:/bin"), ("GH_TOKEN", "inherited_gh"), ("GITHUB_TOKEN", "inherited_github")])
+            let cfg = patch.parse_hosts_yml("github.com:\n    users:\n        Alice_corp:\n    user: alice_corp\n")
+            let .Some(canonical_login) = cfg.canonical("ALICE_CORP") else { assert false; return }
+            assert canonical_login == "Alice_corp"
+            let env_with_tokens = fixed_env([("PATH", "/usr/bin:/bin"), ("GH_TOKEN", "inherited_gh"), ("GITHUB_TOKEN", "inherited_github"), ("GH_HOST", "ghe.corp.com")])
             provide { std.sys.Env.Fixed(move env_with_tokens) } {
-                let got = try patch.resolve_account_token(ok_gh, "alice")
+                let got = try patch.resolve_account_token(ok_gh, canonical_login)
                 assert got is .Ok("gho_alice_123")
             }
 
@@ -259,10 +344,10 @@ test "resolve_account_token validates login, strips inherited token env, trims C
             provide { std.tasks.PoolTasks } {
                 let ch = std.sync.Channel.new<Result<str, patch.ApiError>>(1)
                 defer std.sync.Channel.release(move ch)
-                let base_env: Vec<(str, str)> = [("PATH", "/usr/bin:/bin"), ("GH_TOKEN", "inherited_gh")]
+                let base_env: Vec<(str, str)> = [("PATH", "/usr/bin:/bin"), ("GH_TOKEN", "inherited_gh"), ("GH_HOST", "ghe.corp.com")]
                 scope {
                     let t = fork {
-                        let got = try patch.resolve_account_token_with_env(ok_gh, "alice", base_env)
+                        let got = try patch.resolve_account_token_with_env(ok_gh, canonical_login, base_env)
                         let _ = ch.try_send(move got)
                     }
                     let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
@@ -270,11 +355,26 @@ test "resolve_account_token validates login, strips inherited token env, trims C
                 assert ch.try_recv() is .Ok(.Ok("gho_alice_123"))
             }
 
-            // Non-zero exit maps stderr via read_error and never includes stdout in error.
-            let err_gh = stand_in("printf 'gho_secret_should_not_leak\\n'; echo 'gh: no oauth token found for github.com' >&2; exit 1")
+            // Known signed-out stderr phrases map cleanly to .SignedOut without leaking stdout/stderr.
+            for msg in ["gh: no oauth token found for github.com", "Please run gh auth login", "You are not logged into any GitHub hosts"] {
+                let signed_out_gh = stand_in("printf 'gho_secret_stdout\\n'; printf '%s\\n' '$msg' >&2; exit 1")
+                defer tidy(signed_out_gh)
+                let res = try patch.resolve_account_token(signed_out_gh, "alice")
+                assert res is .Err(.SignedOut)
+            }
+
+            // Arbitrary non-zero stderr never leaks into ApiError.Refused or Show.
+            let err_gh = stand_in("printf 'gho_secret_stdout\\n'; echo 'gh: keyring dump gho_secret_stderr_999' >&2; exit 1")
             defer tidy(err_gh)
             let err_res = try patch.resolve_account_token(err_gh, "alice")
-            assert err_res is .Err(.Refused { why }) && why == "no oauth token found for github.com" && !why.contains("gho_secret_should_not_leak")
+            assert err_res is .Err(_)
+            if err_res is .Err(err) {
+                assert err == .Refused { why: "Couldn't read the GitHub CLI token for that account." }
+                assert !err.message().contains("gho_secret_stderr_999")
+                assert !err.message().contains("gho_secret_stdout")
+                assert !"$err".contains("gho_secret_stderr_999")
+                assert !"$err".contains("gho_secret_stdout")
+            }
 
             // Empty stdout -> .SignedOut.
             let empty_gh = stand_in("printf '\\r\\n'")
@@ -290,23 +390,23 @@ test "resolve_account_token validates login, strips inherited token env, trims C
     }
 }
 
-test "GitHub.CliWithOverride injects GH_TOKEN only into child run_gh and post_gh calls and reverts cleanly on None" {
+test "GitHub.CliWithOverride injects GH_TOKEN + GH_HOST=github.com only into child calls, redacts secrets in stderr, and reverts cleanly on None" {
     if !std.os.windows() {
         provide { std.sys.Host, std.tasks.PoolTasks } {
-            let gh = stand_in("if [ \"$$2\" = '--method' ]; then body=$$(cat); printf 'POST:%s:%s:%s' \"$$GH_TOKEN\" \"$$GITHUB_TOKEN\" \"$$body\"; else printf 'GET:%s:%s' \"$$GH_TOKEN\" \"$$GITHUB_TOKEN\"; fi")
+            let gh = stand_in("if [ \"$$2\" = '--method' ]; then body=$$(cat); printf 'POST:%s:%s:%s:%s' \"$$GH_TOKEN\" \"$$GITHUB_TOKEN\" \"$$GH_HOST\" \"$$body\"; else printf 'GET:%s:%s:%s' \"$$GH_TOKEN\" \"$$GITHUB_TOKEN\" \"$$GH_HOST\"; fi")
             defer tidy(gh)
 
             let auth = patch.AuthOverride.new()
             defer patch.AuthOverride.release(move auth)
-            let base: Vec<(str, str)> = [("PATH", "/usr/bin:/bin"), ("GH_TOKEN", "inherited_tok"), ("GITHUB_TOKEN", "inherited_legacy")]
+            let base: Vec<(str, str)> = [("PATH", "/usr/bin:/bin"), ("GH_TOKEN", "inherited_tok"), ("GITHUB_TOKEN", "inherited_legacy"), ("GH_HOST", "ghe.corp.com")]
 
-            provide { patch.GitHub.CliWithOverride(gh.clone(), auth, move base) } {
-                // Override set: injects GH_TOKEN and strips GITHUB_TOKEN on both Rest and Post.
+            provide { patch.GitHub.CliWithOverride(gh.clone(), auth, base.clone()) } {
+                // Override set: injects GH_TOKEN + GH_HOST=github.com and strips GITHUB_TOKEN on both Rest and Post.
                 auth.set(.Some("tok-alice"))
                 let r1 = try patch.GitHub.send(.Rest { path: "user", accept: "", head: false })
-                assert r1 is .Ok(b1) && std.text.from_utf8_lossy(b1) == "GET:tok-alice:"
+                assert r1 is .Ok(b1) && std.text.from_utf8_lossy(b1) == "GET:tok-alice::github.com"
                 let p1 = try patch.GitHub.send(.Post { path: "repos/a/b/issues", body: "{}", accept: "" })
-                assert p1 is .Ok(bp1) && std.text.from_utf8_lossy(bp1) == "POST:tok-alice::{}"
+                assert p1 is .Ok(bp1) && std.text.from_utf8_lossy(bp1) == "POST:tok-alice::github.com:{}"
 
                 // Switching override takes effect immediately on worker threads too.
                 auth.set(.Some("tok-bob"))
@@ -319,12 +419,34 @@ test "GitHub.CliWithOverride injects GH_TOKEN only into child run_gh and post_gh
                     }
                     let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
                 }
-                assert ch.try_recv() is .Ok("GET:tok-bob:")
+                assert ch.try_recv() is .Ok("GET:tok-bob::github.com")
 
                 // Clearing override (.None) reverts to inherited process env (cmd.env = .None).
                 auth.set(.None)
                 let r_none = try patch.GitHub.send(.Rest { path: "user", accept: "", head: false })
                 assert r_none is .Ok(bn) && !std.text.from_utf8_lossy(bn).contains("tok-bob")
+            }
+
+            // A synthetic token echoed in stderr is redacted from ApiError.message() and Show on both run_gh and post_gh.
+            let leak_gh = stand_in("if [ \"$$2\" = '--method' ]; then cat >/dev/null; fi; printf 'gh: request failed with token %s (HTTP 422)\\n' \"$$GH_TOKEN\" >&2; exit 1")
+            defer tidy(leak_gh)
+            let synth = "gho_synthetic_leak_token_777"
+            auth.set(.Some(synth.clone()))
+            provide { patch.GitHub.CliWithOverride(leak_gh.clone(), auth, move base) } {
+                let r_err = try patch.GitHub.send(.Rest { path: "user", accept: "", head: false })
+                assert r_err is .Err(_)
+                if r_err is .Err(e1) {
+                    assert e1.message().contains("[redacted]")
+                    assert !e1.message().contains(synth)
+                    assert !"$e1".contains(synth)
+                }
+                let p_err = try patch.GitHub.send(.Post { path: "repos/a/b/issues", body: "{}", accept: "" })
+                assert p_err is .Err(_)
+                if p_err is .Err(e2) {
+                    assert e2.message().contains("[redacted]")
+                    assert !e2.message().contains(synth)
+                    assert !"$e2".contains(synth)
+                }
             }
         }
     }
