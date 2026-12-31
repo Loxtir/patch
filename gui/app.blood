@@ -94,6 +94,13 @@ pub enum Do {
     Resume { target: PadTarget }
     /// Select text, copy it, or let go of it.
     Select { pick: Pick }
+    /// Open what a notification is about, which also marks it as read.
+    OpenNotification { item: patch.Notification }
+    /// Mark one notification as read or as done, or unsubscribe from it.
+    Notice { act: NoticeAct, id: str }
+    MarkAllNotificationsRead
+    /// Take away what went wrong with a notification.
+    CloseInboxError
 }
 
 @derive(Copy, Eq)
@@ -188,6 +195,8 @@ pub struct App {
     /// Whether GitHub refused the chosen account's token. It stays until GitHub takes one, as asking
     /// again forgets the store's error.
     pub auth_token_refused: bool
+    /// Whether that was for want of permission for notifications, which `Query.Me` knows nothing of.
+    pub auth_scope_refused: bool
     pub adv: f32
     pub chores: Vec<Chore>
     /// Counts the pages visited, so each has its own scroll position.
@@ -215,6 +224,7 @@ pub struct App {
     pub edits: Vec<Editing>
     pub turns: Vec<Turning>
     pub trouble: Trouble
+    pub inbox: Inbox
     /// The number of the last editor that was opened.
     pub pad_seq: u64
     /// The list of people to mention.
@@ -249,9 +259,9 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         scale: Scale.default(), prefetch_mode: .Viewport, prefetcher: Prefetcher.new(),
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
-        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
+        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
-        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {},
+        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, inbox: Inbox {}, pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {},
     }
     if disk_entries.len() > 0 { a.store.seed_disk(disk_entries, now_ms, wall_now_ms) }
     a.start_draft()
@@ -276,7 +286,9 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.turns.clear()
     a.trouble = Trouble {}
     a.unselect()
+    a.inbox = Inbox {}
     a.auth_token_refused = false
+    a.auth_scope_refused = false
     a.prefetcher = Prefetcher.new()
     // These two are about the app.
     if !(a.menu is .App | .Theme) { a.menu = .None }
@@ -310,6 +322,8 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
     if !a.file_words.is_empty() && a.page is .Code { repo, rev, .. } | .File { repo, rev, .. } {
         qs.push(.Paths { repo: repo.clone(), rev: rev.clone() })
     }
+    // The bell on the top bar is on every page.
+    if !a.is_signed_out() { qs.push(patch.unread_notifications_query()) }
     // Whoever is in the thread shows meanwhile.
     if a.page is .Thread { repo, .. } && a.mention_query() is .Some(_) { qs.push(.IssueMeta { repo: repo.clone() }) }
     qs
@@ -572,6 +586,10 @@ pub fn App.act(mut a: App, move act: Do) {
         .PickMention { target, login } => a.pick_mention(target, login)
         .Resume { target } => a.focus = .Pad { target }
         .Select { pick } => a.pick(move pick)
+        .OpenNotification { item } => a.open_notification(item)
+        .Notice { act, id } => a.act_on_notification(act, id)
+        .MarkAllNotificationsRead => a.mark_all_notifications_read()
+        .CloseInboxError => a.inbox.forget_error()
     }
 }
 
@@ -659,6 +677,7 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
 pub fn App.land(mut a: App, move l: patch.Landed) {
     if l.gen != a.store.account_gen { a.store.land(move l, a.now_ms); return }
     if l.key == "me" { a.note_me(l.result) }
+    if l.result is .Err(e) { a.note_scope(e) }
     // Nothing on screen waits for a prefetch.
     if a.store.is_prefetching(l.key) { a.store.land(move l, a.now_ms); return }
     // An answer that replaces another may read differently. Other layouts stay.

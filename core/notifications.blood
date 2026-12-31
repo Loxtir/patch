@@ -1,0 +1,102 @@
+/// GitHub Notifications mutations, input validation, error formatting, and client-side filtering.
+namespace patch
+
+/// Validates that a GitHub notification thread ID is a non-empty string of ASCII digits.
+/// Rejects path traversal (`../`), slashes, whitespace, query characters, and empty strings.
+pub fn is_valid_notification_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Why GitHub refused, once it is known to be for want of permission. It is about `gh`'s own account;
+/// whoever knows of another one can tell by `lacks_notifications_scope` and say it better.
+const NO_NOTIFICATIONS_SCOPE: str = "Your GitHub CLI token doesn't have permission to access notifications. Run `gh auth refresh -s notifications` in a terminal, then try again."
+
+/// Whether `format_notifications_error` found that the token may not be used for notifications.
+pub fn ApiError.lacks_notifications_scope(e: ApiError) -> bool { e is .Refused { why } && why == NO_NOTIFICATIONS_SCOPE }
+
+/// Turns a 403 / missing-scope refusal on a notifications endpoint into an actionable message.
+pub fn format_notifications_error(e: ApiError) -> ApiError {
+    match e {
+        .Refused { why } => {
+            let low = std.text.ascii_lower_str(why)
+            if low.contains("403") || low.contains("forbidden") || low.contains("scope") || low.contains("resource not accessible") {
+                .Refused { why: NO_NOTIFICATIONS_SCOPE }
+            } else {
+                .Refused { why: why.clone() }
+            }
+        }
+        other => other.clone()
+    }
+}
+
+/// Marks a single notification thread as read (`PATCH /notifications/threads/{thread_id}`).
+pub fn mark_notification_read(id: str) needs { GitHub } fails { ApiError } {
+    if !is_valid_notification_id(id) { fail .Refused { why: "Invalid notification ID." } }
+    let _ = GitHub.send(.Patch { path: "notifications/threads/$id", body: "", accept: "" }) catch { e => fail format_notifications_error(e) }
+}
+
+/// Marks a single notification thread as done (`DELETE /notifications/threads/{thread_id}`).
+pub fn mark_notification_done(id: str) needs { GitHub } fails { ApiError } {
+    if !is_valid_notification_id(id) { fail .Refused { why: "Invalid notification ID." } }
+    let _ = GitHub.send(.Delete { path: "notifications/threads/$id", accept: "" }) catch { e => fail format_notifications_error(e) }
+}
+
+/// Marks all notifications as read (`PUT /notifications`).
+/// If `last_read_at` is a non-empty RFC 3339 timestamp, only notifications updated before it are marked read.
+pub fn mark_all_notifications_read(last_read_at: str) needs { GitHub } fails { ApiError } {
+    let ts = last_read_at.trim()
+    let body = if ts.is_empty() {
+        "{\"read\":true}"
+    } else {
+        "{\"last_read_at\":${quoted(ts)},\"read\":true}"
+    }
+    let _ = GitHub.send(.Put { path: "notifications", body, accept: "" }) catch { e => fail format_notifications_error(e) }
+}
+
+/// Ignores future notifications for a thread (`PUT /notifications/threads/{thread_id}/subscription`).
+pub fn unsubscribe_notification(id: str) needs { GitHub } fails { ApiError } {
+    if !is_valid_notification_id(id) { fail .Refused { why: "Invalid notification ID." } }
+    let _ = GitHub.send(.Put { path: "notifications/threads/$id/subscription", body: "{\"ignored\":true}", accept: "" }) catch { e => fail format_notifications_error(e) }
+}
+
+/// Filters notifications client-side by `owner/name` slug (case-insensitive); empty slug keeps all items.
+pub fn filter_notifications_by_repo(items: Vec<Notification>, repo_slug: str) -> Vec<Notification> {
+    let want = std.text.ascii_lower_str(repo_slug.trim())
+    if want.is_empty() {
+        return [n.clone() for n in items]
+    }
+    let out: Vec<Notification> = []
+    for n in items {
+        if std.text.ascii_lower_str(n.repo.slug()) == want {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+/// Counts notifications per repository, ordered by count descending then repository slug ascending.
+pub fn notification_repo_counts(items: Vec<Notification>) -> Vec<(RepoId, u64)> {
+    let repos: Map<str, RepoId> = Map.new()
+    let counts: Map<str, u64> = Map.new()
+    for n in items {
+        if n.repo.owner.is_empty() || n.repo.name.is_empty() { continue }
+        let key = std.text.ascii_lower_str(n.repo.slug())
+        if !repos.contains(key) { repos.insert(key.clone(), n.repo.clone()) }
+        let prev = counts.lookup(key) ?? 0
+        counts.insert(key, prev + 1)
+    }
+    let out: Vec<(RepoId, u64)> = []
+    counts.for_each { key, count =>
+        if repos.lookup(key) is .Some(r) { out.push((r.clone(), count)) }
+    }
+    out.sort_by { a, b =>
+        if a.1 != b.1 { b.1.cmp(a.1) }
+        else { std.text.ascii_lower_str(a.0.slug()).cmp(std.text.ascii_lower_str(b.0.slug())) }
+    }
+    out
+}

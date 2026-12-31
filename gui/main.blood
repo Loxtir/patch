@@ -691,6 +691,6 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
 pub fn App.title(a: App) -> str {
     match a.page.repo() {
         .Some(repo) => "${repo.slug()} · Patch"
-        .None => "Patch"
+        .None => if a.page is .Notifications { .. } { "${a.page.title()} · Patch" } else { "Patch" }
     }
 }

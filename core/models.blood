@@ -441,6 +441,127 @@ pub struct Annotation { pub is_error: bool, pub is_warning: bool, pub title: str
 /// tells two revisions apart, and `is_cut` says that `lines` leaves out the end of a very long one.
 pub struct Blob { pub size: u64, pub lines: Vec<CodeLine>, pub is_binary: bool, pub hash: str = "", pub is_cut: bool = false }
 
+/// Which notifications to show in the notifications view.
+@derive(Copy, Eq, Hash, Show)
+pub enum NotificationFilter { Unread, Participating, All }
+
+pub fn NotificationFilter.all_flag(f: NotificationFilter) -> bool { f == .All }
+pub fn NotificationFilter.participating_flag(f: NotificationFilter) -> bool { f == .Participating }
+
+pub fn NotificationFilter.label(f: NotificationFilter) -> str {
+    match f {
+        .Unread => "Unread"
+        .Participating => "Participating"
+        .All => "All"
+    }
+}
+
+/// What kind of GitHub item a notification refers to.
+@derive(Copy, Eq, Hash, Show)
+pub enum NotificationSubjectKind { Issue, PullRequest, Release, Commit, Discussion, CheckSuite, Other }
+
+pub fn NotificationSubjectKind.parse(s: str) -> NotificationSubjectKind {
+    match s {
+        "Issue" => .Issue
+        "PullRequest" => .PullRequest
+        "Release" => .Release
+        "Commit" => .Commit
+        "Discussion" => .Discussion
+        "CheckSuite" => .CheckSuite
+        _ => .Other
+    }
+}
+
+pub fn NotificationSubjectKind.label(k: NotificationSubjectKind) -> str {
+    match k {
+        .Issue => "Issue"
+        .PullRequest => "Pull request"
+        .Release => "Release"
+        .Commit => "Commit"
+        .Discussion => "Discussion"
+        .CheckSuite => "Check suite"
+        .Other => "Notification"
+    }
+}
+
+/// One GitHub notification thread.
+@derive(Eq, Show)
+pub struct Notification {
+    pub id: str
+    pub repo: RepoId
+    pub title: str
+    pub subject_kind: NotificationSubjectKind
+    /// Issue, pull request, or discussion number parsed from `subject.url`, or 0.
+    pub subject_number: u64 = 0
+    /// Commit SHA parsed from `subject.url`, or empty.
+    pub subject_sha: str = ""
+    /// Raw `subject.url` from GitHub (API URL), or empty.
+    pub subject_url: str = ""
+    /// Why GitHub sent this notification (`mention`, `review_requested`, `assign`, ...).
+    pub reason: str
+    pub unread: bool
+    /// Seconds since 1970 of `updated_at`, or 0.
+    pub updated_at: i64
+}
+
+/// The Patch page this notification opens directly, or `.None` when the GUI should open `web_url()` in a browser.
+pub fn Notification.target_page(n: Notification) -> Option<Page> {
+    if n.repo.owner.is_empty() || n.repo.name.is_empty() { return .None }
+    match n.subject_kind {
+        .Issue | .PullRequest => {
+            if n.subject_number > 0 {
+                .Some(.Thread { repo: n.repo.clone(), number: n.subject_number, tab: .Talk })
+            } else { .None }
+        }
+        .Commit => {
+            if !n.subject_sha.is_empty() {
+                .Some(.Commit { repo: n.repo.clone(), sha: n.subject_sha.clone() })
+            } else { .None }
+        }
+        .Release => .Some(.Releases { repo: n.repo.clone(), page: 1 })
+        .Discussion | .CheckSuite | .Other => .None
+    }
+}
+
+/// A safe `https://github.com/...` web URL for this notification (never `api.github.com`).
+pub fn Notification.web_url(n: Notification) -> str {
+    if n.repo.owner.is_empty() || n.repo.name.is_empty() { return "https://github.com/notifications" }
+    let base = "https://github.com/${n.repo.slug()}"
+    match n.subject_kind {
+        .Issue => if n.subject_number > 0 { "$base/issues/${n.subject_number}" } else { "$base/issues" }
+        .PullRequest => if n.subject_number > 0 { "$base/pull/${n.subject_number}" } else { "$base/pulls" }
+        .Commit => if !n.subject_sha.is_empty() { "$base/commit/${n.subject_sha}" } else { "$base/commits" }
+        .Release => "$base/releases"
+        .Discussion => if n.subject_number > 0 { "$base/discussions/${n.subject_number}" } else { "$base/discussions" }
+        .CheckSuite => "$base/actions"
+        .Other => if n.subject_url.starts_with("https://github.com/") { n.subject_url.clone() } else { "https://github.com/notifications" }
+    }
+}
+
+/// Human-friendly label for a GitHub notification reason string.
+pub fn notification_reason_label(reason: str) -> str {
+    match std.text.ascii_lower_str(reason.trim()) {
+        "approval_requested" => "Approval requested"
+        "assign" => "Assigned"
+        "author" => "Author"
+        "ci_activity" => "CI activity"
+        "comment" => "Comment"
+        "invitation" => "Invitation"
+        "manual" => "Manual"
+        "member_feature_requested" => "Feature requested"
+        "mention" => "Mention"
+        "review_requested" => "Review requested"
+        "security_advisory_credit" => "Security credit"
+        "security_alert" => "Security alert"
+        "state_change" => "State change"
+        "subscribed" => "Subscribed"
+        "team_mention" => "Team mention"
+        "your_activity" => "Your activity"
+        "" => ""
+        other => other
+    }
+}
+
 /// Reads `d73a4a`, with or without its `#`.
 pub fn color_of(hex: str) -> u32 {
     let n: u32 = 0
