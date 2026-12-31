@@ -75,12 +75,12 @@ priv fn inbox(a: App, l: Look, filter: patch.NotificationFilter, repo: str, page
         return
     }
     // What was there before stays, so it says that it is old.
-    if a.store.error(q) is .Some(e) { v.col("old", ui.Box {}) { mut v => banner(mut v, l, "Couldn't refresh notifications", a.notifications_why(e)) } }
+    if a.store.refresh_error(q) is .Some(e) { v.col("old", ui.Box {}) { mut v => banner(mut v, l, "Couldn't refresh notifications", a.notifications_why(e)) } }
     let list = patch.filter_notifications_by_repo(all, repo)
     let more = a.store.notifications_has_more(filter.all_flag(), filter.participating_flag(), page)
     if list.len() > 0 {
         groups(a, l, list, mut v)
-    } else if all.len() == 0 && more && a.store.error(q) is .None {
+    } else if all.len() == 0 && more && a.store.refresh_error(q) is .None {
         // Everything on this page is done with, and the next ones are about to take its place.
         bones(mut v, l, "bones", 10)
     } else if filter == .Unread && repo.is_empty() && page == 1 {

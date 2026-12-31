@@ -1479,6 +1479,9 @@ pub fn Store.error(s: Store, q: Query) -> Option<view ApiError> {
     s.errors.get_view(key)
 }
 
+/// Why a question's latest fetch failed, even while a cached answer is still held.
+pub fn Store.refresh_error(s: Store, q: Query) -> Option<view ApiError> { s.errors.get_view(q.key()) }
+
 pub fn Store.repo(s: Store, id: RepoId) -> Option<view RepoInfo> {
     let .Some(a) = s.look(.Repo { repo: id.clone() }) else { return .None }
     if a is .Repo { info } { .Some(info) } else { .None }

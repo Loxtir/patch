@@ -677,3 +677,16 @@ test "everything fits at every width, in both themes" {
         }
     }
 }
+
+test "a failed refresh shows the stale banner and clears it when retry succeeds" {
+    let d = open(everything(), mixed())
+    assert d.has_row("11") && !d.has_id(d.id("main/old"))
+    d.fault = .Some(.Refused { why: "Token lost notifications scope." })
+    d.a.act(.Refresh)
+    d.load()
+    assert d.has_row("11") && d.has_id(d.id("main/old")) && d.says("Couldn't refresh notifications")
+    d.fault = .None
+    d.a.act(.Refresh)
+    d.load()
+    assert d.has_row("11") && !d.has_id(d.id("main/old"))
+}
