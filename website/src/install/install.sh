@@ -112,6 +112,7 @@ main() {
     ""|-*|*-|*--*|*[!0123456789abcdefghijklmnopqrstuvwxyz-]*) fail "invalid channel: $channel" ;;
   esac
 
+  [ -n "${HOME:-}" ] || fail "HOME is not set."
   bin="$HOME/.local/bin"
   case "${XDG_DATA_HOME:-}" in
     /*) data="$XDG_DATA_HOME" ;;
@@ -345,10 +346,11 @@ DESKTOP
   say "Patch $version is installed."
   case "$kind" in macos-*) say "  Patch.app is in ~/Applications" ;; *) say "  Patch is in your app menu" ;; esac
   say "  patch-gui opens the window"
-  case ":$PATH:" in
+  case ":${PATH:-}:" in
     *":$bin:"*) ;;
     *)
-      case "${SHELL##*/}" in zsh) rc="$HOME/.zshrc" ;; bash) rc="$HOME/.bashrc" ;; *) rc="$HOME/.profile" ;; esac
+      shell_name="${SHELL:-}"
+      case "${shell_name##*/}" in zsh) rc="$HOME/.zshrc" ;; bash) rc="$HOME/.bashrc" ;; *) rc="$HOME/.profile" ;; esac
       line='export PATH="$HOME/.local/bin:$PATH"'
       grep -qsF "$line" "$rc" || printf '\n%s\n' "$line" >> "$rc"
       say "  It is on your PATH in new terminals ($rc)"
