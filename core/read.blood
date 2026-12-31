@@ -261,6 +261,43 @@ priv fn whole(v: std.json.Value, path: str) -> u64 {
     if n > 0.0 { n.to_u64() } else { 0 }
 }
 
+priv fn push_required_context(mut out: Vec<str>, mut seen: Set<str>, name: str) {
+    if name.is_empty() { return }
+    let key = std.text.ascii_lower_str(name)
+    if seen.insert(key) { out.push(name.clone()) }
+}
+
+/// Required status check context names on a pull request's base branch, combining classic branch
+/// protection rules (`branchProtectionRule` for admins, `refUpdateRule` for non-admin or
+/// admin-enforced viewers) and active repository rulesets (`rules`). Deduplicated
+/// case-insensitively while preserving order and original casing.
+priv fn read_required_checks(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if at(v, "baseRef.branchProtectionRule") is .Some(bpr) {
+        if !has(bpr, "requiresStatusChecks") || flag(bpr, "requiresStatusChecks") {
+            for s in each(bpr, "requiredStatusCheckContexts", { x => x.as_str() ?? "" }) {
+                push_required_context(mut out, mut seen, s)
+            }
+        }
+    }
+    for s in each(v, "baseRef.refUpdateRule.requiredStatusCheckContexts", { x => x.as_str() ?? "" }) {
+        push_required_context(mut out, mut seen, s)
+    }
+    if at(v, "baseRef.rules.nodes") is .Some(rules) && rules.is_array() {
+        for i in 0..rules.len() {
+            let .Some(r) = rules.at_view(i) else { continue }
+            if text(r, "type") != "REQUIRED_STATUS_CHECKS" { continue }
+            let enf = text(r, "repositoryRuleset.enforcement")
+            if !enf.is_empty() && enf != "ACTIVE" { continue }
+            for s in each(r, "parameters.requiredStatusChecks", { x => text(x, "context") }) {
+                push_required_context(mut out, mut seen, s)
+            }
+        }
+    }
+    out
+}
+
 priv fn read_pull(v: std.json.Value) -> Pull {
     let check: Check = .None
     for c in each(v, "last.nodes", { n => Check.read(text(n, "commit.statusCheckRollup.state"), "") }) { check = c }
@@ -277,6 +314,8 @@ priv fn read_pull(v: std.json.Value) -> Pull {
         additions: count(v, "additions"), deletions: count(v, "deletions"), files: count(v, "changedFiles"), commits: count(v, "commits.totalCount"),
         check, merged_by: text(v, "mergedBy.login"), merged_at: epoch(text(v, "mergedAt")), decision: text(v, "reviewDecision"),
         mergeable: text(v, "mergeable"), reviewers,
+        merge_state: text(v, "mergeStateStatus"),
+        required_checks: read_required_checks(v),
     }
 }
 
@@ -437,10 +476,11 @@ priv fn read_review_thread(v: std.json.Value) -> ReviewThread {
 }
 
 priv fn read_check(v: std.json.Value) -> CheckRun {
+    let required = flag(v, "isRequired")
     if text(v, "__typename") == "StatusContext" {
         return CheckRun {
             name: text(v, "context"), group: "", check: Check.read(text(v, "state"), ""), about: text(v, "description"),
-            started: 0, ended: 0, run: 0, job: 0, url: text(v, "targetUrl"),
+            started: 0, ended: 0, run: 0, job: 0, url: text(v, "targetUrl"), required,
         }
     }
     let run = count(v, "checkSuite.workflowRun.databaseId")
@@ -448,7 +488,7 @@ priv fn read_check(v: std.json.Value) -> CheckRun {
         name: text(v, "name"), group: either(text(v, "checkSuite.workflowRun.workflow.name"), text(v, "checkSuite.app.name")),
         check: Check.read(text(v, "status"), text(v, "conclusion")), about: text(v, "title"),
         started: epoch(text(v, "startedAt")), ended: epoch(text(v, "completedAt")), run, job: if run == 0 { 0 } else { count(v, "databaseId") },
-        url: text(v, "detailsUrl"),
+        url: text(v, "detailsUrl"), required,
     }
 }
 

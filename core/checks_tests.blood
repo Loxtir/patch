@@ -1,0 +1,194 @@
+namespace patch.checks_tests
+
+fn repo(name: str = "github-client-fixtures-public") -> patch.RepoId {
+    patch.RepoId { owner: "smrdotgg", name: name.clone() }
+}
+
+layer ScriptedGitHub(seen: std.sync.Channel<str>, move body: str): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let desc = match r {
+            .Graph { query, .. } => query.clone()
+            .Rest { path, .. } => "GET $path"
+            .Post { path, .. } => "POST $path"
+        }
+        let _ = seen.try_send(desc)
+        std.bytes.of_str(body)
+    }
+}
+
+fn run_thread(body: str, number: u64 = 26) -> (str, patch.Thread) {
+    let seen = std.sync.Channel.new<str>(4)
+    let res = provide { ScriptedGitHub(seen, body.clone()) } {
+        try patch.Query.Thread { repo: repo(), number }.run()
+    }
+    let reqs = std.sync.Channel.into_vec(move seen)
+    assert reqs.len() == 1
+    let .Ok(.Thread { thread }) = res else { assert false; return ("", empty_thread()) }
+    (reqs[0].clone(), thread)
+}
+
+fn run_checks(body: str, number: u64 = 26) -> (str, Vec<patch.CheckRun>) {
+    let seen = std.sync.Channel.new<str>(4)
+    let res = provide { ScriptedGitHub(seen, body.clone()) } {
+        try patch.Query.PullChecks { repo: repo(), number }.run()
+    }
+    let reqs = std.sync.Channel.into_vec(move seen)
+    assert reqs.len() == 1
+    let .Ok(.Checks { checks }) = res else { assert false; return ("", []) }
+    (reqs[0].clone(), checks)
+}
+
+fn empty_thread() -> patch.Thread {
+    patch.Thread {
+        number: 0, title: "", state: .Open,
+        opening: patch.Comment { by: patch.Actor.nobody(), role: "", at: 0, body: patch.Doc.empty(), reactions: [] },
+        labels: [], assignees: [], milestone: "", milestone_done: 0, participants: [], participant_count: 0,
+        comments: 0, linked: [], pull: .None, events: [], more: "",
+    }
+}
+
+fn pr_json(merge_state: str, base_ref: str, rollup: str = "null") -> str {
+    let ms = if merge_state.is_empty() { "null" } else { patch.quoted(merge_state) }
+    "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"PullRequest\",\"id\":\"PR_26\",\"number\":26,\"title\":\"Request a review\",\"state\":\"OPEN\",\"isDraft\":false,\"locked\":false,\"viewerCanClose\":true,\"viewerCanReopen\":false,\"viewerCanUpdate\":true,\"viewerCanReact\":true,\"viewerDidAuthor\":true,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"authorAssociation\":\"OWNER\",\"createdAt\":\"2026-12-31T00:00:00Z\",\"body\":\"\",\"bodyHTML\":\"\",\"reactionGroups\":[],\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"milestone\":null,\"participants\":{\"totalCount\":1,\"nodes\":[]},\"comments\":{\"totalCount\":0},\"headRefName\":\"sample/missing\",\"baseRefName\":\"main\",\"headRepositoryOwner\":{\"login\":\"smrdotgg\"},\"additions\":1,\"deletions\":0,\"changedFiles\":1,\"commits\":{\"totalCount\":1},\"mergedAt\":null,\"mergedBy\":null,\"reviewDecision\":\"REVIEW_REQUIRED\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":$ms,\"baseRef\":$base_ref,\"linked\":{\"nodes\":[]},\"reviewRequests\":{\"nodes\":[]},\"latestReviews\":{\"nodes\":[]},\"last\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":$rollup}}]},\"events\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]}}}}}"
+}
+
+fn check_run(name: str, check: patch.Check, required: bool = false) -> patch.CheckRun {
+    patch.CheckRun { name: name.clone(), group: "", check, about: "", started: 0, ended: 0, run: 0, job: 0, url: "", required }
+}
+
+test "unreported required check fixture/validate is expected when 0 checks have reported" {
+    // Matches live smrdotgg/github-client-fixtures-public PR #26 (admin viewer, classic BPR, isAdminEnforced=false so refUpdateRule is empty).
+    let base_ref = "{\"branchProtectionRule\":{\"requiresStatusChecks\":true,\"requiredStatusCheckContexts\":[\"fixture/validate\"]},\"refUpdateRule\":{\"requiredStatusCheckContexts\":[]},\"rules\":{\"nodes\":[]}}"
+    let (tq, thread) = run_thread(pr_json("BLOCKED", base_ref))
+    assert tq.contains("mergeStateStatus")
+    assert tq.contains("branchProtectionRule{requiresStatusChecks requiredStatusCheckContexts}")
+    assert tq.contains("refUpdateRule{requiredStatusCheckContexts}")
+    assert tq.contains("RequiredStatusChecksParameters")
+
+    let .Some(p) = thread.pull else { assert false; return }
+    assert p.merge_state == "BLOCKED"
+    assert p.check == .None
+    assert p.required_checks == ["fixture/validate"]
+
+    // Checks tab still sees 0 reported checks when statusCheckRollup is null.
+    let checks_payload = "{\"data\":{\"repository\":{\"pullRequest\":{\"last\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":null}}]}}}}}"
+    let (cq, reported) = run_checks(checks_payload)
+    assert cq.contains("isRequired(pullRequestNumber:26)")
+    assert reported.len() == 0
+
+    // Merge summary computes fixture/validate as expected.
+    let missing = p.expected_checks(reported)
+    assert missing == ["fixture/validate"]
+    assert patch.checks_words(0, 0, 0, 0, missing.len()) == "1 expected check"
+}
+
+test "reported required check is marked required and not duplicated as expected" {
+    let base_ref = "{\"branchProtectionRule\":{\"requiresStatusChecks\":true,\"requiredStatusCheckContexts\":[\"fixture/validate\"]},\"refUpdateRule\":{\"requiredStatusCheckContexts\":[]},\"rules\":{\"nodes\":[]}}"
+    let (_, thread) = run_thread(pr_json("BLOCKED", base_ref, "{\"state\":\"FAILURE\"}"), 29)
+    let .Some(p) = thread.pull else { assert false; return }
+    assert p.required_checks == ["fixture/validate"]
+
+    // Matches live smrdotgg/github-client-fixtures-public PR #29: optional failing check + required passing check.
+    let checks_payload = "{\"data\":{\"repository\":{\"pullRequest\":{\"last\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"contexts\":{\"nodes\":[{\"__typename\":\"StatusContext\",\"context\":\"fixture/optional\",\"state\":\"FAILURE\",\"description\":\"Optional check failed\",\"targetUrl\":\"\",\"createdAt\":\"2026-12-31T00:00:00Z\",\"isRequired\":false},{\"__typename\":\"StatusContext\",\"context\":\"fixture/validate\",\"state\":\"SUCCESS\",\"description\":\"Validated\",\"targetUrl\":\"\",\"createdAt\":\"2026-12-31T00:00:00Z\",\"isRequired\":true}]}}}}]}}}}}"
+    let (_, reported) = run_checks(checks_payload, 29)
+    assert reported.len() == 2
+    assert reported[0].name == "fixture/optional" && reported[0].check == .Failed && !reported[0].required
+    assert reported[1].name == "fixture/validate" && reported[1].check == .Passed && reported[1].required
+    assert !patch.is_check_required(reported[0], p.required_checks)
+    assert patch.is_check_required(reported[1], p.required_checks)
+
+    // Already reported -> not duplicated as expected.
+    assert p.expected_checks(reported).len() == 0
+
+    // Case-insensitive match against CheckRun.name also suppresses duplicate expected entry and marks required.
+    let ci_reported: Vec<patch.CheckRun> = [check_run("FIXTURE/VALIDATE", .Running, false)]
+    assert p.expected_checks(ci_reported.clone()).len() == 0
+    assert patch.is_check_required(ci_reported[0], p.required_checks)
+}
+
+test "reads required checks from refUpdateRule, active rulesets, and deduplicates across sources" {
+    // Non-admin viewer on classic BPR (branchProtectionRule is null, refUpdateRule has contexts — like cli/cli).
+    let non_admin_bpr = "{\"branchProtectionRule\":null,\"refUpdateRule\":{\"requiredStatusCheckContexts\":[\"build (macos-latest)\",\"build (ubuntu-latest)\",\"build (windows-latest)\"]},\"rules\":{\"nodes\":[]}}"
+    let (_, t1) = run_thread(pr_json("BLOCKED", non_admin_bpr))
+    let .Some(p1) = t1.pull else { assert false; return }
+    assert p1.required_checks == ["build (macos-latest)", "build (ubuntu-latest)", "build (windows-latest)"]
+
+    // Non-admin viewer on repository rulesets (branchProtectionRule and refUpdateRule null — like vercel/next.js).
+    // Includes ACTIVE REQUIRED_STATUS_CHECKS; skips DISABLED, EVALUATE, and non-status-check rule types.
+    let rulesets = "{\"branchProtectionRule\":null,\"refUpdateRule\":null,\"rules\":{\"nodes\":[{\"type\":\"PULL_REQUEST\",\"repositoryRuleset\":{\"enforcement\":\"ACTIVE\"},\"parameters\":{}},{\"type\":\"REQUIRED_STATUS_CHECKS\",\"repositoryRuleset\":{\"enforcement\":\"DISABLED\"},\"parameters\":{\"requiredStatusChecks\":[{\"context\":\"ignored-disabled\"}]}},{\"type\":\"REQUIRED_STATUS_CHECKS\",\"repositoryRuleset\":{\"enforcement\":\"EVALUATE\"},\"parameters\":{\"requiredStatusChecks\":[{\"context\":\"ignored-evaluate\"}]}},{\"type\":\"REQUIRED_STATUS_CHECKS\",\"repositoryRuleset\":{\"enforcement\":\"ACTIVE\"},\"parameters\":{\"requiredStatusChecks\":[{\"context\":\"Vercel CI\"},{\"context\":\"Vercel Security Review\"},{\"context\":\"thank you, next\"}]}}]}}"
+    let (_, t2) = run_thread(pr_json("BLOCKED", rulesets))
+    let .Some(p2) = t2.pull else { assert false; return }
+    assert p2.required_checks == ["Vercel CI", "Vercel Security Review", "thank you, next"]
+
+    let reported_partial: Vec<patch.CheckRun> = [
+        check_run("Vercel CI", .Failed, true),
+        check_run("Vercel Security Review", .Passed, true),
+        check_run("label", .Passed, false),
+    ]
+    assert p2.expected_checks(reported_partial) == ["thank you, next"]
+
+    // Classic BPR with requiresStatusChecks=false ignores stale contexts; duplicates across sources are merged case-insensitively.
+    let combined = "{\"branchProtectionRule\":{\"requiresStatusChecks\":false,\"requiredStatusCheckContexts\":[\"stale/check\"]},\"refUpdateRule\":{\"requiredStatusCheckContexts\":[\"CI/Test\",\"lint\"]},\"rules\":{\"nodes\":[{\"type\":\"REQUIRED_STATUS_CHECKS\",\"repositoryRuleset\":{\"enforcement\":\"ACTIVE\"},\"parameters\":{\"requiredStatusChecks\":[{\"context\":\"ci/test\"},{\"context\":\"build\"},{\"context\":\"\"}]}}]}}"
+    let (_, t3) = run_thread(pr_json("BLOCKED", combined))
+    let .Some(p3) = t3.pull else { assert false; return }
+    assert p3.required_checks == ["CI/Test", "lint", "build"]
+}
+
+test "null or empty rules degrade gracefully without errors" {
+    // baseRef null (e.g. deleted base branch)
+    let (_, t_null) = run_thread(pr_json("", "null"))
+    let .Some(p_null) = t_null.pull else { assert false; return }
+    assert p_null.merge_state == "" && p_null.required_checks.len() == 0
+    assert p_null.expected_checks([]).len() == 0
+
+    // All subfields null (no permissions / unprotected branch — like fixtures-public PR #19)
+    let empty_ref = "{\"branchProtectionRule\":null,\"refUpdateRule\":null,\"rules\":{\"nodes\":[]}}"
+    let (_, t_empty) = run_thread(pr_json("CLEAN", empty_ref))
+    let .Some(p_empty) = t_empty.pull else { assert false; return }
+    assert p_empty.merge_state == "CLEAN" && p_empty.required_checks.len() == 0
+    assert p_empty.expected_checks([]).len() == 0
+}
+
+test "mergeStateStatus interactions with Pull.expected_checks and checks_words" {
+    let base_ref = "{\"branchProtectionRule\":{\"requiresStatusChecks\":true,\"requiredStatusCheckContexts\":[\"fixture/validate\",\"ci/lint\"]},\"refUpdateRule\":{\"requiredStatusCheckContexts\":[]},\"rules\":{\"nodes\":[]}}"
+
+    // BLOCKED, DIRTY, BEHIND, UNSTABLE, UNKNOWN, and empty merge_state still report missing required checks.
+    for state in ["BLOCKED", "DIRTY", "BEHIND", "UNSTABLE", "UNKNOWN", ""] {
+        let (_, t) = run_thread(pr_json(state, base_ref))
+        let .Some(p) = t.pull else { assert false; return }
+        assert p.merge_state == state
+        assert p.expected_checks([]) == ["fixture/validate", "ci/lint"]
+        assert p.expected_checks([check_run("ci/lint", .Passed, true)]) == ["fixture/validate"]
+    }
+
+    // CLEAN means GitHub already considers all merge requirements satisfied -> no expected checks shown.
+    let (_, t_clean) = run_thread(pr_json("CLEAN", base_ref))
+    let .Some(p_clean) = t_clean.pull else { assert false; return }
+    assert p_clean.merge_state == "CLEAN"
+    assert p_clean.expected_checks([]).len() == 0
+
+    // checks_words formatting with and without expected count.
+    assert patch.checks_words(0, 0, 0, 0, 1) == "1 expected check"
+    assert patch.checks_words(0, 0, 0, 0, 2) == "2 expected checks"
+    assert patch.checks_words(1, 0, 0, 0, 1) == "1 expected, 1 successful checks"
+    assert patch.checks_words(2, 1, 1, 0, 3) == "1 failing, 1 in progress, 3 expected, 2 successful checks"
+    assert patch.checks_words(1, 0, 0, 0) == "1 successful check"
+}
+
+test "CheckRun parses isRequired for both CheckRun and StatusContext and round-trips through cache replay" {
+    let checks_payload = "{\"data\":{\"repository\":{\"pullRequest\":{\"last\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"contexts\":{\"nodes\":[{\"__typename\":\"CheckRun\",\"databaseId\":101,\"name\":\"Vercel Security Review\",\"title\":\"Passed\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"startedAt\":\"2026-12-31T00:00:00Z\",\"completedAt\":\"2026-12-31T00:01:00Z\",\"detailsUrl\":\"https://example.com/1\",\"isRequired\":true,\"checkSuite\":{\"app\":{\"name\":\"Vercel\"},\"workflowRun\":null}},{\"__typename\":\"CheckRun\",\"databaseId\":102,\"name\":\"label\",\"title\":\"Done\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"startedAt\":\"2026-12-31T00:00:00Z\",\"completedAt\":\"2026-12-31T00:00:05Z\",\"detailsUrl\":\"\",\"isRequired\":false,\"checkSuite\":{\"app\":{\"name\":\"GitHub Actions\"},\"workflowRun\":{\"databaseId\":55,\"workflow\":{\"name\":\"Triage\"}}}}]}}}}]}}}}}"
+    let q_checks = patch.Query.PullChecks { repo: repo(), number: 42 }
+    let replayed_checks = patch.replay_query(q_checks, [.Ok { bytes: std.bytes.of_str(checks_payload) }])
+    assert replayed_checks is .Some(.Checks { checks })
+        && checks.len() == 2
+        && checks[0].name == "Vercel Security Review" && checks[0].required && checks[0].group == "Vercel"
+        && checks[1].name == "label" && !checks[1].required && checks[1].run == 55 && checks[1].job == 102
+
+    let base_ref = "{\"branchProtectionRule\":{\"requiresStatusChecks\":true,\"requiredStatusCheckContexts\":[\"fixture/validate\"]},\"refUpdateRule\":null,\"rules\":{\"nodes\":[]}}"
+    let q_thread = patch.Query.Thread { repo: repo(), number: 26 }
+    let replayed_thread = patch.replay_query(q_thread, [.Ok { bytes: std.bytes.of_str(pr_json("BLOCKED", base_ref)) }])
+    assert replayed_thread is .Some(.Thread { thread })
+        && thread.pull is .Some(p)
+        && p.merge_state == "BLOCKED"
+        && p.required_checks == ["fixture/validate"]
+}
