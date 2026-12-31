@@ -5,6 +5,8 @@ import { host, real, version } from "../site"
 
 const unixCmd = `curl -fsSL https://${host}/install.sh | sh`
 const winCmd = `irm https://${host}/install.ps1 | iex`
+// The slider for trying out the stitching is on previews and in `npm run dev`, never on the real site
+const tuning = !real || import.meta.env.DEV
 ---
 
 <!doctype html>
@@ -49,8 +51,19 @@ const winCmd = `irm https://${host}/install.ps1 | iex`
     <p>Times are for going back to a page you already opened: median of 30 clicks on 5 pull requests, signed out of github.com, December 2026.</p>
   </footer>
 </div>
+{tuning && (
+  <aside id="density" aria-label="Stitch density">
+    <button class="head" aria-expanded="true" aria-controls="density-body"><span>Stitch density</span><b data-value>50%</b><i data-name>Default</i><svg viewBox="0 0 12 12" aria-hidden="true"><path d="m2 4 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <div id="density-body">
+      <input type="range" min="0" max="100" step="1" value="50" autocomplete="off" aria-label="Stitch density">
+      <div class="marks"><button data-to="0">0%</button><button data-to="50">50% Default</button><button data-to="100">100%</button></div>
+      <div class="end"><code data-look></code><button data-to="50">Reset</button></div>
+    </div>
+  </aside>
+)}
 <script>
 import "../scripts/install.js"
+import "../scripts/density.js"
 import { $, sew, wide } from "../scripts/cloth.js"
 
 sew({

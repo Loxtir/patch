@@ -21,4 +21,7 @@ npm run build  # into dist/
 `<alias>-patch.smr.gg` until its PR is merged or the branch is deleted. [branch.mjs](scripts/branch.mjs) works out the
 alias, stage and channel. Preview pages ask search engines not to index them.
 
+Previews and `npm run dev` also have a "Stitch density" slider in the corner, for trying out how the letters are sewn.
+`?density=75` opens the page with a setting; 50 is what the real site shows.
+
 The workflow needs `CLOUDFLARE_DEFAULT_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` as repository secrets.
