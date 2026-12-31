@@ -158,6 +158,8 @@ pub fn App.new_writing(mut a: App, move body: Pad = Pad {}) -> Writing {
 pub fn App.paste(mut a: App, target: PadTarget, seq: u64, move text: str) -> bool {
     if text.is_empty() || seq == 0 || a.writing(target).seq != seq { return false }
     a.write(target, .Insert { text })
+    // The text may have been turned over since.
+    if a.writing(target).preview { a.preview(target, true) }
     true
 }
 
@@ -188,33 +190,52 @@ priv fn App.swap_writing(mut a: App, target: PadTarget, move w: Writing) -> Writ
     }
 }
 
-/// Turns a text over. GitHub draws it, so only when it changed since the last time.
+/// Turns a text over. It is drawn here at once. GitHub draws it again only when something in it needs
+/// that, as a mention does, and only once.
 pub fn App.preview(mut a: App, target: PadTarget, on: bool) {
     if target == .Edit && a.edit.id.is_empty() { return }
     if on { a.let_go(target) }
     let repo = if target == .NewIssue { a.draft.repo.clone() } else { a.compose.repo.clone() }
     let w = a.swap_writing(target, Writing {})
     w.preview = on
-    if !on { a.focus = .Pad { target } } else if repo is .Some(r) {
-        let is_done = w.drawn is .Ready { .. } | .Loading && w.drawn_of == w.body.text
-        if !w.body.text.trim().is_empty() && !is_done {
-            w.drawn = .Loading
-            w.drawn_of = w.body.text.clone()
+    if !on {
+        a.focus = .Pad { target }
+    } else if w.body.text.trim().is_empty() {
+        w.put_drawn(.None)
+        let _ = a.laid.remove(target.paper())
+    } else if repo is .Some(r) {
+        if !w.is_drawn() {
+            w.put_drawn(.Ready { doc: patch.render_markdown_local(r, w.body.text) })
             let _ = a.laid.remove(target.paper())
-            w.draw_id = a.run(.Draw { target, repo: r.clone(), text: w.body.text.clone() })
+        }
+        if !w.drawn_refined && w.draw_id == 0 {
+            if patch.needs_github_markdown(w.body.text) { w.draw_id = a.run(.Draw { target, repo: r.clone(), text: w.body.text.clone() }) } else { w.drawn_refined = true }
         }
     }
     let _ = a.swap_writing(target, move w)
 }
 
-/// Shows what GitHub drew, unless it is of an older text.
+/// Whether what is drawn is of the text as it is now.
+priv fn Writing.is_drawn(w: Writing) -> bool { w.drawn is .Ready { .. } && w.drawn_of == w.body.text }
+
+/// Takes a first drawing of the text, or none. Whatever GitHub is still drawing is of an older one.
+priv fn Writing.put_drawn(mut w: Writing, move drawn: Drawn) {
+    w.drawn_of = if drawn is .None { "" } else { w.body.text.clone() }
+    w.drawn = move drawn
+    w.drawn_refined = false
+    w.draw_id = 0
+}
+
+/// Shows what GitHub drew, unless it is of an older text. When GitHub couldn't, what was drawn here
+/// stays, and the next look at it asks again.
 pub fn App.show_drawn(mut a: App, target: PadTarget, id: u64, move result: Result<patch.Doc, patch.ApiError>) {
     let w = a.swap_writing(target, Writing {})
     if id == w.draw_id {
-        let _ = a.laid.remove(target.paper())
-        w.drawn = match move result {
-            .Ok(doc) => .Ready { doc }
-            .Err(e) => .Failed { why: e.message() }
+        w.draw_id = 0
+        if w.is_drawn() && move result is .Ok(doc) {
+            w.drawn = .Ready { doc }
+            w.drawn_refined = true
+            let _ = a.laid.remove(target.paper())
         }
     }
     let _ = a.swap_writing(target, move w)

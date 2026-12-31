@@ -15,12 +15,7 @@ pub fn write_box(a: App, l: Look, target: PadTarget, mut v: ui.View<Do>) needs {
         let g = a.sheet(target)
         if !w.preview { pad(target, w.body, g, l, target.label(), target.label(), if target == .NewIssue { "Add your description…" } else { "Add a comment…" }, mut v); return }
         v.col("drawn", ui.Box { min_h: g.min_h, pad: ui.Insets.all(16.0) }) { mut v =>
-            if w.body.text.trim().is_empty() { say(mut v, "Nothing to preview", regular(14.0), l.muted); return }
-            match w.drawn {
-                .Ready { doc } => if doc.is_empty() { say(mut v, "Nothing to preview", regular(14.0), l.muted) } else { paper(a, l, mut v, target.paper()) }
-                .Failed { why } => banner(mut v, l, "Couldn't load the preview", why)
-                _ => bones(mut v, l, "bones", if target == .NewIssue { 4 } else { 3 })
-            }
+            if w.drawn is .Ready { doc } && !doc.is_empty() { paper(a, l, mut v, target.paper()) } else { say(mut v, "Nothing to preview", regular(14.0), l.muted) }
         }
     }
 }
