@@ -448,7 +448,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             }
             if a.prepare(mut ruler, w) { changed = true }
         }
-        for c in move std.mem.take(mut a.chores) {
+        for c in move a.take_chores(changed) {
             match move c {
                 .Copy { text } => { let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.clipboard_write(text) } }
                 .Paste { target, seq } => {

@@ -11,15 +11,32 @@ pub fn App.is_home(a: App) -> bool { a.page is .Home { search } && search.is_emp
 pub fn App.home_id(a: App) -> ui.Id { ui.key("root").child("page${a.visit}").child("in").child("home") }
 
 /// Lists what matches the words that are typed. This is kept, as drawing comes by far more often.
+///
+/// The repository that the arrow keys went to stays chosen, wherever a new list has it: Enter opens what
+/// is highlighted, also when others came in before it meanwhile.
 pub fn App.list_repos(mut a: App) {
-    // The list may be a longer one by now, with the same repository further down.
-    let was: Option<patch.RepoId> = if a.repo_at is .Some(i) && i < a.repos.len() { .Some(a.repos[i].id.clone()) } else { .None }
+    let prev_at = a.repo_at
+    let was: Option<patch.RepoId> = if prev_at is .Some(i) && i < a.repos.len() { .Some(a.repos[i].id.clone()) } else { .None }
     a.repo_at = .None
     let found: Vec<patch.RepoCard> = if a.is_home() && a.store.my_repos() is .Some(all) { patch.fuzzy_filter_repos(all, a.search_words) } else { [] }
     a.repos_found = found.len()
-    found.truncate(HOME_ROWS)
-    if was is .Some(id) { for i in 0..found.len() { if found[i].id == id { a.repo_at = .Some(i) } } }
+    let at: Option<u64> = .None
+    if was is .Some(id) { for i in 0..found.len() { if found[i].id == id { at = .Some(i); break } } }
+    if at is .Some(i) && i >= HOME_ROWS {
+        // Too far down to be drawn by itself, so it comes after those that are.
+        let chosen = found[i].clone()
+        found.truncate(HOME_ROWS)
+        found.push(move chosen)
+        at = .Some(HOME_ROWS)
+    } else { found.truncate(HOME_ROWS) }
     a.repos = move found
+    a.repo_at = at
+    if at is .Some(_) && at != prev_at { a.show_chosen() }
+}
+
+/// Scrolls to where the arrow keys are.
+priv fn App.show_chosen(mut a: App) {
+    a.chores.push(if a.repo_at is .Some(i) && i > 0 { .Reveal { id: a.home_id().child("list").index(i) } } else { .Top { offset: 0.0 } })
 }
 
 /// After something was typed in the search field.
@@ -38,7 +55,7 @@ pub fn App.move_repo(mut a: App, down: bool) {
         .None => if down { .Some(0) } else { .None }
         .Some(i) => if down { .Some(std.num.min(i + 1, a.repos.len() - 1)) } else if i > 0 { .Some(i - 1) } else { .None }
     }
-    a.chores.push(if a.repo_at is .Some(i) && i > 0 { .Reveal { id: a.home_id().child("list").index(i) } } else { .Top { offset: 0.0 } })
+    a.show_chosen()
 }
 
 /// Opens the start page with nothing typed, or cleans it up when it is open already.
@@ -64,6 +81,17 @@ pub fn App.listed(a: App, search: str) -> Option<view Vec<patch.RepoCard>> {
 /// The room beside one of your repositories, which shows where the arrow keys are.
 priv const ROW_X: f32 = 12.0
 
+/// What to know about the list while something is typed: that it may lack some of your repositories.
+/// An earlier answer that couldn't be refreshed is still listed, and says so too.
+priv fn App.list_note(a: App) -> str {
+    if a.search_words.trim().is_empty() { return "" }
+    let narrow = a.is_narrow()
+    if a.store.refresh_error(.AllMyRepos) is .Some(_) { return if narrow { "Incomplete" } else { "Couldn't load all repositories" } }
+    if !a.store.has_all_my_repos() { return if narrow { "Loading…" } else { "Loading all repositories…" } }
+    if a.store.all_my_repos_cut() && a.store.look(.AllMyRepos) is .Some(.AllRepos { repos, .. }) { return if narrow { "Incomplete" } else { "Showing first ${patch.commas(repos.len())} repositories" } }
+    ""
+}
+
 /// How wide what a repository is about can be.
 pub fn App.about_w(a: App, search: str) -> f32 { std.num.min(a.full(), 900.0) - (if search.is_empty() { ROW_X * 2.0 } else { 0.0 }) }
 
@@ -74,10 +102,8 @@ pub fn home(a: App, l: Look, search: str, mut v: ui.View<Do>) needs { Pictures, 
             say(mut v, if mine { "Your repositories" } else { "Repositories" }, bold(24.0), l.fg)
             v.space()
             // Beside the title, so that the list stays where it is when this goes.
-            if mine && !a.search_words.trim().is_empty() && !a.store.has_all_my_repos() {
-                let failed = a.store.error(.AllMyRepos) is .Some(_)
-                line(mut v, "rest", if failed { if a.is_narrow() { "Incomplete" } else { "Couldn't load all repositories" } } else if a.is_narrow() { "Loading…" } else { "Loading all repositories…" }, regular(12.0), l.muted, .Hug)
-            }
+            let note = if mine { a.list_note() } else { "" }
+            if !note.is_empty() { line(mut v, "rest", note, regular(12.0), l.muted, .Hug) }
         }
         v.row("find", ui.Box { gap: 8.0 }) { mut v =>
             search_field(mut v, l, "q", if mine { "Find a repository, or press Enter to search GitHub" } else { "Search GitHub, or type owner/name" }, a.search_words, 0.0, .Search, mine)

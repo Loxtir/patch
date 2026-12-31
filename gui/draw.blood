@@ -98,7 +98,7 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
         round_button(mut v, l, "Back", .ArrowLeft, a.back.len() > 0, .Plain { act: .Back, prefetch: back_prefetch })
         round_button(mut v, l, "Forward", .ArrowRight, a.forward.len() > 0, .Plain { act: .Forward, prefetch: forward_prefetch })
         logo(mut v, l, "home", 28.0)
-        on_link(mut v, .Page { page: .Home { search: "" } })
+        on_link(mut v, .Both { act: .GoHome, url: "https://github.com" })
         v.describe_click_label("Home")
         v.spacer("s1", .Fixed(4.0), .Hug)
         if a.page.repo() is .Some(repo) {

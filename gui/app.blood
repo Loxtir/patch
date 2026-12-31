@@ -326,11 +326,29 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.scroll = 0.0
     a.scrolled = 0.0
     a.long_top = 0.0
+    // What was typed was to find something among the other account's repositories.
+    a.search_words = words_of(a.page)
+    a.repo_at = .None
     if a.page is .NewIssue { repo } { let repo = repo.clone(); a.new_draft(repo) }
     a.start_thread()
     // The search field on the start page is a new one, too.
     a.focus = if a.is_home() && a.go_words.is_empty() { .HomeSearch } else { .None }
     a.ask()
+}
+
+/// What the main loop is to do now. While the window is `stale`, as it hasn't been drawn since something
+/// changed, nobody knows yet where things are, so scrolling to one of them waits for the next time.
+pub fn App.take_chores(mut a: App, stale: bool) -> Vec<Chore> {
+    let all = std.mem.take(mut a.chores)
+    if !stale { return all }
+    let out: Vec<Chore> = []
+    for c in move all {
+        if c is .Reveal { .. } { a.chores.push(move c); continue }
+        // This comes after those that wait, so it is the one that counts.
+        if c is .Top { .. } { a.chores.clear() }
+        out.push(move c)
+    }
+    out
 }
 
 /// Changes the theme without remembering it.
@@ -703,6 +721,8 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
     }
     let was = a.window_focused
     a.window_focused = focused
+    // Whatever is pressed after coming back isn't meant as a shortcut.
+    if !focused && a.recording { a.record(false) }
     if focused {
         if !a.has_focused {
             a.has_focused = true

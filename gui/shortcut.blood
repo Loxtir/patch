@@ -91,8 +91,8 @@ pub fn Shortcut.problem(s: Shortcut, macos: bool) -> str {
 /// Whether the system, the window or whatever is written in has these keys already. ⌘K is for later.
 priv fn Shortcut.is_taken(s: Shortcut, macos: bool) -> bool {
     let .Keys { key, mods } = s else { return false }
-    // The Windows key is the system's.
-    if !macos && mods.ctrl { return true }
+    // The Windows key is the system's, and Alt+F4 closes the window, whatever else is held.
+    if !macos && (mods.ctrl || mods.opt && key == ui.KeyIn.F { n: 4 }) { return true }
     if ui.edit_key_on(key, mods, macos) != .Pass { return true }
     for k in zoom_keys(macos) { if k.0 == key && k.1 == mods { return true } }
     let .Char { ch } = key else { return false }
@@ -106,10 +106,14 @@ priv fn Shortcut.is_taken(s: Shortcut, macos: bool) -> bool {
 /// Listens for a shortcut, whatever has the keyboard.
 pub fn on_shortcut(mut v: ui.View<Do>, s: Shortcut, move act: Do) {
     let .Keys { key, mods } = s else { return }
-    // As in `Shortcut.of`.
-    if key is .Char { ch } && mods.shift && ch >= 'a' && ch <= 'z' { v.key(.Char { ch: ch - 32 }, mods, act.clone()) }
+    // As in `Shortcut.of`. Caps Lock does the same as Shift.
+    if key is .Char { ch } && ch >= 'a' && ch <= 'z' { v.key(.Char { ch: ch - 32 }, mods, act.clone()) }
     v.key(key, mods, move act)
 }
+
+/// Whether text that comes with `mods` held is these keys: Linux says a letter with Alt that way. AltGr
+/// isn't Alt, so whatever is typed with it stays text.
+pub fn Shortcut.is_text(s: Shortcut, text: str, mods: ui.Mods) -> bool { text.len() == 1 && Shortcut.of(.Char { ch: text.byte(0).to_u32() }, mods) == s }
 
 /// What a key does while the next shortcut is waited for. Tab goes on to the next control, which ends that.
 pub fn record_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Do> {
