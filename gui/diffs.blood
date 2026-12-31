@@ -291,8 +291,7 @@ pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) 
 pub fn who_said(l: Look, c: patch.Comment, mut v: ui.View<Do>) needs { Pictures, Targets } {
     avatar(mut v, l, "p", c.by, 24.0)
     link(mut v, "n", c.by.login, bold(14.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${c.by.login}" })
-    say(mut v, patch.when(c.at, l.now), regular(14.0), l.muted)
-    v.space()
+    line(mut v, "at", patch.when(c.at, l.now), regular(14.0), l.muted, .Fill)
     if !c.role.is_empty() { outline_pill(mut v, "role", c.role, l.muted, l.border) }
 }
 

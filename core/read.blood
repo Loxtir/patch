@@ -138,12 +138,25 @@ priv fn read_release(v: std.json.Value) -> Release {
     }
 }
 
-priv fn read_ticket_state(v: std.json.Value) -> TicketState {
+priv fn try_read_ticket_state(v: std.json.Value) -> Option<TicketState> {
     match text(v, "state") {
-        "MERGED" => .Merged
-        "CLOSED" => if text(v, "stateReason") == "NOT_PLANNED" || text(v, "stateReason") == "DUPLICATE" { .NotPlanned } else { .Closed }
-        _ => if flag(v, "isDraft") { .Draft } else { .Open }
+        "MERGED" => .Some(.Merged)
+        "CLOSED" => .Some(if text(v, "stateReason") == "NOT_PLANNED" || text(v, "stateReason") == "DUPLICATE" { .NotPlanned } else { .Closed })
+        "OPEN" => .Some(if flag(v, "isDraft") { .Draft } else { .Open })
+        _ => .None
     }
+}
+
+priv fn read_ticket_state(v: std.json.Value) -> TicketState {
+    try_read_ticket_state(v) ?? if flag(v, "isDraft") { .Draft } else { .Open }
+}
+
+priv fn read_thread_state_update(v: std.json.Value) -> Option<ThreadStateUpdate> {
+    if !v.is_object() { return .None }
+    let .Some(state) = try_read_ticket_state(v) else { return .None }
+    let can_close: Option<bool> = if at(v, "viewerCanClose") is .Some(x) { x.as_bool() } else { .None }
+    let can_reopen: Option<bool> = if at(v, "viewerCanReopen") is .Some(x) { x.as_bool() } else { .None }
+    .Some(ThreadStateUpdate { state, can_close, can_reopen })
 }
 
 priv fn read_ticket(v: std.json.Value) -> Ticket {
@@ -170,29 +183,46 @@ priv fn role_of(association: str) -> str {
     }
 }
 
-priv fn read_reactions(v: std.json.Value) -> Vec<Reaction> {
-    let all = each(v, "reactionGroups") { g => Reaction { emoji: emoji_of(text(g, "content")), count: count(g, "reactors.totalCount") } }
-    [Reaction { emoji: r.emoji.clone(), count: r.count } for r in all if r.count > 0]
+priv fn try_read_reactions(v: std.json.Value) -> Option<Vec<Reaction>> {
+    let .Some(groups) = at(v, "reactionGroups") else { return .None }
+    if !groups.is_array() { return .None }
+    .Some(read_reactions(v))
 }
 
-priv fn emoji_of(content: str) -> str {
-    match content {
-        "THUMBS_UP" => "👍"
-        "THUMBS_DOWN" => "👎"
-        "LAUGH" => "😄"
-        "HOORAY" => "🎉"
-        "CONFUSED" => "😕"
-        "HEART" => "❤️"
-        "ROCKET" => "🚀"
-        "EYES" => "👀"
-        _ => "•"
+priv fn read_reactions(v: std.json.Value) -> Vec<Reaction> {
+    let out: Vec<Reaction> = []
+    let all = each(v, "reactionGroups") { g =>
+        let kind = ReactionKind.parse(text(g, "content"))
+        let emoji = match kind {
+            .Some(k) => k.emoji()
+            .None => "•"
+        }
+        Reaction {
+            emoji,
+            count: count(g, "reactors.totalCount"),
+            kind,
+            viewer_reacted: flag(g, "viewerHasReacted"),
+        }
     }
+    for r in move all {
+        if r.count > 0 { out.push(move r) }
+    }
+    out
 }
 
 priv fn read_comment(v: std.json.Value) -> Comment {
     Comment {
-        by: read_actor(v, "author"), role: role_of(text(v, "authorAssociation")), at: epoch(either(text(v, "submittedAt"), text(v, "createdAt"))),
-        body: Doc.from_html(text(v, "bodyHTML")), reactions: read_reactions(v),
+        by: read_actor(v, "author"),
+        role: role_of(text(v, "authorAssociation")),
+        at: epoch(either(text(v, "submittedAt"), text(v, "createdAt"))),
+        body: Doc.from_html(text(v, "bodyHTML")),
+        reactions: read_reactions(v),
+        id: text(v, "id"),
+        raw: text(v, "body"),
+        can_edit: flag(v, "viewerCanUpdate"),
+        can_delete: flag(v, "viewerCanDelete"),
+        can_react: flag(v, "viewerCanReact"),
+        is_mine: flag(v, "viewerDidAuthor"),
     }
 }
 
@@ -217,6 +247,10 @@ priv fn read_thread(v: std.json.Value) -> Thread {
         linked: each(v, "linked.nodes") { l => Linked { number: count(l, "number"), title: text(l, "title"), state: read_ticket_state(l), is_pull: !is_pull, repo: text(l, "repository.nameWithOwner") } },
         pull: if is_pull { Option.Some(read_pull(v)) } else { .None },
         events: read_events(v), more: next_events(v),
+        id: text(v, "id"),
+        locked: flag(v, "locked"),
+        can_close: flag(v, "viewerCanClose"),
+        can_reopen: flag(v, "viewerCanReopen"),
     }
 }
 

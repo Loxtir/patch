@@ -13,7 +13,8 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.key(.Right, ui.Mods { opt: true }, .Forward)
     v.key(.Escape, ui.Mods {}, .Shut)
     zoom_shortcuts(std.os.macos(), mut v)
-    if a.page is .NewIssue { .. } { v.key(.Enter, ui.Mods { cmd: true }, .Create) }
+    if a.page is .NewIssue { repo } && a.is_form_drawn(repo) { v.key(.Enter, ui.Mods { cmd: true }, .Create) }
+    if a.page is .Thread { .. } && a.focused_pad() is .Some(target) { v.key(.Enter, ui.Mods { cmd: true }, if target == .Edit { .SaveEdit } else { .Comment }) }
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         if a.is_floating() { backdrop(mut v) }
         top_bar(a, l, std.os.macos(), mut v)

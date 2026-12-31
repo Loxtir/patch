@@ -633,14 +633,14 @@ test "a limit that writing an issue runs into stops prefetching" {
     for why in [patch.ApiError.RateLimited, .SignedOut, .NoCli] {
         let a = patch_gui.App.new_at(.NewIssue { repo: repo(1) }, true, NOW, 1_000)
         // Nobody waits for either answer any more.
-        a.report(patch_gui.Report { id: 77, outcome: .Drawn { result: .Err(why.clone()) } })
+        a.report(patch_gui.Report { id: 77, outcome: .Drawn { target: .NewIssue, result: .Err(why.clone()) } })
         assert a.store.is_prefetch_paused(1_000) && !a.store.is_prefetch_paused(1_000 + patch.PREFETCH_BACKOFF_MS)
         let a = patch_gui.App.new_at(.NewIssue { repo: repo(1) }, true, NOW, 1_000)
         a.report(patch_gui.Report { id: 77, outcome: .Created { repo: repo(1), result: .Err(why.clone()) } })
         assert a.store.is_prefetch_paused(1_000)
     }
     let a = patch_gui.App.new_at(.NewIssue { repo: repo(1) }, true, NOW, 1_000)
-    a.report(patch_gui.Report { id: 77, outcome: .Drawn { result: .Err(.Offline) } })
+    a.report(patch_gui.Report { id: 77, outcome: .Drawn { target: .NewIssue, result: .Err(.Offline) } })
     assert !a.store.is_prefetch_paused(1_000)
 }
 

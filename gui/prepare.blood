@@ -4,7 +4,8 @@ namespace patch_gui
 
 /// Lays out what is missing. True when there was something to do.
 pub fn App.prepare(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.WindowHost } {
-    a.adv = r.mono(w)
+    let adv = r.mono(w)
+    if adv != a.adv { a.adv = adv; a.settle_pads() }
     let made = false
     match a.page.clone() {
         .Home { .. } | .Commits { .. } | .Tickets { .. } | .Actions { .. } => {}
@@ -48,10 +49,8 @@ pub fn App.prepare(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.Wi
             }
         }
         .NewIssue { .. } => {
-            if a.draft.preview && a.draft.drawn is .Ready { doc } {
-                let laid = a.fresh("preview", doc, a.main_w() - 34.0, 14.0, mut r, w)
-                made = a.keep("preview", move laid)
-            }
+            let laid = a.fresh_preview(.NewIssue, mut r, w)
+            made = a.keep(PadTarget.NewIssue.paper(), move laid)
         }
         .Thread { repo, number, tab } => made = a.prepare_thread(repo, number, tab, mut r, w)
         .Run { repo, job, .. } => {
@@ -83,6 +82,14 @@ priv fn App.stale(a: App, key: str, cols: u64) -> bool {
 priv fn App.fresh(a: App, key: str, d: patch.Doc, width: f32, size: f32, mut r: Ruler, w: ui.Window) -> Option<Laid> needs { ui.WindowHost } {
     if a.laid.get_view(key) is .Some(old) && old.w == width { return .None }
     .Some(lay(d, width, size, mut r, w, Facts { open: a.open, pictures: a.pictures, key: key.clone() }))
+}
+
+/// Lays out what is written in a pad, where that is shown.
+priv fn App.fresh_preview(a: App, target: PadTarget, mut r: Ruler, w: ui.Window) -> Option<Laid> needs { ui.WindowHost } {
+    let text = a.writing(target)
+    if !text.preview { return .None }
+    // The box has 16 points inside its edges.
+    if text.drawn is .Ready { doc } { a.fresh(target.paper(), doc, a.sheet(target).w - 32.0, 14.0, mut r, w) } else { .None }
 }
 
 priv fn App.keep(mut a: App, key: str, move laid: Option<Laid>) -> bool {
@@ -171,6 +178,7 @@ priv fn App.prepare_thread(mut a: App, repo: patch.RepoId, number: u64, tab: pat
                 .Commit { .. } => {}
             }
         }
+        for target in [PadTarget.Reply, .Edit] { if a.fresh_preview(target, mut r, w) is .Some(x) { docs.push((target.paper(), x)) } }
     }
     if tab == .Talk || tab == .Files {
         if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
@@ -222,6 +230,8 @@ pub fn App.file_w(a: App) -> f32 { if a.is_wide() { a.w - TREE - 48.0 - 16.0 } e
 pub const TREE: f32 = 300.0
 /// The text in a comment's box, on a timeline beside the sidebar.
 pub fn App.comment_w(a: App) -> f32 { a.main_w() - 56.0 - 34.0 }
+/// The comment at the end of a thread, beside the picture of who writes it.
+pub fn App.reply_w(a: App) -> f32 { a.main_w() - 56.0 }
 pub fn App.note_w(a: App) -> f32 { a.main_w() - 56.0 - 52.0 }
 pub fn App.release_w(a: App) -> f32 { if a.is_wide() { a.full() - 200.0 } else { a.full() } }
 pub fn App.diff_w(a: App) -> f32 {

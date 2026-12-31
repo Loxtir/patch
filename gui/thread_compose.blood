@@ -1,0 +1,267 @@
+/// What a person writes and presses in a thread: the comment at its end, a comment's menu and its
+/// editor, and the reactions. What these do is in `thread_talk.blood`.
+namespace patch_gui
+
+/// A pad under GitHub's two tabs: to write, and to see how it will look.
+pub fn write_box(a: App, l: Look, target: PadTarget, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let w = a.writing(target)
+    let st = v.style(ui.Style { border: .Some(if w.body.focused && !w.preview { l.accent } else { l.border }), border_w: 1.0, radius: 6.0, clip_children: true })
+    v.col("write", ui.Box { style: st }) { mut v =>
+        v.row("tabs", ui.Box { h: .Fixed(40.0), align: .End, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+            side_of(mut v, l, "Write", !w.preview, .Preview { target, on: false })
+            side_of(mut v, l, "Preview", w.preview, .Preview { target, on: true })
+        }
+        rule(mut v, "r", l.border)
+        let g = a.sheet(target)
+        if !w.preview { pad(target, w.body, g, l, target.label(), target.label(), if target == .NewIssue { "Add your description…" } else { "Add a comment…" }, mut v); return }
+        v.col("drawn", ui.Box { min_h: g.min_h, pad: ui.Insets.all(16.0) }) { mut v =>
+            if w.body.text.trim().is_empty() { say(mut v, "Nothing to preview", regular(14.0), l.muted); return }
+            match w.drawn {
+                .Ready { doc } => if doc.is_empty() { say(mut v, "Nothing to preview", regular(14.0), l.muted) } else { paper(a, l, mut v, target.paper()) }
+                .Failed { why } => banner(mut v, l, "Couldn't load the preview", why)
+                _ => bones(mut v, l, "bones", if target == .NewIssue { 4 } else { 3 })
+            }
+        }
+    }
+}
+
+/// One side of a text. The one that is shown opens into the box below it.
+priv fn side_of(mut v: ui.View<Do>, l: Look, name: str, on: bool, move act: Do) needs { Pictures, Targets } {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { l.canvas } else { ui.Color.clear() }), hover_bg: .Some(if on { l.canvas } else { l.hover }), border: .Some(if on { l.border } else { ui.Color.clear() }), border_w: 1.0,
+        radii: .Some(ui.CornerRadii.new(6.0, 6.0, 0.0, 0.0)), pad: ui.Insets.xy(16.0, 0.0),
+    })
+    v.row(name, ui.Box { w: .Hug, h: .Fixed(33.0), align: .Center, style: st }) { mut v => say(mut v, name, regular(14.0), if on { l.fg } else { l.muted }) }
+    on_act(mut v, move act)
+}
+
+/// The comment at the end of a thread, or why nobody can write one.
+pub fn compose_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let state = a.compose_state(repo, t.number)
+    if state == .Hidden { return }
+    thread_line(mut v, l, "compose-line", 16.0)
+    if state != .Open {
+        let st = v.style(ui.Style { bg: .Some(l.subtle), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
+        v.row("closed", ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.all(16.0), style: st }) { mut v =>
+            v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(21.0), align: .Center }) { mut v => icon(mut v, .Lock, 16.0, l.muted) }
+            prose(mut v, "why", if state == .Archived { "This repository is archived and read-only." } else { "This conversation is locked." }, regular(14.0), l.muted)
+        }
+        return
+    }
+    let .Some(.Me { me }) = a.store.look(.Me) else { return }
+    let c = a.compose
+    v.row("compose", ui.Box { gap: 16.0, align: .Start }) { mut v =>
+        avatar(mut v, l, "me", me, 40.0)
+        v.col("box", ui.Box { w: .Fixed(a.reply_w()), gap: 8.0 }) { mut v =>
+            write_box(a, l, .Reply, mut v)
+            if !c.error.is_empty() { banner(mut v, l, c.error, c.why) }
+            let label = if c.sending == .Comment { "Commenting…" } else { "Comment" }
+            let is_tight = a.reply_w() < 440.0
+            v.col("end", ui.Box {}) { mut v =>
+                // It has no height, so what floats from it goes up, and nothing moves.
+                v.row("above", ui.Box { h: .Fixed(0.0), align: .End, justify: .End, pad: ui.Insets { left: 0.0, right: if is_tight { 0.0 } else { button_w(mut v, .None, label, .None, .Primary) + 8.0 }, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                    if a.menu == .CloseReason && a.menu_visible() { reason_menu(a, l, mut v) }
+                }
+                if is_tight { v.col("acts", ui.Box { gap: 8.0, align: .End }) { mut v => compose_acts(a, l, repo, t, label, mut v) } }
+                else { v.row("acts", ui.Box { gap: 8.0, justify: .End }) { mut v => compose_acts(a, l, repo, t, label, mut v) } }
+            }
+        }
+    }
+}
+
+priv fn compose_acts(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, label: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let c = a.compose
+    turn_button(a, l, turn_of(t), a.turning(repo, t.number), mut v)
+    if c.is_ready() { button(mut v, l, "Comment", .None, label, .None, .Primary, .Plain { act: .Comment }) } else { button_face(mut v, l, "Comment", .None, label, .None, .Primary, false) }
+}
+
+/// Closes or reopens the thread. An issue closes as one of two things, which the arrow chooses.
+/// `out` is what is on its way to be done with it.
+priv fn turn_button(a: App, l: Look, turn: Turn, out: Turn, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let c = a.compose
+    let not_planned = c.reason == .NotPlanned
+    let (sign, ink, name): (Icon, ui.Color, str) = match turn {
+        .None => return
+        .CloseIssue => if not_planned { (.Skip, l.muted, "Close as not planned") } else { (.IssueClosed, l.done, "Close issue") }
+        .ReopenIssue => (.IssueReopened, l.success, "Reopen issue")
+        .ClosePull => (.GitPullRequestClosed, l.danger, "Close pull request")
+        .ReopenPull => (.GitPullRequest, l.success, "Reopen pull request")
+    }
+    let closes = turn is .CloseIssue | .ClosePull
+    let label = if out != .None { if out is .CloseIssue | .ClosePull { "Closing…" } else { "Reopening…" } } else if c.text.body.text.trim().is_empty() { name } else if closes { "Close with comment" } else { "Reopen with comment" }
+    let on = c.sending == .None && out == .None
+    let edge = v.style(ui.Style { bg: .Some(l.button), border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true, opacity: if on { 1.0 } else { 0.5 } })
+    let half = v.style(ui.Style { bg: .Some(l.button), hover_bg: .Some(if on { l.button_hover } else { l.button }) })
+    v.row("turn", ui.Box { w: .Hug, h: .Fixed(32.0), style: edge }) { mut v =>
+        v.row("go", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: half }) { mut v =>
+            icon(mut v, sign, 16.0, ink)
+            line(mut v, "label", label, medium(14.0), l.fg, .Hug)
+        }
+        if on { on_act(mut v, .TurnThread) }
+        if turn != .CloseIssue { return }
+        v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fixed(30.0), style: v.style(ui.Style { bg: .Some(l.border) }) })
+        v.row("why", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: half }) { mut v => icon(mut v, .TriangleDown, 16.0, l.muted) }
+        if on {
+            on_act(mut v, .Pop { menu: .CloseReason })
+            v.describe_click_label("Choose how to close")
+        }
+    }
+}
+
+priv fn reason_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = menu_style(mut v, l)
+    // The row it hangs from has no height, and would leave none for a menu that asks for what it needs.
+    v.col("reasons", ui.Box { w: .Fixed(std.num.min(300.0, a.reply_w())), h: .Fixed(120.0), pad: ui.Insets.all(8.0), style: st }) { mut v =>
+        let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+        for x in [
+            (patch.CloseReason.Completed, "completed", Icon.IssueClosed, "Close as completed", "Done, closed, fixed, resolved"),
+            (patch.CloseReason.NotPlanned, "not-planned", Icon.Skip, "Close as not planned", "Won't fix, can't repro, duplicate, stale"),
+        ] {
+            let on = a.compose.reason == x.0
+            v.row(x.1, ui.Box { h: .Fixed(52.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item }) { mut v =>
+                v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if on { icon(mut v, .Check, 16.0, l.fg) } }
+                icon(mut v, x.2, 16.0, if x.0 == .Completed { l.done } else { l.muted })
+                v.col("t", ui.Box {}) { mut v =>
+                    line(mut v, "n", x.3, medium(14.0), l.fg, .Fill)
+                    line(mut v, "a", x.4, regular(12.0), l.muted, .Fill)
+                }
+            }
+            on_act(mut v, .PickReason { reason: x.0 })
+            v.describe_label(x.3)
+            v.describe_radio(on)
+        }
+    }
+}
+
+/// The dots in a comment's head, and the menu under them. A comment with nothing in its menu has none.
+pub fn comment_menu(a: App, l: Look, key: str, c: patch.Comment, target: patch.CommentTarget, quotes: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let (quote, edit, delete) = comment_actions(c, target, quotes)
+    if !quote && !edit && !delete { return }
+    if a.deleting.contains(c.id) { say(mut v, "Deleting…", regular(12.0), l.muted); return }
+    let mark = mark_of(c, key)
+    // A size of its own, so that the menu hangs from its right edge and moves nothing.
+    v.col("more", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .End }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+        v.row("open", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, .KebabHorizontal, 16.0, l.muted) }
+        on_act(mut v, .PopOn { menu: .Comment, mark: mark.clone() })
+        v.describe_click_label("Comment actions")
+        if a.menu != .Comment || a.menu_on != mark { return }
+        v.col("menu", ui.Box { w: .Fixed(180.0), pad: ui.Insets.all(8.0), style: menu_style(mut v, l) }) { mut v =>
+            if quote {
+                // The comment that is being sent stays as it is.
+                let on = a.compose.sending == .None
+                menu_item(mut v, l, "quote", "Quote reply", if on { l.fg } else { l.muted })
+                if on { on_act(mut v, .Quote { raw: c.raw.clone() }) }
+            }
+            if edit {
+                let on = a.edit.id == c.id || !a.is_changing(c.id)
+                menu_item(mut v, l, "edit", "Edit", if on { l.fg } else { l.muted })
+                if on { on_act(mut v, .EditComment { target, id: c.id.clone(), raw: c.raw.clone() }) }
+            }
+            if !delete { return }
+            if quote || edit { v.col("gap", ui.Box { pad: ui.Insets.xy(0.0, 4.0) }) { mut v => rule(mut v, "r", l.soft) } }
+            if !a.confirm {
+                let on = !a.is_changing(c.id)
+                menu_item(mut v, l, "delete", "Delete", if on { l.danger } else { l.muted })
+                if on { on_act(mut v, .AskDelete) }
+                return
+            }
+            // The question is where Delete was, so that a second click there does nothing.
+            v.row("ask", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => say(mut v, "Delete comment?", bold(14.0), l.fg) }
+            v.row("sure", ui.Box { gap: 8.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0, bottom: 4.0, specified: true } }) { mut v =>
+                button(mut v, l, "Delete", .None, "Delete", .None, .SmallDanger, .Plain { act: .DeleteComment { target, id: c.id.clone() } })
+                button(mut v, l, "Cancel", .None, "Cancel", .None, .Small, .Plain { act: .Dismiss })
+            }
+        }
+    }
+}
+
+priv fn menu_item(mut v: ui.View<Do>, l: Look, key: str, name: str, ink: ui.Color) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    v.row(key, ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v => line(mut v, "n", name, regular(14.0), ink, .Fill) }
+}
+
+/// What a comment says, or its editor, and the reactions to it. `key` is what it is laid out as.
+pub fn comment_body(a: App, l: Look, key: str, c: patch.Comment, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if !c.id.is_empty() && a.edit.id == c.id { edit_box(a, l, mut v) }
+    else if c.body.is_empty() { say(mut v, "No description provided.", regular(14.0), l.muted) }
+    else { paper(a, l, mut v, key) }
+    let list = a.shown_reactions(c)
+    if list.len() > 0 || can_react(c) { reactions(a, l, c, mark_of(c, key), list, mut v) }
+    if !c.id.is_empty() && a.trouble.id == c.id { banner(mut v, l, a.trouble.title, a.trouble.why) }
+}
+
+priv fn edit_box(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let e = a.edit
+    v.col("edit", ui.Box { w: .Fixed(a.comment_w()), gap: 8.0 }) { mut v =>
+        write_box(a, l, .Edit, mut v)
+        if !e.error.is_empty() { banner(mut v, l, "Couldn't update the comment", e.error) }
+        v.row("end", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            if e.sending { button_face(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, false) } else { button(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, .Plain { act: .CancelEdit }) }
+            let name = if e.sending { "Updating…" } else { "Update comment" }
+            if e.is_ready() { button(mut v, l, "Update", .None, name, .None, .Primary, .Plain { act: .SaveEdit }) } else { button_face(mut v, l, "Update", .None, name, .None, .Primary, false) }
+        }
+    }
+}
+
+/// The button to react with, and what others did, as many to a row as fit.
+priv fn reactions(a: App, l: Look, c: patch.Comment, mark: str, list: Vec<patch.Reaction>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let can = can_react(c)
+    let rows: Vec<Vec<u64>> = [[]]
+    let used: f32 = if can { 40.0 } else { 0.0 }
+    for i in 0..list.len() {
+        // The emoji, the count and the space around them.
+        let w = v.measure_text(patch.commas(list[i].count), regular(12.0)) + 50.0
+        if used + w > a.comment_w() { rows.push([]); used = 0.0 }
+        let last = rows.len() - 1
+        rows[last].push(i)
+        used += w
+    }
+    v.col("reactions", ui.Box { gap: 6.0 }) { mut v =>
+        for r in 0..rows.len() {
+            v.row("r$r", ui.Box { gap: 6.0 }) { mut v =>
+                if r == 0 && can { react_button(a, l, c, mark, list, mut v) }
+                for i in rows[r] {
+                    let x = list[i]
+                    let mine = x.viewer_reacted
+                    let st = v.style(ui.Style {
+                        bg: .Some(if mine { l.accent_tint } else { ui.Color.clear() }), hover_bg: if can { .Some(if mine { l.accent_tint } else { l.hover }) } else { .None },
+                        border: .Some(if mine { l.accent } else { l.border }), border_w: 1.0, radius: 13.0,
+                    })
+                    v.row(x.emoji, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+                        say(mut v, x.emoji, regular(14.0), l.fg)
+                        say(mut v, patch.commas(x.count), regular(12.0), if mine { l.accent } else { l.muted })
+                    }
+                    if can && x.kind is .Some(kind) {
+                        on_act(mut v, .React { id: c.id.clone(), kind })
+                        v.describe_click_label("${kind.label()}, ${patch.commas(x.count)}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Opens the emoji to react with, in a row under it.
+priv fn react_button(a: App, l: Look, c: patch.Comment, mark: str, list: Vec<patch.Reaction>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.col("add", ui.Box { w: .Fixed(34.0), h: .Fixed(26.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), border: .Some(l.border), border_w: 1.0, radius: 13.0 })
+        v.row("open", ui.Box { w: .Fixed(34.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, .Smiley, 16.0, l.muted) }
+        on_act(mut v, .PopOn { menu: .React, mark: mark.clone() })
+        v.describe_click_label("Add a reaction")
+        if a.menu != .React || a.menu_on != mark { return }
+        v.row("picker", ui.Box { w: .Fixed(266.0), pad: ui.Insets.all(4.0), style: menu_style(mut v, l) }) { mut v =>
+            for kind in patch.ReactionKind.all() {
+                let mine = false
+                for x in list { if x.kind == .Some(kind) && x.viewer_reacted { mine = true } }
+                let st = v.style(ui.Style {
+                    bg: .Some(if mine { l.accent_tint } else { ui.Color.clear() }), hover_bg: .Some(if mine { l.accent_tint } else { l.hover }),
+                    border: .Some(if mine { l.accent } else { ui.Color.clear() }), border_w: 1.0, radius: 8.0,
+                })
+                v.row(kind.api(), ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v => say(mut v, kind.emoji(), regular(16.0), l.fg) }
+                on_act(mut v, .React { id: c.id.clone(), kind })
+                v.describe_click_label(kind.label())
+            }
+        }
+    }
+}

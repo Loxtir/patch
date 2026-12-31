@@ -330,10 +330,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                     if !account.is_empty() && account != me.login {
                         let _ = disk.set_account(me.login)
                         account = me.login.clone()
-                        a.store.reset_for_account_switch(.Some(.Me { me: me.clone() }), a.now_ms)
-                        a.laid.clear()
-                        a.rows.clear()
-                        a.ask()
+                        a.recall(errands)
+                        a.reset_for_account_switch(.Some(.Me { me: me.clone() }))
                         changed = true
                         continue
                     }
@@ -345,10 +343,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                     if !account.is_empty() || disk.len() > 0 || a.store.has_any_cached() {
                         disk.clear_account()
                         account = ""
-                        a.store.reset_for_account_switch(.None, a.now_ms)
-                        a.laid.clear()
-                        a.rows.clear()
-                        a.ask()
+                        a.recall(errands)
+                        a.reset_for_account_switch(.None)
                         changed = true
                         continue
                     }
@@ -366,7 +362,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         if hydrate_disk(mut a, disk) { changed = true }
         sync_disk(mut a, mut disk)
         disk.flush()
-        for e in move std.mem.take(mut a.errands) { let _ = errands.try_send(move e) }
+        for e in move a.take_errands() { let _ = errands.try_send(move e) }
         let gen = a.store.account_gen
         for q in move a.store.take_jobs() { let _ = jobs.try_send((move q, gen)) }
         while move (wishes.try_recv()) is .Ok(url) {
@@ -395,10 +391,10 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         for c in move std.mem.take(mut a.chores) {
             match move c {
                 .Copy { text } => { let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.clipboard_write(text) } }
-                .Paste => {
+                .Paste { target, seq } => {
                     let text = ""
                     let _ = r.with_window(ui.app.MAIN) { mut w => text = w.clipboard_read() ?? "" }
-                    if !text.is_empty() { a.write(.Insert { text }); changed = true }
+                    if a.paste(target, seq, move text) { changed = true }
                 }
                 .Browse { url } => patch.browse(url)
                 .KeepTheme { mode } => {
@@ -416,6 +412,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                     if patch.relaunch(a.page.url()) { going = false } else { a.restart_failed = true; changed = true }
                 }
                 .Top { offset } => { scroll_to(mut r, a.visit, offset); changed = true }
+                .Reveal { id } => { reveal(mut r, a.visit, id); changed = true }
             }
         }
         if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to(mut r, a.visit, flags.down); flags.down = 0.0; changed = true }
@@ -461,6 +458,19 @@ priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, y: f32) {
     }
 }
 
+/// Scrolls to something on the page, unless all of it shows already.
+priv fn reveal(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, id: ui.Id) {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let to: Option<f32> = .None
+    if move (r.take_slot(ix)) is .Some(lw) {
+        if lw.session.scene.rect_of(pane(visit)) is .Some(port) && lw.session.scene.rect_of(id) is .Some(box) {
+            if box.y < port.y || box.y + box.h > port.y + port.h { to = .Some(std.num.max(lw.session.scene.eph.scroll_of(pane(visit)) + box.y - port.y - 24.0, 0.0)) }
+        }
+        r.restore_slot(ix, move lw)
+    }
+    if to is .Some(y) { scroll_to(mut r, visit, y) }
+}
+
 /// Lets the app choose what to load ahead of time from what the window shows.
 priv fn look_ahead(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, frame: Targets.Frame) {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
@@ -479,17 +489,18 @@ priv fn point(mut r: ui.app.Runner<ui.app.Main, Do>) needs { ui.WindowHost } {
     }
 }
 
-/// Where the description's caret is in the window, for an input method to put its choices beside.
+/// Where the caret of the pad that has the keyboard is in the window, for an input method to put its choices beside.
 /// The toolkit only says so for its own fields.
 priv fn caret_in(mut r: ui.app.Runner<ui.app.Main, Do>, a: App) -> Option<ui.Rect> {
-    if !a.draft.body.focused || !(a.page is .NewIssue { .. }) { return .None }
+    let .Some(target) = a.focused_pad() else { return .None }
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return .None }
     let at: Option<ui.Rect> = .None
     if move (r.take_slot(ix)) is .Some(lw) {
-        if lw.session.scene.rect_of(a.in_form("Description")) is .Some(box) {
-            let g = a.sheet()
-            let (row, col) = a.draft.body.caret_at(g)
-            at = .Some(ui.Rect { x: box.x + PAD_X + col.to_f32() * g.adv, y: box.y + a.draft.body.row_y(row), w: 1.5, h: PAD_LEAD })
+        if lw.session.scene.rect_of(a.pad_id(target)) is .Some(box) {
+            let g = a.sheet(target)
+            let body = a.writing(target).body
+            let (row, col) = body.caret_at(g)
+            at = .Some(ui.Rect { x: box.x + PAD_X + col.to_f32() * g.adv, y: box.y + body.row_y(row), w: 1.5, h: PAD_LEAD })
         }
         r.restore_slot(ix, move lw)
     }

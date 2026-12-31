@@ -14,7 +14,7 @@ struct Sample { sign: Option<patch_gui.Icon>, label: str, tail: Option<patch_gui
 
 fn samples() -> Vec<Sample> {
     let out: Vec<Sample> = []
-    for kind in [patch_gui.ButtonKind.Plain, .Primary, .Ghost, .Small, .SmallPrimary] {
+    for kind in [patch_gui.ButtonKind.Plain, .Primary, .Ghost, .Small, .SmallPrimary, .SmallDanger] {
         for label in ["", "Code", "New pull request", "🚀", "👨‍👩‍👧‍👦", "fix 🚀"] {
             out.push(Sample { sign: .Some(.Code), label: label.clone(), tail: .None, kind })
             if label.is_empty() { continue }

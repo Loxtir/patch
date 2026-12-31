@@ -107,6 +107,11 @@ priv fn post_gh(program: str, r: Request, body: str) -> Vec<u8> needs { std.sys.
         let low = std.text.ascii_lower_str(out.stderr)
         let pre = low.contains("dial tcp") || low.contains("no such host") || low.contains("error connecting")
         if !pre && (low.contains("timeout") || low.contains("timed out") || low.contains("deadline exceeded")) { fail unsure() }
+        // `gh api graphql` exits non-zero when GraphQL returns `"errors"`, while still printing
+        // the structured JSON response (including any partial `"data"`) on stdout.
+        if r is .Post { path, .. } && path == "graphql" && has_graphql_body(out.stdout) {
+            return std.bytes.of_str(out.stdout)
+        }
         fail read_error(out.stderr)
     }
     std.bytes.of_str(out.stdout)
@@ -161,6 +166,17 @@ pub fn gh_args(r: Request) -> Vec<str> {
 priv fn has_data(body: [u8]) -> bool {
     let text = std.text.from_utf8_lossy(body)
     text.starts_with("{\"data\":{") && !text.starts_with("{\"data\":{\"repository\":null")
+}
+
+/// Whether `stdout` trims to a GraphQL JSON response object containing `"errors"` or `"data"`.
+priv fn has_graphql_body(stdout: str) -> bool {
+    let trimmed = stdout.trim()
+    if !trimmed.starts_with("{") { return false }
+    let v = std.json.Value.parse(trimmed) catch { _ => return false }
+    if !v.is_object() { return false }
+    let has_errs = v.get_view("errors") is .Some(e) && e.is_array() && e.len() > 0
+    let has_data_obj = v.get_view("data") is .Some(d) && d.is_object()
+    has_errs || has_data_obj
 }
 
 priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
