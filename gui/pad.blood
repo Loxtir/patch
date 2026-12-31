@@ -210,9 +210,14 @@ priv fn line_around(s: str, at: u64) -> (u64, u64) {
     (lo, hi)
 }
 
+/// Whether it writes something, and doesn't only move about or copy.
+pub fn Stroke.changes(s: Stroke) -> bool {
+    s is .Insert { .. } | .Replace { .. } | .Compose { .. } | .Edit { key: .Delete { .. } } | .Edit { key: .Cut } | .Edit { key: .Paste } | .Edit { key: .Undo } | .Edit { key: .Redo }
+}
+
 /// Does what was asked. A `locked` one can be read and copied from, and not changed.
 pub fn Pad.take(mut p: Pad, move s: Stroke, g: Sheet, locked: bool) -> PadAsk {
-    if locked && s is .Insert { .. } | .Replace { .. } | .Compose { .. } | .Edit { key: .Delete { .. } } | .Edit { key: .Cut } | .Edit { key: .Paste } | .Edit { key: .Undo } | .Edit { key: .Redo } { return .None }
+    if locked && s.changes() { return .None }
     let ask: PadAsk = .None
     let follow = true
     match move s {

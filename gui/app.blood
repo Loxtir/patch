@@ -538,7 +538,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .Quote { raw } => a.quote(raw)
         .EditComment { target, id, raw } => a.edit_comment(target, id, raw)
         .SaveEdit => a.save_edit()
-        .CancelEdit => if !a.edit.sending { a.edit = Edit {}; a.mention = MentionState {} }
+        .CancelEdit => if !a.edit.sending { a.forget_mention(.Edit); a.edit = Edit {}; a.ask() }
         .AskDelete => a.confirm = true
         .DeleteComment { target, id } => a.delete_comment(target, id)
         .React { id, kind } => a.react(id, kind)
@@ -640,9 +640,7 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
         a.laid.clear()
         a.rows.clear()
     }
-    let chosen = a.chosen_mention()
     a.store.land(move l, a.now_ms)
-    a.keep_mention(chosen)
     a.drop_hidden_focus()
     a.ask()
 }

@@ -147,11 +147,13 @@ pub fn App.is_locked(a: App, target: PadTarget) -> bool {
 /// Takes the keyboard from a pad.
 priv fn App.let_go(mut a: App, target: PadTarget) {
     if !a.writing(target).body.focused { return }
-    a.mention = MentionState {}
+    let asked = a.mention_query() is .Some(_)
+    a.forget_mention(target)
     let g = a.sheet(target)
     let w = a.swap_writing(target, Writing {})
     let _ = w.body.take(.Focus { on: false }, g, false)
     let _ = a.swap_writing(target, move w)
+    a.ask_mentions(asked)
 }
 
 /// A pad that went away doesn't have the keyboard when it comes back.
@@ -181,14 +183,21 @@ pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
     let g = a.sheet(target)
     let locked = a.is_locked(target)
     let was = mention_at(a.writing(target).body, locked)
+    let asked = a.mention_query() is .Some(_)
     let typed = stroke is .Insert { text } && text.ends_with("@")
-    if stroke is .Focus { on } && on != a.writing(target).body.focused { a.mention = MentionState {} }
+    let changed = stroke.changes()
+    let turned = stroke is .Focus { on } && on != a.writing(target).body.focused
+    // Where the pad is isn't known until the window has shown it with the keyboard.
+    if turned { a.forget_mention(target); a.pad_room = .None }
     let ask = match target {
         .NewIssue => a.draft.text.body.take(move stroke, g, locked)
         .Reply => a.compose.text.body.take(move stroke, g, locked)
         .Edit => a.edit.text.body.take(move stroke, g, locked)
     }
-    a.follow_mention(target, was, typed)
+    // Nobody names anyone by opening a comment that ends in a name.
+    if turned && target == .Edit && a.edit.text.body.focused && a.edit.text.body.text == a.edit.was { a.hush_mention(.Edit) }
+    a.follow_mention(target, was, typed, changed)
+    a.ask_mentions(asked)
     match move ask {
         .None => {}
         .Copy { text } => a.chores.push(.Copy { text })
@@ -416,6 +425,8 @@ priv fn App.start_sending(mut a: App, what: Sending) {
     a.compose.error = ""
     a.compose.why = ""
     a.menu = .None
+    // It is locked now, and needs nobody to mention.
+    a.ask()
 }
 
 /// Adds what was written, and only if that worked closes or reopens the thread.
@@ -474,12 +485,13 @@ pub fn App.edit_comment(mut a: App, target: patch.CommentTarget, id: str, raw: s
 pub fn App.save_edit(mut a: App) {
     let .Some(at) = a.here() else { return }
     if !a.edit.is_ready() || a.is_changing(a.edit.id) || a.spot(a.edit.id) == .None { return }
-    if a.edit.text.body.text == a.edit.was { a.edit = Edit {}; return }
+    if a.edit.text.body.text == a.edit.was { a.edit = Edit {}; a.ask(); return }
     a.edit.sending = true
     a.edit.error = ""
     let id = a.run(.Edit { at, target: a.edit.target, id: a.edit.id.clone(), body: a.edit.text.body.text.clone() })
     a.edit.send_id = id
     a.edits.push(Editing { errand: id, id: a.edit.id.clone() })
+    a.ask()
 }
 
 /// Deletes a comment, once its menu has asked.
@@ -490,7 +502,7 @@ pub fn App.delete_comment(mut a: App, target: patch.CommentTarget, id: str) {
     let .Some(at) = a.here() else { return }
     if !asked || id.is_empty() || !(target is .IssueComment | .ReviewComment) || a.is_changing(id) { return }
     a.forget_trouble(id)
-    if a.edit.id == id { a.edit = Edit {} }
+    if a.edit.id == id { a.edit = Edit {}; a.ask() }
     a.deleting.push(id.clone())
     let _ = a.run(.Delete { at, target, id: id.clone() })
 }
@@ -567,7 +579,7 @@ priv fn App.doubt(mut a: App, at: Place, state_changed: bool) {
 /// The text was sent. Its pad keeps the keyboard, and the thread its composer.
 priv fn App.clear_reply(mut a: App) {
     let focused = a.compose.text.body.focused
-    a.mention = MentionState {}
+    a.forget_mention(.Reply)
     a.compose.text = a.new_writing(Pad { focused })
     let _ = a.laid.remove(PadTarget.Reply.paper())
 }
