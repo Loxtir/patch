@@ -95,6 +95,25 @@ test "a video has its own shape, or its poster's, or 16 by 9" {
     }
 }
 
+test "a video deep in lists keeps a size that can be drawn and clicked" {
+    provide { ui.WindowHost } {
+        for n in 0..=14u64 {
+            for side in ["left", "center", "right"] {
+                for attrs in ["", "width=\"400\" height=\"300\"", "width=\"1080\" height=\"1920\""] {
+                    let html = "<div align=\"$side\">${video(attrs)}</div>"
+                    for _ in 0..n { html = "<ul><li>$html</li></ul>" }
+                    // From 11 on, the lists take more than the whole width.
+                    let d = open(html, 286.0)
+                    let all = d.videos()
+                    assert all.len() == 1 && all[0].w >= 56.0 && all[0].h >= 180.0 && all[0].x >= 0.0 && d.laid_h() >= all[0].h
+                    d.click(all[0])
+                    assert d.a.chores.len() == 1 && d.a.chores[0] is .Browse { url } && url == URL
+                }
+            }
+        }
+    }
+}
+
 test "a video stands where its paragraph does" {
     provide { ui.WindowHost } {
         for x in [("left", 0.0f32), ("center", 250.0), ("right", 500.0)] {

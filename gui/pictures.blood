@@ -3,7 +3,7 @@ namespace patch_gui
 
 /// `w` and `h` are the picture's own size; `pw` and `ph` the size of its pixels, which an SVG has more
 /// of. An SVG's text comes beside them, with the part of its own coordinates that shows. A picture that
-/// moves has all its `frames`, and `rgba` is the first of them.
+/// moves comes with its `gif`, and `rgba` is the first frame.
 pub struct Art {
     pub url: str = ""
     /// The `account_gen` of the store it was asked for in.
@@ -18,21 +18,14 @@ pub struct Art {
     pub vb_y: f32 = 0.0
     pub vb_w: f32 = 1.0
     pub vb_h: f32 = 1.0
-    pub frames: Vec<AnimFrame> = []
-    /// As in `Anim`.
-    pub loop_count: Option<u32> = .None
+    pub gif: Option<Gif> = .None
 }
 
 /// The largest side kept, in pixels.
 priv const MOST: u32 = 1400
-/// The same for a picture that moves, which has many times the pixels.
-priv const ANIM_MOST: u32 = 960
-/// Most that is kept of one animation. It starts again where that ends.
-pub const MAX_ANIM_FRAMES: u64 = 300
-pub const MAX_ANIM_BYTES: u64 = 48 * 1024 * 1024
 
-/// One worker; `dir` is where it keeps avatars. An address that can't be shown comes back empty, so it isn't asked for again.
-pub fn paint_worker(dir: str, jobs: std.sync.Channel<(str, u64)>, out: std.sync.Channel<Art>) needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
+/// One worker; `dir` is where it keeps avatars. Unless `animate`, everything stands still. An address that can't be shown comes back empty, so it isn't asked for again.
+pub fn paint_worker(dir: str, animate: bool, jobs: std.sync.Channel<(str, u64)>, out: std.sync.Channel<Art>) needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
     while (try jobs.recv()).ok() is .Some(job) {
         let (url, gen) = move job
         let art = Art { url: url.clone(), gen }
@@ -51,7 +44,7 @@ pub fn paint_worker(dir: str, jobs: std.sync.Channel<(str, u64)>, out: std.sync.
         let result: Result<patch.Answer, patch.ApiError> = try q.run()
         if result is .Ok(.Picture { bytes }) {
             // GitHub's own pages don't animate avatars.
-            if (if kept.is_empty() { decode(bytes) } else { still(bytes) }) is .Some(got) {
+            if decode(bytes, animate && kept.is_empty()) is .Some(got) {
                 if !kept.is_empty() { let _ = try std.sys.Fs.write(kept, bytes) }
                 art = Art { url, gen, ..got }
             }
@@ -81,38 +74,22 @@ priv fn sized(url: str) -> str {
     if url.contains("?") { "$url&s=80" } else { "$url?s=80" }
 }
 
-pub fn decode(bytes: [u8]) -> Option<Art> {
-    if is_gif(bytes) && decode_gif(bytes) is .Some(art) { return .Some(art) }
+/// Reads a picture. Unless `animate`, one that moves is its first frame.
+pub fn decode(bytes: [u8], animate: bool = true) -> Option<Art> {
+    if animate && is_gif(bytes) && decode_gif(bytes) is .Some(art) { return .Some(art) }
     still(bytes)
 }
 
 priv fn is_gif(b: [u8]) -> bool { b.len() >= 6 && (std.bytes.eq(b[0..6], b"GIF87a") || std.bytes.eq(b[0..6], b"GIF89a")) }
 
-/// A GIF with all its frames, or none when it has only one. What comes after a broken frame, or after
-/// the most that is kept, is left out.
-pub fn decode_gif(bytes: [u8], most_frames: u64 = MAX_ANIM_FRAMES, most_bytes: u64 = MAX_ANIM_BYTES) -> Option<Art> {
-    let r = image.gif_open(bytes, image.Caps.default()) catch { _ => return .None }
-    let (own_w, own_h) = (r.frame().w, r.frame().h)
-    // On the page it is as large as it would be if it stood still.
+/// A GIF that moves, beside its first frame. None when it has only one, or is too large to move.
+pub fn decode_gif(bytes: [u8]) -> Option<Art> {
+    let g = Gif.open(bytes)?
+    let (own_w, own_h) = (g.reader.frame().w, g.reader.frame().h)
     let (w, h) = within(own_w, own_h, MOST)
-    let (pw, ph) = within(own_w, own_h, ANIM_MOST)
-    let each = pw.to_u64() * ph.to_u64() * 4
-    let frames: Vec<AnimFrame> = []
-    while frames.len() < most_frames && (frames.len() + 1) * each <= most_bytes {
-        let next = image.gif_next(bytes, mut r) catch { _ => break }
-        let .Some(f) = next else { break }
-        let rgba = if pw == own_w && ph == own_h { r.frame().pixels.clone() } else {
-            let small = image.resize(r.frame(), pw, ph) catch { _ => return .None }
-            small.pixels
-        }
-        frames.push(AnimFrame { rgba, delay_ms: gif_delay(f.delay_ms) })
-    }
-    if frames.len() < 2 { return .None }
-    .Some(Art { w, h, pw, ph, rgba: frames[0].rgba.clone(), frames, loop_count: r.loop_count() })
+    let rgba = frame_pixels(g.reader.frame(), w, h)?
+    .Some(Art { w, h, pw: w, ph: h, rgba, gif: .Some(move g) })
 }
-
-/// How long a frame shows. Browsers don't believe the shortest times, which many files have by mistake.
-priv fn gif_delay(ms: u32) -> u32 { if ms < 20 { 100 } else { ms } }
 
 /// A size made to fit, in its shape.
 priv fn within(w: u32, h: u32, most: u32) -> (u32, u32) {
@@ -163,13 +140,10 @@ priv fn is_svg(b: [u8]) -> bool {
     std.text.ascii_lower_str(std.text.from_utf8_lossy(b[0..n])).contains("<svg")
 }
 
-/// Answers from what has loaded, and notes what hasn't in `wishes` and what moves in `drawn`.
-pub layer Pictures.Loaded(have: view Map<str, Picture>, wishes: view std.sync.Channel<str>, drawn: view std.sync.Channel<str>, scripts: view Scripts): Pictures {
+/// Answers from what has loaded, and notes what hasn't in `wishes`.
+pub layer Pictures.Loaded(have: view Map<str, Picture>, wishes: view std.sync.Channel<str>, scripts: view Scripts): Pictures {
     fn find(url: str) -> Option<Picture> {
-        if have.lookup(url) is .Some(p) {
-            if p.moves { let _ = drawn.try_send(url.clone()) }
-            return if p.id.is_none() { .None } else { .Some(p) }
-        }
+        if have.lookup(url) is .Some(p) { return if p.id.is_none() { .None } else { .Some(p) } }
         let _ = wishes.try_send(url.clone())
         .None
     }
