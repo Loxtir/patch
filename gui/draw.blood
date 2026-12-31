@@ -478,6 +478,7 @@ pub fn paper(a: App, l: Look, mut v: ui.View<Do>, key: str) needs { Pictures, Ta
                         on_link(mut v, .Both { act: .Follow { href: to.clone() }, url: a.page.resolve_url(to) })
                     }
                 }
+                .Video { x, y, w, h, url, poster, title } => place(mut v, i * 2, x, y) { mut v => video(mut v, l, w, h, url, poster, title) }
                 .Fold { x, y, w, h, key: fold } => {
                     place(mut v, i * 2, x, y) { mut v =>
                         v.rect("f", ui.Box { w: .Fixed(w), h: .Fixed(h) })
@@ -488,6 +489,34 @@ pub fn paper(a: App, l: Look, mut v: ui.View<Do>, key: str) needs { Pictures, Ta
             }
         }
     }
+}
+
+/// A video in a document: its poster under a play button. It opens in the browser, with its sound.
+priv fn video(mut v: ui.View<Do>, l: Look, w: f32, h: f32, url: str, poster: str, title: str) needs { Pictures, Targets } {
+    // As dark in both themes, like a screen that is off, so what is on it has colours of its own.
+    let ink = rgb(0xFFFFFF)
+    let box = v.style(ui.Style { bg: .Some(rgb(if l.dark { 0x0D1117 } else { 0x161B22 })), border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true })
+    v.stack("video", ui.Box { w: .Fixed(w), h: .Fixed(h), style: box }) { mut v =>
+        if !poster.is_empty() && Pictures.find(poster) is .Some(p) && p.w > 0.0 && p.h > 0.0 {
+            let k = std.num.min(w / p.w, h / p.h)
+            v.col("poster", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => picture(mut v, p, p.w * k, p.h * k, "") }
+            v.rect("shade", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(tint(0x000000, 0.35)) }) })
+        }
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let round = v.style(ui.Style { bg: .Some(tint(0x000000, 0.7)), hover_bg: .Some(tint(0x000000, 0.9)), inherit_hover: true, border: .Some(tint(0xFFFFFF, 0.25)), border_w: 1.0, radius: 28.0 })
+            v.row("play", ui.Box { w: .Fixed(56.0), h: .Fixed(56.0), align: .Center, justify: .Center, style: round }) { mut v => icon(mut v, .Play, 24.0, ink) }
+        }
+        v.col("bottom", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+            let bar = v.style(ui.Style { bg: .Some(tint(0x000000, 0.8)) })
+            v.row("caption", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: bar }) { mut v =>
+                line(mut v, "title", title, medium(12.0), ink, .Fill)
+                if w >= 200.0 { line(mut v, "open", "Open video", regular(12.0), ink, .Hug) }
+                icon(mut v, .LinkExternal, 16.0, ink)
+            }
+        }
+    }
+    on_link(mut v, .Web { url: url.clone() })
+    v.describe_click_label("Open video: $title")
 }
 
 /// Puts something at a point of the stack it is in.

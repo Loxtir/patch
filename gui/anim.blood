@@ -1,0 +1,225 @@
+/// Pictures that move: which frame each one shows, and when its next is due. A GIF is kept as the file
+/// it came in and read one frame at a time, so a long one takes no more room than a short one. A frame
+/// takes the place of the one before in the window's own picture, so the page is neither laid out nor
+/// asked for again.
+namespace patch_gui
+
+/// Largest file that moves. A larger one shows its first frame.
+pub const MAX_GIF_BYTES: u64 = 16 * 1024 * 1024
+/// Most that the files of all animations take together.
+pub const MAX_TOTAL_GIF_BYTES: u64 = 64 * 1024 * 1024
+/// The same for the whole pictures that their frames are drawn onto. A small file can have a huge one.
+pub const MAX_TOTAL_CANVAS_BYTES: u64 = 192 * 1024 * 1024
+
+/// How much of a GIF is read. A file's size is the limit to its frames, of which a recording has thousands.
+priv fn gif_caps() -> image.Caps { image.Caps { max_pixels: 8_000_000, max_chunks: 1 << 24 } }
+
+/// A GIF that moves, read up to its first frame, which shows for `delay_ms`. `loop_count` is how often
+/// it starts again: 0 is forever, and without one it plays once.
+pub struct Gif {
+    pub bytes: Vec<u8>
+    pub reader: image.GifReader
+    pub delay_ms: u32
+    pub loop_count: Option<u32>
+}
+
+/// Reads the first frame of a GIF. None when it has no second one, as then it is a picture like any other.
+pub fn Gif.open(bytes: [u8]) -> Option<Gif> {
+    if bytes.len() > MAX_GIF_BYTES { return .None }
+    let reader = image.gif_open(bytes, gif_caps()) catch { _ => return .None }
+    let first = image.gif_next(bytes, mut reader) catch { _ => return .None }
+    let .Some(f) = first else { return .None }
+    let ahead = reader.clone()
+    let second = image.gif_next(bytes, mut ahead) catch { _ => return .None }
+    if second is .None { return .None }
+    .Some(Gif { bytes: std.slice.to_vec(bytes), reader, delay_ms: gif_delay(f.delay_ms), loop_count: ahead.loop_count() })
+}
+
+/// How long a frame shows. Browsers don't believe the shortest times, which many files have by mistake.
+priv fn gif_delay(ms: u32) -> u32 { if ms < 20 { 100 } else { ms } }
+
+/// A frame's pixels in the size that the window has them in.
+pub fn frame_pixels(frame: image.Image, pw: u32, ph: u32) -> Option<Vec<u8>> {
+    if frame.w == pw && frame.h == ph { return .Some(frame.pixels.clone()) }
+    let small = image.resize(frame, pw, ph) catch { _ => return .None }
+    .Some(small.pixels)
+}
+
+/// An animation in the window's picture `id`, which is `pw` by `ph` pixels.
+pub struct Anim {
+    pub id: ui.ImageId
+    pub pw: u32
+    pub ph: u32
+    /// The file. Empty once it has ended.
+    pub bytes: Vec<u8>
+    /// Where in the file it is. None once it has ended.
+    priv reader: Option<image.GifReader>
+    pub loop_count: Option<u32>
+    /// Which frame shows, from 0.
+    pub index: u64 = 0
+    pub loops_done: u32 = 0
+    pub next_at_ms: u64
+    /// Whether the last frame of the window had it, and whether any of it was in sight.
+    pub is_on_page: bool = true
+    pub is_in_sight: bool = false
+}
+
+/// An animation whose first frame shows from `now_ms` on.
+pub fn Anim.new(id: ui.ImageId, pw: u32, ph: u32, move g: Gif, now_ms: u64) -> Anim {
+    let Gif { bytes, reader, delay_ms, loop_count } = move g
+    Anim { id, pw, ph, bytes, reader: .Some(move reader), loop_count, next_at_ms: now_ms + delay_ms.to_u64() }
+}
+
+pub fn Anim.is_over(a: Anim) -> bool { a.reader is .None }
+
+/// When the next frame is due. None once it has ended.
+pub fn Anim.next_deadline_ms(a: Anim) -> Option<u64> { if a.is_over() { .None } else { .Some(a.next_at_ms) } }
+
+/// Goes on to the next frame when that is due, and answers its pixels. After a pause it goes on from
+/// where it was, and doesn't hurry through what it missed.
+pub fn Anim.advance(mut a: Anim, now_ms: u64) -> Option<Vec<u8>> {
+    if now_ms < a.next_at_ms { return .None }
+    // Both come back only if it goes on, so one that ends keeps nothing.
+    let .Some(r) = std.mem.take(mut a.reader) else { return .None }
+    let bytes = std.mem.take(mut a.bytes)
+    let index = a.index + 1
+    let f = read_frame(bytes, mut r)
+    if f is .None {
+        a.loops_done = std.u32.saturating_add(a.loops_done, 1)
+        // Some files only say at their end how often they play.
+        if r.loop_count() is .Some(n) { a.loop_count = .Some(n) }
+        if (match a.loop_count { .None => true, .Some(n) => n > 0 && a.loops_done > n }) { return .None }
+        r = image.gif_open(bytes, gif_caps()) catch { _ => return .None }
+        f = read_frame(bytes, mut r)
+        index = 0
+    }
+    let delay = f?
+    let rgba = frame_pixels(r.frame(), a.pw, a.ph)?
+    a.index = index
+    a.next_at_ms = if a.next_at_ms + delay > now_ms { a.next_at_ms + delay } else { now_ms + delay }
+    a.reader = .Some(move r)
+    a.bytes = move bytes
+    .Some(rgba)
+}
+
+/// Goes on to a file's next frame, and answers how long that shows. A broken one is the end.
+priv fn read_frame(bytes: [u8], mut r: image.GifReader) -> Option<u64> {
+    let next = image.gif_next(bytes, mut r) catch { _ => return .None }
+    if next is .Some(f) { .Some(gif_delay(f.delay_ms).to_u64()) } else { .None }
+}
+
+/// What an animation takes: its file, and the picture that its frames are drawn onto.
+@derive(Copy)
+priv struct Cost { bytes: u64 = 0, canvas: u64 = 0 }
+
+priv fn Anim.cost(a: Anim) -> Cost { Cost { bytes: a.bytes.len(), canvas: if a.reader is .Some(r) { r.frame().pixels.len() } else { 0 } } }
+
+priv fn Cost.and(a: Cost, b: Cost) -> Cost { Cost { bytes: a.bytes + b.bytes, canvas: a.canvas + b.canvas } }
+
+/// The window's animations by address. Only those in sight move.
+pub struct Anims {
+    priv all: Map<str, Anim>
+    priv most: Cost
+    /// When the window has to wake for the next frame, by its own clock. None while nothing moves.
+    pub wake_ns: Option<u64>
+}
+
+pub fn Anims.new(most_bytes: u64 = MAX_TOTAL_GIF_BYTES, most_canvas: u64 = MAX_TOTAL_CANVAS_BYTES) -> Anims {
+    Anims { all: Map.new(), most: Cost { bytes: most_bytes, canvas: most_canvas }, wake_ns: .None }
+}
+
+pub fn Anims.len(s: Anims) -> u64 { s.all.len() }
+
+pub fn Anims.get(s: Anims, url: str) -> Option<view Anim> { s.all.get_view(url) }
+
+pub fn Anims.clear(mut s: Anims) {
+    s.all.clear()
+    s.wake_ns = .None
+}
+
+priv fn Anims.has_room(s: Anims, c: Cost) -> bool { c.bytes <= s.most.bytes && c.canvas <= s.most.canvas }
+
+/// Takes an animation. The ones that aren't on the page make room for it, the oldest first, and it
+/// answers which did: their pictures would stand still, so they have to go too. When what is on the
+/// page leaves no room, the new one isn't taken and nothing else goes.
+pub fn Anims.add(mut s: Anims, url: str, move x: Anim) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = x.cost()
+    let stays = all
+    for y in s.all.values_view() {
+        all = all.and(y.cost())
+        if y.is_on_page { stays = stays.and(y.cost()) }
+    }
+    if !s.has_room(stays) { return out }
+    let i: u64 = 0
+    while !s.has_room(all) {
+        let y = s.all.values_view()[i]
+        // One that has ended takes nothing.
+        if y.is_on_page || y.is_over() { i += 1; continue }
+        let c = y.cost()
+        all = Cost { bytes: all.bytes - c.bytes, canvas: all.canvas - c.canvas }
+        let old = s.all.keys_view()[i].clone()
+        let _ = s.all.shift_remove(old)
+        out.push(old)
+    }
+    s.all.insert(url.clone(), move x)
+    out
+}
+
+/// Learns from what the window shows which of them are on the page, and which of those are in sight.
+pub fn Anims.look(mut s: Anims, w: ui.Scene<Do>) {
+    for i in 0..s.all.len() {
+        s.all.with_value_mut(i) { mut x =>
+            x.is_on_page = false
+            x.is_in_sight = false
+            for at in w.slab.v.decl.images {
+                if at.image.raw != x.id.raw { continue }
+                x.is_on_page = true
+                if is_visible(w, at.node.to_u64()) { x.is_in_sight = true; break }
+            }
+        }
+    }
+}
+
+/// Moves what is in sight and due, and answers the addresses of those with their new pixels.
+pub fn Anims.tick(mut s: Anims, now_ms: u64) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    for i in 0..s.all.len() {
+        let next: Option<Vec<u8>> = .None
+        s.all.with_value_mut(i) { mut x => if x.is_in_sight { next = x.advance(now_ms) } }
+        if move next is .Some(rgba) { out.push((s.all.keys_view()[i].clone(), move rgba)) }
+    }
+    out
+}
+
+/// When the next frame of anything in sight is due, or with `is_any` of anything at all.
+pub fn Anims.next_deadline_ms(s: Anims, is_any: bool = false) -> Option<u64> {
+    let best: Option<u64> = .None
+    for x in s.all.values_view() {
+        if !x.is_in_sight && !is_any { continue }
+        if x.next_deadline_ms() is .Some(t) { best = .Some(if best is .Some(b) { std.num.min(b, t) } else { t }) }
+    }
+    best
+}
+
+/// Gives the window the frames that are due, and learns when the next is. Nothing moves unless
+/// `is_on`. `is_new` says that the page is about to be drawn anew. True when a frame changed.
+pub fn Anims.play(mut s: Anims, mut r: ui.app.Runner<ui.app.Main, Do>, now_ms: u64, is_on: bool, is_new: bool) -> bool needs { ui.WindowHost } {
+    s.wake_ns = .None
+    if !is_on { return false }
+    let any = false
+    for (url, rgba) in s.tick(now_ms) {
+        let is_there = false
+        if s.all.get_view(url) is .Some(x) {
+            let _ = r.with_window(ui.app.MAIN) { mut w => is_there = !w.replace_image(x.id, rgba, x.pw.to_u64(), x.ph.to_u64()).is_none() }
+        }
+        if is_there { any = true } else { let _ = s.all.shift_remove(url) }
+    }
+    // The window sleeps right after it draws, so one that only then comes into sight would have nothing
+    // to wake it. Each may be that one, so the first that is due wakes the window once, to look again.
+    if s.next_deadline_ms(is_new) is .Some(t) {
+        // A little late, as waking too early would only draw the same frame again.
+        s.wake_ns = .Some(ui.WindowHost.now_ns() + (std.u64.saturating_sub(t, now_ms) + 1) * 1_000_000)
+    }
+    any
+}

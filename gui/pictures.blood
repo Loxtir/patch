@@ -2,7 +2,8 @@
 namespace patch_gui
 
 /// `w` and `h` are the picture's own size; `pw` and `ph` the size of its pixels, which an SVG has more
-/// of. An SVG's text comes beside them, with the part of its own coordinates that shows.
+/// of. An SVG's text comes beside them, with the part of its own coordinates that shows. A picture that
+/// moves comes with its `gif`, and `rgba` is the first frame.
 pub struct Art {
     pub url: str = ""
     /// The `account_gen` of the store it was asked for in.
@@ -17,13 +18,14 @@ pub struct Art {
     pub vb_y: f32 = 0.0
     pub vb_w: f32 = 1.0
     pub vb_h: f32 = 1.0
+    pub gif: Option<Gif> = .None
 }
 
 /// The largest side kept, in pixels.
 priv const MOST: u32 = 1400
 
-/// One worker; `dir` is where it keeps avatars. An address that can't be shown comes back empty, so it isn't asked for again.
-pub fn paint_worker(dir: str, jobs: std.sync.Channel<(str, u64)>, out: std.sync.Channel<Art>) needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
+/// One worker; `dir` is where it keeps avatars. Unless `animate`, everything stands still. An address that can't be shown comes back empty, so it isn't asked for again.
+pub fn paint_worker(dir: str, animate: bool, jobs: std.sync.Channel<(str, u64)>, out: std.sync.Channel<Art>) needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
     while (try jobs.recv()).ok() is .Some(job) {
         let (url, gen) = move job
         let art = Art { url: url.clone(), gen }
@@ -34,14 +36,15 @@ pub fn paint_worker(dir: str, jobs: std.sync.Channel<(str, u64)>, out: std.sync.
         }
         // Avatars are on every page and rarely change, so they are kept for a week.
         let kept = if url.starts_with(AVATARS) { std.path.join(dir, file_name(url[AVATARS.len()..url.len()].clone())) } else { "" }
-        if !kept.is_empty() && fresh(kept) && (try std.sys.Fs.read(kept)) is .Ok(bytes) && decode(bytes) is .Some(got) {
+        if !kept.is_empty() && fresh(kept) && (try std.sys.Fs.read(kept)) is .Ok(bytes) && still(bytes) is .Some(got) {
             let _ = out.send(Art { url, gen, ..got })
             continue
         }
         let q = patch.Query.Picture { url: sized(url) }
         let result: Result<patch.Answer, patch.ApiError> = try q.run()
         if result is .Ok(.Picture { bytes }) {
-            if decode(bytes) is .Some(got) {
+            // GitHub's own pages don't animate avatars.
+            if decode(bytes, animate && kept.is_empty()) is .Some(got) {
                 if !kept.is_empty() { let _ = try std.sys.Fs.write(kept, bytes) }
                 art = Art { url, gen, ..got }
             }
@@ -71,7 +74,31 @@ priv fn sized(url: str) -> str {
     if url.contains("?") { "$url&s=80" } else { "$url?s=80" }
 }
 
-pub fn decode(bytes: [u8]) -> Option<Art> {
+/// Reads a picture. Unless `animate`, one that moves is its first frame.
+pub fn decode(bytes: [u8], animate: bool = true) -> Option<Art> {
+    if animate && is_gif(bytes) && decode_gif(bytes) is .Some(art) { return .Some(art) }
+    still(bytes)
+}
+
+priv fn is_gif(b: [u8]) -> bool { b.len() >= 6 && (std.bytes.eq(b[0..6], b"GIF87a") || std.bytes.eq(b[0..6], b"GIF89a")) }
+
+/// A GIF that moves, beside its first frame. None when it has only one, or is too large to move.
+pub fn decode_gif(bytes: [u8]) -> Option<Art> {
+    let g = Gif.open(bytes)?
+    let (own_w, own_h) = (g.reader.frame().w, g.reader.frame().h)
+    let (w, h) = within(own_w, own_h, MOST)
+    let rgba = frame_pixels(g.reader.frame(), w, h)?
+    .Some(Art { w, h, pw: w, ph: h, rgba, gif: .Some(move g) })
+}
+
+/// A size made to fit, in its shape.
+priv fn within(w: u32, h: u32, most: u32) -> (u32, u32) {
+    let big = std.num.max(w, h)
+    if big <= most { (w, h) } else { (std.num.max(w * most / big, 1), std.num.max(h * most / big, 1)) }
+}
+
+/// A picture that doesn't move: of an animation, its first frame.
+priv fn still(bytes: [u8]) -> Option<Art> {
     if is_svg(bytes) {
         let port = svg.probe_svg_viewport(bytes, 0, 0) catch { _ => return .None }
         let (w, h) = (port.width, port.height)
@@ -100,9 +127,7 @@ pub fn decode(bytes: [u8]) -> Option<Art> {
     let img = image.decode(bytes, image.Caps.default()) catch { _ => return .None }
     let (w, h) = (img.w, img.h)
     if w > MOST || h > MOST {
-        let big = if w > h { w } else { h }
-        let nw = std.num.max(w * MOST / big, 1)
-        let nh = std.num.max(h * MOST / big, 1)
+        let (nw, nh) = within(w, h, MOST)
         let small = image.resize(img, nw, nh) catch { _ => return .None }
         return .Some(Art { w: small.w, h: small.h, pw: small.w, ph: small.h, rgba: small.pixels })
     }
@@ -115,7 +140,7 @@ priv fn is_svg(b: [u8]) -> bool {
     std.text.ascii_lower_str(std.text.from_utf8_lossy(b[0..n])).contains("<svg")
 }
 
-/// Answers from what has loaded, and notes what hasn't.
+/// Answers from what has loaded, and notes what hasn't in `wishes`.
 pub layer Pictures.Loaded(have: view Map<str, Picture>, wishes: view std.sync.Channel<str>, scripts: view Scripts): Pictures {
     fn find(url: str) -> Option<Picture> {
         if have.lookup(url) is .Some(p) { return if p.id.is_none() { .None } else { .Some(p) } }

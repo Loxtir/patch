@@ -1,0 +1,392 @@
+/// GIFs that move: reading their frames, and when each one shows.
+namespace patch_gui.anim_tests
+
+const RED: [u8; 4] = [255, 0, 0, 255]
+const GREEN: [u8; 4] = [0, 255, 0, 255]
+const BLUE: [u8; 4] = [0, 0, 255, 255]
+
+fn push_16(mut out: Vec<u8>, n: u64) { out.push((n & 0xFF).to_u8()); out.push((n >> 8).to_u8()) }
+
+/// A GIF of whole frames in one colour each, as (0 red, 1 green, 2 blue, hundredths of a second).
+/// `loops` is how often it says that it starts again.
+fn gif(w: u64, h: u64, loops: Option<u64>, frames: Vec<(u64, u64)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"GIF89a")
+    push_16(mut out, w)
+    push_16(mut out, h)
+    // Four colours.
+    out.push_bytes(b"\x81\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00")
+    if loops is .Some(n) { out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01"); push_16(mut out, n); out.push(0) }
+    for f in frames {
+        out.push_bytes(b"\x21\xf9\x04\x04")
+        push_16(mut out, f.1)
+        out.push_bytes(b"\x00\x00\x2c\x00\x00\x00\x00")
+        push_16(mut out, w)
+        push_16(mut out, h)
+        out.push_bytes(b"\x00\x02")
+        // Codes of three bits. Clearing before every second pixel keeps them that long.
+        let codes: Vec<u64> = []
+        for i in 0..w * h { if i % 2 == 0 { codes.push(4) }; codes.push(f.0) }
+        codes.push(5)
+        let packed = Vec.filled<u8>((codes.len() * 3 + 7) / 8, 0)
+        for i in 0..codes.len() * 3 { if (codes[i / 3] >> (i % 3)) & 1 != 0 { packed[i / 8] = packed[i / 8] | (1u64 << (i % 8)).to_u8() } }
+        let at: u64 = 0
+        while at < packed.len() {
+            let n = std.num.min(packed.len() - at, 255)
+            out.push(n.to_u8())
+            out.push_bytes(packed.view_of()[at..at + n])
+            at += n
+        }
+        out.push(0)
+    }
+    out.push(0x3b)
+    out
+}
+
+fn is_all(rgba: Vec<u8>, c: [u8; 4]) -> bool {
+    for i in 0..rgba.len() { if rgba[i] != c[i % 4] { return false } }
+    rgba.len() > 0
+}
+
+/// How long a GIF is to show its first frame, and how often it plays, or 0 for one that stands still.
+fn first(a: patch_gui.Art) -> (u32, Option<u32>) { if a.gif is .Some(g) { (g.delay_ms, g.loop_count) } else { (0, .None) } }
+
+/// A GIF as the window has it from `now_ms` on. Traps if it doesn't move.
+fn anim(id: u32, bytes: Vec<u8>, now_ms: u64) -> patch_gui.Anim {
+    let all: Vec<patch_gui.Gif> = []
+    if patch_gui.Gif.open(bytes) is .Some(g) { all.push(g.clone()) }
+    let (pw, ph) = (all[0].reader.frame().w, all[0].reader.frame().h)
+    patch_gui.Anim.new(ui.ImageId { raw: id }, pw, ph, all[0].clone(), now_ms)
+}
+
+/// A small one of `n` frames that show for `ms` each.
+fn small(n: u64, ms: u64, loops: Option<u64>) -> Vec<u8> { gif(1, 1, loops, [(i % 3, ms / 10) for i in 0..n]) }
+
+test "a GIF is its first frame and the file" {
+    let bytes = gif(4, 3, .Some(2), [(0, 0), (1, 1), (2, 2), (0, 50)])
+    let .Some(a) = patch_gui.decode(bytes) else { assert false; return }
+    assert a.w == 4 && a.h == 3 && a.pw == 4 && a.ph == 3 && a.rgba.len() == 48 && is_all(a.rgba, RED)
+    assert first(a) == (100, .Some(2)) && (if a.gif is .Some(g) { g.bytes == bytes } else { false })
+    let .Some(once) = patch_gui.decode(gif(2, 2, .None, [(0, 5), (1, 5)])) else { assert false; return }
+    assert first(once) == (50, .None)
+}
+
+test "a GIF with one frame stands still, and so does any that isn't to move" {
+    let bytes = gif(4, 3, .Some(0), [(1, 5)])
+    assert patch_gui.decode_gif(bytes) is .None
+    let .Some(a) = patch_gui.decode(bytes) else { assert false; return }
+    assert a.w == 4 && a.h == 3 && is_all(a.rgba, GREEN) && a.gif is .None
+    let .Some(b) = patch_gui.decode(gif(4, 3, .Some(0), [(1, 5), (0, 5)]), false) else { assert false; return }
+    assert b.w == 4 && b.h == 3 && is_all(b.rgba, GREEN) && b.gif is .None
+}
+
+test "a file that is too large shows its first frame" {
+    let bytes = gif(4, 3, .Some(0), [(1, 5), (0, 5)])
+    // What comes after the end doesn't matter to a picture.
+    bytes.push_bytes(Vec.filled<u8>(patch_gui.MAX_GIF_BYTES - bytes.len(), 0))
+    assert patch_gui.decode_gif(bytes) is .Some(_)
+    bytes.push(0)
+    let .Some(a) = patch_gui.decode(bytes) else { assert false; return }
+    assert a.gif is .None && is_all(a.rgba, GREEN)
+}
+
+test "each frame shows for its time, and it starts again" {
+    // 0 and 10 milliseconds are what browsers don't believe. 20 is fine.
+    let a = anim(1, gif(4, 3, .Some(0), [(0, 0), (1, 1), (2, 2), (0, 50)]), 1000)
+    assert a.index == 0 && a.next_deadline_ms() == .Some(1100) && a.advance(1099) is .None && a.index == 0
+    assert a.advance(1100) is .Some(x) && is_all(x, GREEN) && x.len() == 48 && a.next_deadline_ms() == .Some(1200)
+    // A little late: the one after is on time again.
+    assert a.advance(1210) is .Some(y) && is_all(y, BLUE) && a.next_deadline_ms() == .Some(1220)
+    assert a.advance(1220) is .Some(z) && is_all(z, RED) && a.index == 3 && a.next_deadline_ms() == .Some(1720)
+    assert a.advance(1720) is .Some(p) && is_all(p, RED) && a.index == 0 && a.loops_done == 1 && a.next_deadline_ms() == .Some(1820)
+    // After a long pause it goes on by one frame, not by all it missed.
+    assert a.advance(90_000) is .Some(q) && is_all(q, GREEN) && a.next_deadline_ms() == .Some(90_100) && a.advance(90_000) is .None
+}
+
+/// Plays until it ends or `most` frames have come after the first, and answers which colour each was.
+fn play(mut a: patch_gui.Anim, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while a.next_deadline_ms() is .Some(t) && out.len() < most {
+        if a.advance(t) is .Some(x) { out.push(if is_all(x, RED) { 0 } else if is_all(x, GREEN) { 1 } else if is_all(x, BLUE) { 2 } else { 3 }) }
+    }
+    out
+}
+
+test "a long recording plays to its end, and all of it again" {
+    for n in [45u64, 5000] {
+        let a = anim(1, small(n, 50, .Some(0)), 0)
+        assert play(mut a, 2 * n) == [i % n % 3 for i in 1..=2 * n]
+        assert a.loops_done == 2 && a.index == 0 && !a.is_over() && a.bytes.len() > 0
+    }
+}
+
+test "a GIF ends on its last frame when it has played as often as it says, and lets go of its file" {
+    for x in [(Option<u64>.None, 1u64), (.Some(1), 2), (.Some(3), 4)] {
+        let a = anim(1, small(35, 100, x.0), 0)
+        assert play(mut a, 10_000) == [i % 35 % 3 for i in 1..x.1 * 35]
+        assert a.index == 34 && a.is_over() && a.bytes.len() == 0 && a.next_deadline_ms() is .None && a.advance(1_000_000) is .None
+    }
+}
+
+test "a GIF that breaks off plays what came before" {
+    let bytes = gif(4, 3, .Some(0), [(0, 5), (1, 5), (2, 5)])
+    // The end and a part of the last frame are gone.
+    bytes.truncate(bytes.len() - 6)
+    let a = anim(1, bytes, 0)
+    assert play(mut a, 5) == [1u64, 0, 1, 0, 1] && a.loops_done == 2
+    // Less than two whole frames are a picture, or nothing at all.
+    let two = gif(4, 3, .Some(0), [(0, 5), (1, 5)])
+    two.truncate(two.len() - 6)
+    let .Some(b) = patch_gui.decode(two) else { assert false; return }
+    assert b.gif is .None && is_all(b.rgba, RED)
+    assert patch_gui.decode(b"GIF89a") is .None && patch_gui.decode(b"GIF89a\x04\x00\x04\x00\x00\x00\x00\x3b") is .None
+}
+
+test "every frame of a large GIF is made as small as its first" {
+    let .Some(a) = patch_gui.decode(gif(2800, 10, .Some(0), [(0, 5), (1, 5)])) else { assert false; return }
+    assert a.w == 1400 && a.h == 5 && a.pw == 1400 && a.ph == 5 && a.rgba.len() == 1400 * 5 * 4
+    let .Some(g) = move a.gif else { assert false; return }
+    let x = patch_gui.Anim.new(ui.ImageId { raw: 1 }, a.pw, a.ph, move g, 0)
+    assert x.advance(50) is .Some(y) && y.len() == 1400 * 5 * 4 && is_all(y, GREEN)
+}
+
+/// Pictures in a page that scrolls, by their number and how far down they are.
+fn shelf(at: Vec<(u32, f32)>, mut v: ui.View<patch_gui.Do>) {
+    v.scroll("pane", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.stack("in", ui.Box { w: .Fixed(300.0), h: .Fixed(6000.0) }) { mut v =>
+            for i in 0..at.len() {
+                v.col("at$i", ui.Box { pad: ui.Insets { left: 0.0, top: at[i].1, right: 0.0, bottom: 0.0, specified: true } }) { mut v => v.image("p", ui.Size { w: 100.0, h: 50.0 }, ui.ImageId { raw: at[i].0 }) }
+            }
+        }
+    }
+}
+
+/// A window 400 points high that isn't there.
+fn scene(at: Vec<(u32, f32)>) -> ui.Scene<patch_gui.Do> {
+    let w = ui.Scene.new<patch_gui.Do>(800.0, 400.0)
+    w.prefer(.Instant)
+    redraw(mut w, at)
+    w
+}
+
+fn redraw(mut w: ui.Scene<patch_gui.Do>, at: Vec<(u32, f32)>) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(at, mut sh, ui.OutlineText {}, { a, mut v => shelf(a, mut v) })
+}
+
+fn scroll(mut w: ui.Scene<patch_gui.Do>, by: f32) { let _ = w.eph.scroll_by(ui.key("pane"), by, 5600.0, w.now_ns) }
+
+fn shown(s: patch_gui.Anims, url: str) -> u64 { if s.get(url) is .Some(x) { x.index } else { 99 } }
+
+fn moved(mut s: patch_gui.Anims, now_ms: u64) -> Vec<str> { [x.0.clone() for x in s.tick(now_ms)] }
+
+test "a GIF that is scrolled out of sight waits, and goes on when it is back" {
+    let w = scene([(1, 2900.0)])
+    let s = patch_gui.Anims.new()
+    assert s.add("a", anim(1, small(30, 20, .Some(0)), 1000)).len() == 0
+    // It is on the page, far below what shows.
+    s.look(w)
+    for t in 0..100u64 { assert s.tick(1000 + t * 20).len() == 0 && s.next_deadline_ms() is .None }
+    assert shown(s, "a") == 0 && (if s.get("a") is .Some(x) { x.is_on_page && !x.is_in_sight } else { false })
+    // Its first row of pixels shows, and then its last.
+    for x in [(2499.0f32, false), (2.0, true), (448.0, true), (2.0, false)] {
+        scroll(mut w, x.0)
+        s.look(w)
+        assert s.next_deadline_ms().is_some() == x.1
+    }
+    scroll(mut w, -300.0)
+    s.look(w)
+    assert s.next_deadline_ms() == .Some(1020)
+    assert moved(mut s, 9000) == ["a"] && shown(s, "a") == 1 && s.next_deadline_ms() == .Some(9020)
+    assert moved(mut s, 9020) == ["a"] && shown(s, "a") == 2
+    scroll(mut w, -2000.0)
+    s.look(w)
+    assert moved(mut s, 20_000).len() == 0 && shown(s, "a") == 2 && s.next_deadline_ms() is .None
+}
+
+test "a GIF that is on a page twice moves while either is in sight" {
+    let w = scene([(1, 0.0), (1, 3000.0), (2, 1500.0)])
+    let s = patch_gui.Anims.new()
+    let _ = s.add("a", anim(1, small(9, 20, .Some(0)), 0))
+    let _ = s.add("b", anim(2, small(9, 20, .Some(0)), 0))
+    for x in [(0.0f32, "a"), (1300.0, "b"), (1600.0, "a")] {
+        scroll(mut w, x.0)
+        s.look(w)
+        assert moved(mut s, 5000 + x.0.to_u64()) == [x.1.clone()]
+    }
+    // Another page has neither.
+    redraw(mut w, [(3, 0.0)])
+    s.look(w)
+    assert s.tick(99_000).len() == 0 && s.next_deadline_ms() is .None && s.next_deadline_ms(true) is .Some(_)
+    s.clear()
+    assert s.len() == 0 && s.next_deadline_ms(true) is .None
+}
+
+test "what isn't on the page makes room for what is, the oldest first" {
+    let one = small(4, 50, .Some(0))
+    let s = patch_gui.Anims.new(one.len() * 3)
+    let w = scene([(1, 0.0), (2, 3000.0), (3, 0.0)])
+    for i in 1..=3u32 { assert s.add("$i", anim(i, one, 0)).len() == 0 }
+    s.look(w)
+    // All are on the page, in sight or not.
+    assert s.add("4", anim(4, one, 0)).len() == 0 && s.get("4") is .None && s.len() == 3
+    redraw(mut w, [(2, 3000.0)])
+    s.look(w)
+    assert s.add("4", anim(4, one, 0)) == ["1"] && s.len() == 3
+    // It hasn't been drawn yet, and stays all the same.
+    assert s.add("5", anim(5, one, 0)) == ["3"] && s.get("2") is .Some(_) && s.get("4") is .Some(_)
+    // One that wouldn't fit anyway costs nobody their place.
+    redraw(mut w, [])
+    s.look(w)
+    assert s.add("huge", anim(6, small(40, 50, .Some(0)), 0)).len() == 0 && s.get("huge") is .None && s.len() == 3
+    // The whole pictures that frames are drawn onto count too.
+    let c = patch_gui.Anims.new(1_000_000, 4 * 100)
+    assert c.add("a", anim(1, gif(10, 10, .Some(0), [(0, 5), (1, 5)]), 0)).len() == 0 && c.len() == 1
+    c.look(w)
+    assert c.add("b", anim(2, one, 0)) == ["a"] && c.len() == 1
+}
+
+/// GitHub with one picture on it.
+layer Hub(move bytes: Vec<u8>): patch.GitHub { fn send(_r: patch.Request) -> Vec<u8> fails { patch.ApiError } { bytes.clone() } }
+
+const ASSET: str = "https://github.com/user-attachments/assets/demo.gif"
+
+test "a painter lets GIFs move, but no avatars, and nothing for a picture of a page" {
+    provide { std.sys.Host } {
+        let .Ok(dir) = try std.r#test.TempDir.with_prefix("patch-anim") else { assert false; return }
+        let bytes = small(30, 50, .Some(0))
+        for x in [(ASSET, true, true), (ASSET, false, false), ("https://avatars.githubusercontent.com/u/1", true, false)] {
+            let jobs = std.sync.Channel.new<(str, u64)>(0)
+            let out = std.sync.Channel.new<patch_gui.Art>(0)
+            let _ = jobs.try_send((x.0.clone(), 7))
+            jobs.close()
+            provide { Hub(bytes.clone()) } { patch_gui.paint_worker(dir.path(), x.1, jobs, out) }
+            assert out.try_recv() is .Ok(a) && a.url == x.0 && a.gen == 7 && a.w == 1 && is_all(a.rgba, RED) && a.gif.is_some() == x.2
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move out)
+        }
+        let _ = try dir.close()
+    }
+}
+
+/// Pictures in a window that nobody sees, which goes round as the main loop does.
+struct Loop { s: patch_gui.Anims, at: Vec<(u32, f32)>, t: u64 = 0 }
+
+fn Loop.turn(mut d: Loop, mut r: ui.app.Runner<ui.app.Main, patch_gui.Do>, is_on: bool, is_new: bool) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let _ = r.next(mut d,
+        { d, mut sh =>
+            sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, 800.0, 600.0, true, patch_gui.Scale.default()))
+            if d.s.wake_ns is .Some(at) { sh.at("anim", at, .Tick) }
+        },
+        { _, d, mut v => shelf(d.at, mut v) },
+        { mut _d, move _act, mut _c => {} })
+    in_scene(mut r) { mut w => d.s.look(w) }
+    let any = d.s.play(mut r, std.sys.Clock.now() / 1_000_000, is_on, is_new)
+    if any || is_new { r.invalidate(ui.app.MAIN) }
+    any
+}
+
+fn in_scene(mut r: ui.app.Runner<ui.app.Main, patch_gui.Do>, f: (mut ui.Scene<patch_gui.Do>) -> () from { f }) {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    if move (r.take_slot(ix)) is .Some(lw) {
+        f(mut lw.session.scene)
+        r.restore_slot(ix, move lw)
+    }
+}
+
+test "only frames in sight wake a window that is asleep, and none do when nobody works in it" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let d = Loop { s: patch_gui.Anims.new(), at: [] }
+        let _ = d.turn(mut r, true, true)
+        // None where no window can open at all.
+        if !r.is_open(ui.app.MAIN) { return }
+        let .Some(a) = patch_gui.decode(gif(4, 3, .Some(0), [(0, 3), (1, 3), (2, 3)])) else { assert false; return }
+        let id = ui.ImageId.none()
+        let _ = r.with_window(ui.app.MAIN) { mut w => id = w.upload_image(a.rgba, 4, 3) }
+        let .Some(g) = move a.gif else { assert false; return }
+        assert !id.is_none() && d.s.add("a", patch_gui.Anim.new(id, 4, 3, move g, std.sys.Clock.now() / 1_000_000)).len() == 0
+        d.at = [(id.raw, 2900.0)]
+        r.set_idle_wait_ms(400)
+        // How far it scrolls first, and whether somebody works in the window: below the window, in sight,
+        // still there, below it again, and back.
+        for x in [(0.0f32, true, false), (2800.0, true, true), (0.0, false, false), (-2800.0, true, false), (2800.0, true, true)] {
+            let (by, is_on, moves) = x
+            in_scene(mut r) { mut w => scroll(mut w, by); w.scroll_moved = true; w.invalidate() }
+            // The page is new in the first turn, and the one after finds out what shows.
+            let _ = d.turn(mut r, is_on, true)
+            let _ = d.turn(mut r, is_on, false)
+            assert d.s.wake_ns.is_some() == moves
+            let seen: Vec<u64> = [shown(d.s, "a")]
+            let start = std.sys.Clock.now()
+            for _ in 0..(if moves { 8u64 } else { 1 }) { if d.turn(mut r, is_on, false) { seen.push(shown(d.s, "a")) } }
+            let ms = (std.sys.Clock.now() - start) / 1_000_000
+            // Asleep until something else happens it would take 400 for each.
+            if moves { assert seen.len() >= 6 && ms >= 30 * (seen.len() - 2) && ms < 200 * seen.len(); for i in 1..seen.len() { assert seen[i] == (seen[i - 1] + 1) % 3 } }
+            else { assert seen.len() == 1 && d.s.wake_ns is .None }
+        }
+    }
+}
+
+/// What the window asks for when it draws `url`.
+fn asks(a: patch_gui.App, url: str) -> bool {
+    let wishes = std.sync.Channel.new<str>(0)
+    let scripts = patch_gui.Scripts.none()
+    provide { patch_gui.Pictures.Loaded(a.pictures, wishes, scripts) } { let _ = patch_gui.Pictures.find(url) }
+    let is_asked = wishes.try_recv() is .Ok(x) && x == url
+    std.sync.Channel.release(move wishes)
+    is_asked
+}
+
+test "a GIF that made room is asked for again, and moves again" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let one = small(30, 20, .Some(0))
+        let app = patch_gui.App.new(.Home { search: "" }, true, 0)
+        let asked: Set<str> = Set.new()
+        let d = Loop { s: patch_gui.Anims.new(one.len()), at: [] }
+        let _ = d.turn(mut r, true, true)
+        if !r.is_open(ui.app.MAIN) { return }
+        // On a page with one, then on a page with another, and back.
+        for url in ["a", "b", "a"] {
+            assert asks(app, url) && asked.insert(url.clone())
+            let .Some(art) = patch_gui.decode(one) else { assert false; return }
+            let scripts = patch_gui.Scripts.none()
+            let _ = r.with_window(ui.app.MAIN) { mut w => patch_gui.hang(mut w, mut app, mut asked, mut d.s, patch_gui.Art { url: url.clone(), ..art.clone() }, scripts) }
+            // Nothing is left of the one before.
+            assert app.pictures.len() == 1 && asked.len() == 1 && asked.contains(url) && d.s.len() == 1 && !asks(app, url)
+            let .Some(p) = app.pictures.lookup(url) else { assert false; return }
+            d.at = [(p.id.raw, 0.0)]
+            let _ = d.turn(mut r, true, true)
+            let _ = d.turn(mut r, true, false)
+            assert d.s.wake_ns is .Some(_)
+            assert moved(mut d.s, std.sys.Clock.now() / 1_000_000 + 1000) == [url.clone()] && shown(d.s, url) >= 1
+            d.at = []
+            let _ = d.turn(mut r, true, true)
+            let _ = d.turn(mut r, true, false)
+            assert d.s.wake_ns is .None
+        }
+    }
+}
+
+test "letting go of the pictures, as for another account, lets go of what moves in them" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        let app = patch_gui.App.new(.Home { search: "" }, true, 0)
+        let asked: Set<str> = Set.new()
+        let _ = asked.insert("a")
+        app.pictures.insert("a", patch_gui.Picture { id: ui.ImageId { raw: 1 }, w: 1.0, h: 1.0 })
+        let s = patch_gui.Anims.new()
+        let _ = s.add("a", anim(1, small(2, 100, .Some(0)), 0))
+        assert !s.play(mut r, 0, true, true) && s.wake_ns is .Some(_)
+        patch_gui.drop_pictures(mut r, mut app, mut asked, mut s)
+        assert app.pictures.len() == 0 && asked.len() == 0 && s.len() == 0 && s.wake_ns is .None
+        assert !s.play(mut r, 99_000, true, true) && s.wake_ns is .None
+    }
+}

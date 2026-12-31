@@ -45,7 +45,8 @@ pub enum Block {
     Alert { kind: AlertKind, blocks: Vec<Block> }
     Table { rows: Vec<Vec<Cell>> }
     Rule
-    Details { summary: Vec<Inline>, blocks: Vec<Block> }
+    Details { summary: Vec<Inline>, blocks: Vec<Block>, open: bool = false }
+    Video { url: str, poster: str, title: str, side: Side, width: u32, height: u32 }
 }
 
 pub struct Doc { pub blocks: Vec<Block> }
@@ -96,6 +97,18 @@ pub fn Place.image(at: Place, src: str) -> str {
     }
     let path = path_from(at.dir, src)
     if path.is_empty() { src.clone() } else { file_url(at.repo, at.rev, path) }
+}
+
+/// A video's whole address, suitable for opening in a browser. One inside the repository becomes
+/// its raw address on github.com rather than a Contents API endpoint.
+pub fn Place.video(at: Place, src: str) -> str {
+    if src.is_empty() || src.starts_with("#") || src.starts_with("?") || has_scheme(src) { return src.clone() }
+    if src.starts_with("//") { return "https:$src" }
+    if src.starts_with("/") { return "https://github.com$src" }
+    let path = path_from(at.dir, src)
+    if path.is_empty() { return src.clone() }
+    let rev = if at.rev.is_empty() { "HEAD" } else { encoded(at.rev) }
+    "https://github.com/${at.repo.slug()}/raw/$rev/${encoded(path)}"
 }
 
 /// `REV/path`, as addresses on github.com end.
@@ -163,11 +176,14 @@ priv fn images_in(blocks: Vec<Block>, mut out: Vec<str>) {
             .Heading { text, .. } | .Para { text, .. } => images_of(text, mut out)
             .List { items, .. } => { for i in items { images_in(i.blocks, mut out) } }
             .Quote { blocks: inner } | .Alert { blocks: inner, .. } => images_in(inner, mut out)
-            .Details { summary, blocks: inner } => {
+            .Details { summary, blocks: inner, .. } => {
                 images_of(summary, mut out)
                 images_in(inner, mut out)
             }
             .Table { rows } => { for row in rows { for c in row { images_of(c.text, mut out) } } }
+            .Video { poster, .. } => {
+                if !poster.is_empty() && !out.contains(poster) { out.push(poster.clone()) }
+            }
             .Code { .. } | .Rule => {}
         }
     }
@@ -181,7 +197,7 @@ priv fn images_of(text: Vec<Inline>, mut out: Vec<str>) {
 
 // The reader. GitHub's HTML is balanced, so one pass with the names of the open elements is enough.
 
-priv struct Reader { src: str, at: u64 = 0, place: Option<Place> = Option.None }
+priv struct Reader { src: str, at: u64 = 0, place: Option<Place> = Option.None, video_fallback: str = "" }
 
 /// One tag or run of text. `attrs` is the tag's inside after its name.
 priv enum Token {
@@ -222,38 +238,51 @@ priv fn next(mut p: Reader) -> Token {
     if body.starts_with("/") { return .Close { name: std.text.ascii_lower_str(body[1..body.len()].trim()) } }
     if body.starts_with("!") || body.is_empty() { return next(mut p) }
     let end: u64 = 0
-    while end < body.len() && body.byte(end) != ' ' && body.byte(end) != '\n' && body.byte(end) != '/' { end += 1 }
+    while end < body.len() && !is_attr_space(body.byte(end)) && body.byte(end) != '/' { end += 1 }
     let name = std.text.ascii_lower_str(body[0..end].clone())
     let alone = body.ends_with("/") || is_void(name)
     .Open { name, attrs: body[end..body.len()].clone(), alone }
 }
 
+priv fn is_attr_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
 priv fn is_void(name: str) -> bool {
     match name {
-        "br" | "img" | "hr" | "input" | "source" | "wbr" | "col" | "meta" | "link" => true
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr" => true
         _ => false
     }
 }
 
-/// An attribute's value, decoded. Attribute names match from a space so `src` never finds `data-src`.
+/// An attribute's value, decoded. Parsed attribute by attribute so `src` never matches `data-src`
+/// and words inside another attribute's quotes never match.
 priv fn attr(attrs: str, name: str) -> Option<str> {
-    let from: u64 = 0
-    while (try attrs.find_from(name, from)).ok() is .Some(i) {
-        let end = i + name.len()
-        let starts = i == 0 || attrs.byte(i - 1) == ' ' || attrs.byte(i - 1) == '\n'
-        if starts && end < attrs.len() && attrs.byte(end) == '=' && end + 1 < attrs.len() {
-            let q = attrs.byte(end + 1)
-            if q == '"' || q == '\'' {
-                let close = end + 2
-                while close < attrs.len() && attrs.byte(close) != q { close += 1 }
-                return .Some(html.decode_entities(attrs[(end + 2)..close].clone()))
+    let i: u64 = 0
+    let n = attrs.len()
+    while i < n {
+        while i < n && is_attr_space(attrs.byte(i)) { i += 1 }
+        if i >= n || attrs.byte(i) == '/' { break }
+        let k0 = i
+        while i < n && !is_attr_space(attrs.byte(i)) && attrs.byte(i) != '=' && attrs.byte(i) != '/' { i += 1 }
+        let key = std.text.ascii_lower_str(attrs[k0..i].clone())
+        while i < n && is_attr_space(attrs.byte(i)) { i += 1 }
+        let val = ""
+        if i < n && attrs.byte(i) == '=' {
+            i += 1
+            while i < n && is_attr_space(attrs.byte(i)) { i += 1 }
+            if i < n && (attrs.byte(i) == '"' || attrs.byte(i) == '\'') {
+                let q = attrs.byte(i)
+                i += 1
+                let v0 = i
+                while i < n && attrs.byte(i) != q { i += 1 }
+                val = html.decode_entities(attrs[v0..i].clone())
+                if i < n { i += 1 }
+            } else {
+                let v0 = i
+                while i < n && !is_attr_space(attrs.byte(i)) { i += 1 }
+                val = html.decode_entities(attrs[v0..i].clone())
             }
-            let stop = end + 1
-            while stop < attrs.len() && attrs.byte(stop) != ' ' { stop += 1 }
-            return .Some(attrs[(end + 1)..stop].clone())
         }
-        if starts && (end == attrs.len() || attrs.byte(end) == ' ') { return .Some("") }
-        from = end
+        if key == name { return .Some(val) }
     }
     .None
 }
@@ -313,7 +342,7 @@ priv fn read_blocks(mut p: Reader, until: str, side: Side, depth: u64) -> Vec<Bl
                 }
                 loose.finish(mut out, side)
                 if depth > MAX_DEPTH { if !alone { skip(mut p, name) }; continue }
-                read_block(mut p, name, attrs, side, depth, mut out)
+                read_block(mut p, name, attrs, alone, side, depth, mut out)
             }
         }
     }
@@ -321,7 +350,7 @@ priv fn read_blocks(mut p: Reader, until: str, side: Side, depth: u64) -> Vec<Bl
     out
 }
 
-priv fn read_block(mut p: Reader, name: str, attrs: str, side: Side, depth: u64, mut out: Vec<Block>) {
+priv fn read_block(mut p: Reader, name: str, attrs: str, alone: bool, side: Side, depth: u64, mut out: Vec<Block>) {
     match name {
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             let f = Flow {}
@@ -333,21 +362,25 @@ priv fn read_block(mut p: Reader, name: str, attrs: str, side: Side, depth: u64,
         }
         "p" => {
             // An alert's kind already says its title.
-            if has_class(attrs, "markdown-alert-title") { skip(mut p, "p"); return }
+            if has_class(attrs, "markdown-alert-title") { if !alone { skip(mut p, "p") }; return }
             let s = side_of(attrs, side)
-            for b in move read_blocks(mut p, "p", s, depth + 1) { out.push(move b) }
+            if !alone { for b in move read_blocks(mut p, "p", s, depth + 1) { out.push(move b) } }
         }
-        "pre" => out.push(.Code { lines: read_pre(mut p) })
-        "ul" | "ol" => out.push(read_list(mut p, name, attrs, side, depth))
-        "blockquote" => out.push(.Quote { blocks: read_blocks(mut p, "blockquote", side, depth + 1) })
+        "pre" => if !alone { out.push(.Code { lines: read_pre(mut p) }) }
+        "ul" | "ol" => if !alone { out.push(read_list(mut p, name, attrs, side, depth)) }
+        "blockquote" => if !alone { out.push(.Quote { blocks: read_blocks(mut p, "blockquote", side, depth + 1) }) }
         "table" => {
-            let rows = read_table(mut p)
-            if rows.len() > 0 { out.push(.Table { rows }) }
+            if !alone {
+                let rows = read_table(mut p)
+                if rows.len() > 0 { out.push(.Table { rows }) }
+            }
         }
         "hr" => out.push(.Rule)
-        "details" => out.push(read_details(mut p, side, depth))
-        "svg" | "style" | "script" | "template" | "math-renderer" => skip(mut p, name)
+        "details" => out.push(read_details(mut p, attrs, alone, side, depth))
+        "video" => read_video(mut p, attrs, alone, side, depth, mut out)
+        "svg" | "style" | "script" | "template" | "math-renderer" => { if !alone { skip(mut p, name) } }
         "div" | "section" => {
+            if alone { return }
             if alert_of(attrs) is .Some(kind) {
                 out.push(.Alert { kind, blocks: read_blocks(mut p, name, side, depth + 1) })
                 return
@@ -355,7 +388,7 @@ priv fn read_block(mut p: Reader, name: str, attrs: str, side: Side, depth: u64,
             for b in move read_blocks(mut p, name, side_of(attrs, side), depth + 1) { out.push(move b) }
         }
         _ => {
-            if !is_void(name) {
+            if !alone {
                 for b in move read_blocks(mut p, name, side_of(attrs, side), depth + 1) { out.push(move b) }
             }
         }
@@ -425,22 +458,186 @@ priv fn read_table(mut p: Reader) -> Vec<Vec<Cell>> {
     rows
 }
 
-priv fn read_details(mut p: Reader, side: Side, depth: u64) -> Block {
+priv fn read_details(mut p: Reader, attrs: str, alone: bool, side: Side, depth: u64) -> Block {
+    let open = attr(attrs, "open") is .Some(_)
     let summary = Flow {}
+    let has_summary = false
+    if alone {
+        summary.words("Details")
+        return .Details { summary: move summary.text, blocks: [], open }
+    }
+    let prev_fallback = p.video_fallback.clone()
+    p.video_fallback = ""
     let back = p.at
     let first = next(mut p)
-    if first is .Words { .. } {
-        back = p.at
-        first = next(mut p)
+    loop {
+        if first is .Words { text } && text.trim().is_empty() {
+            back = p.at
+            first = next(mut p)
+        } else {
+            break
+        }
     }
-    if first is .Open { name, .. } && name == "summary" {
-        read_inline(mut p, mut summary, 0, "", "summary")
+    if first is .Open { name, alone: sa, .. } && name == "summary" {
+        has_summary = true
+        if !sa { read_inline(mut p, mut summary, 0, "", "summary") }
     } else {
         p.at = back
         summary.words("Details")
     }
     summary.trim()
-    .Details { summary: move summary.text, blocks: read_blocks(mut p, "details", side, depth + 1) }
+    if has_summary { p.video_fallback = plain(summary.text).trim().clone() }
+    let blocks = read_blocks(mut p, "details", side, depth + 1)
+    p.video_fallback = prev_fallback
+    .Details { summary: move summary.text, blocks, open }
+}
+
+priv fn read_video(mut p: Reader, attrs: str, alone: bool, side: Side, depth: u64, mut out: Vec<Block>) {
+    let s = side_of(attrs, side)
+    let url = scan_video_url(mut p, attrs, alone)
+    if url.is_empty() {
+        if !alone {
+            for b in move read_blocks(mut p, "video", s, depth + 1) { out.push(move b) }
+        }
+        return
+    }
+    let poster = resolve_poster_url(p.place, attr(attrs, "poster") ?? "")
+    let title = video_title(attrs, url, p.video_fallback)
+    out.push(.Video {
+        url, poster, title, side: s,
+        width: number(attrs, "width"), height: number(attrs, "height"),
+    })
+}
+
+/// Finds the first valid video URL on `<video>` or its direct `<source>` children and advances past
+/// `</video>` when `!alone`. If no valid URL is found and `!alone`, rewinds to right after `<video>`.
+priv fn scan_video_url(mut p: Reader, attrs: str, alone: bool) -> str {
+    let url = resolve_video_url(p.place, attr(attrs, "src") ?? "")
+    if url.is_empty() { url = resolve_video_url(p.place, attr(attrs, "data-canonical-src") ?? "") }
+    let body_start = p.at
+    if !alone {
+        let open: Vec<str> = ["video"]
+        while open.len() > 0 {
+            match next(mut p) {
+                .Open { name, attrs: sa, alone: a } => {
+                    if name == "template" || name == "script" || name == "style" || name == "svg" || name == "picture" {
+                        if !a { skip(mut p, name) }
+                    } else if open.len() == 1 && name == "source" {
+                        if url.is_empty() {
+                            url = resolve_video_url(p.place, attr(sa, "src") ?? "")
+                            if url.is_empty() { url = resolve_video_url(p.place, attr(sa, "data-canonical-src") ?? "") }
+                        }
+                    } else if !a {
+                        open.push(name)
+                    }
+                }
+                .Close { name } => {
+                    let at = open.len()
+                    while at > 0 && open[at - 1] != name { at -= 1 }
+                    if at > 0 { open.truncate(at - 1) }
+                }
+                .Words { .. } => {}
+                .End => break
+            }
+        }
+    }
+    if url.is_empty() && !alone { p.at = body_start }
+    url
+}
+
+/// Resolves a video URL against `place` (using browser-accessible raw URLs) and allows only
+/// `https://` / `http://` URLs with a non-empty host authority.
+priv fn resolve_video_url(place: Option<Place>, raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.is_empty() { return "" }
+    let url = if place is .Some(pl) { pl.video(s) }
+        else if s.starts_with("//") { "https:$s" }
+        else { s }
+    normalize_http_url(url)
+}
+
+/// Resolves a video poster URL against `place` (using `Place.image`) and allows only `https://` /
+/// `http://` URLs with a non-empty host authority.
+priv fn resolve_poster_url(place: Option<Place>, raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.is_empty() { return "" }
+    let url = if place is .Some(pl) { pl.image(s) }
+        else if s.starts_with("//") { "https:$s" }
+        else { s }
+    normalize_http_url(url)
+}
+
+/// Normalizes an `http://` or `https://` scheme to lowercase and rejects URLs without a host.
+priv fn normalize_http_url(url: str) -> str {
+    let low = std.text.ascii_lower_str(url)
+    let prefix = if low.starts_with("https://") { "https://" }
+        else if low.starts_with("http://") { "http://" }
+        else { return "" }
+    let rest = url[prefix.len()..url.len()].clone()
+    if !has_authority_host(rest) { return "" }
+    "$prefix$rest"
+}
+
+priv fn has_authority_host(rest: str) -> bool {
+    let end: u64 = 0
+    while end < rest.len() {
+        let c = rest.byte(end)
+        if c == '/' || c == '?' || c == '#' || c == '\\' { break }
+        if is_attr_space(c) { return false }
+        end += 1
+    }
+    if end == 0 { return false }
+    let auth: view str = rest[0..end]
+    let host_start: u64 = 0
+    for i in 0..auth.len() {
+        if auth.byte(i) == '@' { host_start = i + 1 }
+    }
+    if host_start >= auth.len() { return false }
+    if auth.byte(host_start) == '[' {
+        let close = host_start + 1
+        while close < auth.len() && auth.byte(close) != ']' { close += 1 }
+        return close < auth.len() && close > host_start + 1
+    }
+    let host_end = host_start
+    while host_end < auth.len() && auth.byte(host_end) != ':' { host_end += 1 }
+    host_end > host_start
+}
+
+priv fn video_title(attrs: str, url: str, fallback: str) -> str {
+    let explicit = (attr(attrs, "title") ?? "").trim().clone()
+    if !explicit.is_empty() { return explicit }
+    let label = (attr(attrs, "aria-label") ?? "").trim().clone()
+    if !label.is_empty() { return label }
+    let file = video_filename(url)
+    if !file.is_empty() { return file }
+    if !fallback.is_empty() { fallback.clone() } else { "Video" }
+}
+
+priv fn video_filename(url: str) -> str {
+    let end: u64 = 0
+    while end < url.len() && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let bare = url[0..end].clone()
+    let scheme_end = bare.find("://") catch { _ => return "" }
+    let path_start = bare.find_from("/", scheme_end + 3) catch { _ => return "" }
+    let slash = bare.len()
+    while slash > path_start && bare.byte(slash - 1) != '/' { slash -= 1 }
+    let raw = bare[slash..bare.len()].clone()
+    if raw.is_empty() { return "" }
+    let name = decoded(raw).trim().clone()
+    let inner_slash = name.len()
+    while inner_slash > 0 && name.byte(inner_slash - 1) != '/' { inner_slash -= 1 }
+    if inner_slash > 0 { name = name[inner_slash..name.len()].clone() }
+    if has_video_ext(name) { name } else { "" }
+}
+
+priv fn has_video_ext(name: str) -> bool {
+    let dot = name.len()
+    while dot > 0 && name.byte(dot - 1) != '.' { dot -= 1 }
+    if dot <= 1 || dot >= name.len() { return false }
+    match std.text.ascii_lower_str(name[dot..name.len()].clone()) {
+        "mp4" | "m4v" | "mov" | "webm" | "ogv" | "ogg" | "mkv" | "avi" | "mpeg" | "mpg" | "3gp" | "wmv" | "flv" | "m3u8" | "gifv" => true
+        _ => false
+    }
 }
 
 /// A code block. GitHub has already highlighted it: each `pl-` class is a tone.
@@ -540,6 +737,7 @@ priv fn Flow.trim(mut f: Flow) {
         if !blank { break }
         f.text.truncate(n - 1)
     }
+    f.trim_space()
 }
 
 priv fn Flow.finish(mut f: Flow, mut out: Vec<Block>, side: Side) {
@@ -607,6 +805,22 @@ priv fn read_inline(mut p: Reader, mut f: Flow, marks0: u8, link0: str, until: s
                         continue
                     }
                     "svg" | "style" | "script" | "template" | "math-renderer" | "tool-tip" => { if !alone { skip(mut p, name) }; continue }
+                    "video" => {
+                        if !is_leaf(until) {
+                            p.at = back
+                            return
+                        }
+                        let url = scan_video_url(mut p, attrs, alone)
+                        if !url.is_empty() {
+                            f.put(video_title(attrs, url, p.video_fallback), m, url)
+                            continue
+                        }
+                        if alone { continue }
+                        names.push(name)
+                        marks.push(m)
+                        links.push(l)
+                        continue
+                    }
                     _ => {}
                 }
                 if alone { continue }
