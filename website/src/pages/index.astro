@@ -25,7 +25,7 @@ const winCmd = `irm https://${host}/install.ps1 | iex`
   <div id="felt" aria-hidden="true"><i></i></div>
   <canvas id="cloth" aria-hidden="true"></canvas>
   <h1>Patch. Fully native GitHub client.</h1>
-  <img class="at" id="logo" src="/icon.svg" width="110" height="110" alt="">
+  <img class="at" id="logo" src="/icon.svg" width="90" height="90" alt="">
   <nav class="at" id="nav"><a href="https://blood-lang.org">Blood</a><a href="https://github.com/smrdotgg/patch">GitHub</a></nav>
   <p class="at name sys" id="mac">macOS</p><p class="at name sys" id="linux">Linux</p><p class="at name sys" id="windows">Windows</p>
   {version ? (
@@ -61,8 +61,8 @@ sew({
     document.querySelectorAll(".made").forEach(e => e.remove())
     const { m, inner, small, C, W } = s, u = small ? 1 : Math.max(1, Math.min(1.35, W / 1440))
     let y = small ? 6 : 4
-    // The app's icon, 11 cells square, so that the 7 of the word and the links sit on its middle
-    s.place("#logo", m, y, 11); s.word("Patch", m + 15, y + 2, 1, "k"); s.right("#nav", y + 5.5 - $("#nav").offsetHeight / C / 2); y += small ? 17 : 16
+    // The app's icon, 9 cells square, so that the 7 of the word and the links sit on its middle
+    s.place("#logo", m, y, 9); s.word("Patch", m + 12, y + 1, 1, "k"); s.right("#nav", y + 4.5 - $("#nav").offsetHeight / C / 2); y += small ? 15 : 14
     for (const [l, t] of small ? [["Fully", "r"], ["native", "r"], ["GitHub", "k"], ["client.", "k"]] : [["Fully native", "r"], ["GitHub client.", "k"]]) { s.word(l, m, y, 2, t, 1, true); y += 18 }
 
     const z = small ? 1 : .75, gap = small ? (inner - 45) / 2 : 9; let x = small ? m + 3 : m
