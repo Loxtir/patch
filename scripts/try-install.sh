@@ -215,6 +215,29 @@ case "$(uname -s)/$(uname -m)" in
       echo "::error::special-path uninstall left files behind"
       exit 1
     fi
+
+    echo "--- linux install with unset SHELL"
+    no_shell_home="$web/no-shell-home"
+    mkdir -p "$no_shell_home"
+    curl -fsSL "$at/install.sh" | env -u SHELL -u XDG_DATA_HOME HOME="$no_shell_home" sh > /dev/null || {
+      echo "::error::install failed with SHELL unset"
+      exit 1
+    }
+    [ -r "$no_shell_home/.profile" ] || { echo "::error::expected $no_shell_home/.profile to be created when SHELL is unset"; exit 1; }
+    grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' "$no_shell_home/.profile" || {
+      echo "::error::$no_shell_home/.profile missing PATH export for \$HOME/.local/bin"
+      cat "$no_shell_home/.profile"
+      exit 1
+    }
+    check_linux_desktop "$no_shell_home/.local/bin" "$no_shell_home/.local/share"
+    curl -fsSL "$at/install.sh" | env -u SHELL -u XDG_DATA_HOME HOME="$no_shell_home" sh -s -- --uninstall > /dev/null || {
+      echo "::error::uninstall failed with SHELL unset"
+      exit 1
+    }
+    if [ -e "$no_shell_home/.local/bin/patch-gui" ] || [ -e "$no_shell_home/.local/share/applications/patch-gui.desktop" ] || [ -e "$no_shell_home/.local/share/icons/hicolor/scalable/apps/patch-gui.svg" ]; then
+      echo "::error::unset-SHELL uninstall left files behind"
+      exit 1
+    fi
     ;;
 esac
 
