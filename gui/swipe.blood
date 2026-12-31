@@ -94,10 +94,11 @@ pub fn App.swipe_by(mut a: App, dx: f32, at: u64) {
     if a.swipe.step(dx, at) is .Some(turn) { a.act(turn) }
 }
 
-/// Makes the last thing drawn listen for sideways swipes. Everything else still scrolls the page: an
-/// event that is passed on can't send anything, so one that ends a swipe is noted in `crossed`.
+/// Makes the last thing drawn listen for sideways swipes, and for the middle button (see
+/// `autoscroll_reply`). Everything else still scrolls the page: an event that is passed on can't send
+/// anything, so one that ends a swipe is noted in `crossed`.
 pub fn on_swipe(a: App, mut v: ui.View<Do>) {
-    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+    v.on_input_masked(ui.InputMask.of(.Wheel).with(.Down).with(.Up)) { move e =>
         match e.kind {
             .Wheel { dx, dy, precise } => {
                 if is_swipe(dx, dy, precise) {
@@ -108,7 +109,7 @@ pub fn on_swipe(a: App, mut v: ui.View<Do>) {
                 if is_crossing(dx, dy, precise) { a.crossed.set(true) }
                 .Pass
             }
-            _ => .Pass
+            _ => if a.is_floating() { .Pass } else { autoscroll_reply(e) }
         }
     }
 }

@@ -1,0 +1,118 @@
+namespace patch_gui.autoscroll_tests
+
+const MS: u64 = 1_000_000
+
+/// The form of a new issue in a window too low for it.
+fn low() -> patch_gui.new_issue_tests.Desk {
+    let d = patch_gui.new_issue_tests.open_on(patch_gui.new_issue_tests.form(), 1280.0, .Mine)
+    d.w = ui.Scene.open<patch_gui.Do>(4096, 1280.0, 400.0)
+    d.w.prefer(.Instant)
+    d.a.h = 400.0
+    d.load()
+    d
+}
+
+fn down(d: patch_gui.new_issue_tests.Desk) -> f32 { d.w.eph.scroll_of(ui.key("root").child("page${d.a.visit}")) }
+
+/// Presses the middle button beside the form, and does what the main loop does after that.
+fn begin(mut d: patch_gui.new_issue_tests.Desk) {
+    d.press(10.0, 200.0, .Middle)
+    let _ = d.a.autoscroll_step(mut d.w, d.w.now_ns)
+}
+
+/// Whether the main loop goes on drawing by itself.
+fn is_moving(d: patch_gui.new_issue_tests.Desk) -> bool { if d.a.autoscroll is .Some(s) { s.is_moving } else { false } }
+
+/// Lets `n` frames pass on a screen of 360 Hz, and says how many of them moved the page.
+fn frames(mut d: patch_gui.new_issue_tests.Desk, n: u64) -> u64 {
+    let moved: u64 = 0
+    for _ in 0..n {
+        let was = down(d)
+        d.put(.Tick { now_ns: d.w.now_ns + 2_777_778 }, .Left)
+        let _ = d.a.autoscroll_step(mut d.w, d.w.now_ns)
+        if down(d) != was { moved += 1 }
+    }
+    moved
+}
+
+test "the page is faster the further away the pointer is, and still near the start" {
+    assert patch_gui.autoscroll_speed(0.0) == 0.0
+    assert patch_gui.autoscroll_speed(patch_gui.AUTOSCROLL_STILL) == 0.0
+    assert patch_gui.autoscroll_speed(-patch_gui.AUTOSCROLL_STILL) == 0.0
+    assert patch_gui.autoscroll_speed(50.0) > 0.0
+    assert patch_gui.autoscroll_speed(100.0) > patch_gui.autoscroll_speed(50.0)
+    assert patch_gui.autoscroll_speed(-100.0) == -patch_gui.autoscroll_speed(100.0)
+}
+
+test "a middle click scrolls towards the pointer in every frame, until the next click" {
+    let d = low()
+    begin(mut d)
+    assert d.a.autoscroll is .Some(_)
+    assert frames(mut d, 5) == 0 && !is_moving(d)
+    d.put(.Move { x: 10.0, y: 300.0 }, .Left)
+    assert frames(mut d, 20) == 20 && is_moving(d)
+    let far = down(d)
+    d.put(.Move { x: 10.0, y: 100.0 }, .Left)
+    assert frames(mut d, 5) == 5 && down(d) < far
+    d.press(10.0, 100.0, .Middle)
+    assert d.a.autoscroll is .None
+    assert frames(mut d, 5) == 0
+}
+
+test "a step too short to move the page doesn't let the window sleep" {
+    let d = low()
+    begin(mut d)
+    d.put(.Move { x: 10.0, y: 300.0 }, .Left)
+    let _ = d.a.autoscroll_step(mut d.w, d.w.now_ns)
+    assert down(d) == 0.0 && is_moving(d)
+}
+
+test "holding the middle button scrolls until it is let go" {
+    let d = low()
+    d.put(.Move { x: 10.0, y: 200.0 }, .Middle)
+    d.put(.Down { x: 10.0, y: 200.0 }, .Middle)
+    let _ = d.a.autoscroll_step(mut d.w, d.w.now_ns)
+    d.put(.Move { x: 10.0, y: 300.0 }, .Middle)
+    assert frames(mut d, 5) == 5
+    d.put(.Up { x: 10.0, y: 300.0 }, .Middle)
+    assert d.a.autoscroll is .None
+}
+
+test "a click, the wheel, Escape and another page end it, and the click does nothing else" {
+    for how in 0..4 {
+        let d = low()
+        begin(mut d)
+        assert d.a.autoscroll is .Some(_)
+        let page = d.a.page.clone()
+        let menu = d.w.rect_of(ui.key("root").child("top").child("Theme").child("open")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert menu.w > 0.0
+        match how {
+            0 => { d.press(menu.x + 4.0, menu.y + 4.0, .Left); assert d.a.menu == .None && d.a.page == page }
+            1 => d.put(.Wheel { x: 10.0, y: 200.0, dx: 0.0, dy: 30.0 }, .Left)
+            2 => d.key(.Escape, ui.Mods {})
+            _ => d.a.act(.Go { page: .Home { search: "" } })
+        }
+        assert d.a.autoscroll is .None
+    }
+}
+
+test "it stops at both ends of the page, and doesn't start where nothing scrolls" {
+    let d = low()
+    begin(mut d)
+    d.put(.Move { x: 10.0, y: 390.0 }, .Left)
+    let _ = frames(mut d, 2_000)
+    let end = down(d)
+    assert end > 0.0 && frames(mut d, 5) == 0 && !is_moving(d)
+    d.put(.Move { x: 10.0, y: 1.0 }, .Left)
+    let _ = frames(mut d, 2_000)
+    assert down(d) == 0.0 && frames(mut d, 5) == 0
+    // The top bar isn't the page.
+    let d = low()
+    d.press(400.0, 3.0, .Middle)
+    let _ = d.a.autoscroll_step(mut d.w, d.w.now_ns)
+    assert d.a.autoscroll is .None
+    // All of this one shows.
+    let d = patch_gui.new_issue_tests.open_on(patch_gui.new_issue_tests.form(), 1280.0, .Mine)
+    d.press(10.0, 800.0, .Middle)
+    assert d.a.autoscroll_step(mut d.w, d.w.now_ns) && d.a.autoscroll is .None
+}

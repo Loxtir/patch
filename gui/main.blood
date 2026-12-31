@@ -351,6 +351,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 }
                 // The system's theme changes while nothing else happens here.
                 if s.theme_mode == .Auto && flags.shot.is_empty() { sh.every("theme", std.time.seconds(THEME_EVERY_S), .Tick) }
+                // Doesn't wait for anything to happen. Showing the frame waits for the screen.
+                if s.autoscroll is .Some(x) && x.is_moving { sh.frame() }
                 if anims.wake_ns is .Some(at) { sh.at("anim", at, .Tick) }
                 if s.is_live() { sh.every("live", std.time.seconds(5), .Poll) }
             },
@@ -369,6 +371,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         // Before anything is measured below.
         zoom.watch(mut r, a.now_ms)
         if zoom.apply(mut r, mut a, mut ruler) { changed = true; caret = .None }
+        if autoscroll(mut r, mut a) { changed = true }
         while move (news.try_recv()) is .Ok(u) { a.hear(move u); changed = true }
         while move (themes.try_recv()) is .Ok(dark) {
             theme_sync_until_ms = 0
@@ -592,7 +595,7 @@ priv fn drop_queued(mut a: App, jobs: std.sync.Channel<(patch.Query, u64)>, ahea
 }
 
 /// The scrolling part of the window, on the page that is shown.
-priv fn pane(visit: u64) -> ui.Id { ui.key("root").child("page$visit") }
+pub fn pane(visit: u64) -> ui.Id { ui.key("root").child("page$visit") }
 
 priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, y: f32) {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
@@ -638,6 +641,18 @@ priv fn look(mut r: ui.app.Runner<ui.app.Main, Do>, mut anims: Anims) {
     }
 }
 
+/// Moves the page after the pointer, while the middle button asks for that. True when it has to be drawn again.
+priv fn autoscroll(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool needs { ui.WindowHost } {
+    if a.autoscroll is .None { return false }
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let ended = false
+    if move (r.take_slot(ix)) is .Some(lw) {
+        ended = a.autoscroll_step(mut lw.session.scene, ui.WindowHost.now_ns())
+        r.restore_slot(ix, move lw)
+    }
+    ended
+}
+
 /// Gives the pointer the shape for what is under it.
 priv fn point(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) needs { ui.WindowHost } {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
@@ -645,7 +660,7 @@ priv fn point(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) needs { ui.Wind
         // The window takes a press back without a word when what was pressed is gone.
         if lw.session.scene.eph.input_grip is .None { a.selection.pressed = false }
         // Over a link too, once text is being selected.
-        let _ = lw.sh.set_cursor(if a.selection.pressed && a.selection.moved { .Text } else { cursor_on(lw.session.scene) })
+        let _ = lw.sh.set_cursor(if a.autoscroll is .Some(_) { .ResizeNS } else if a.selection.pressed && a.selection.moved { .Text } else { cursor_on(lw.session.scene) })
         r.restore_slot(ix, move lw)
     }
 }
@@ -669,7 +684,7 @@ priv fn caret_in(mut r: ui.app.Runner<ui.app.Main, Do>, a: App) -> Option<ui.Rec
 }
 
 /// How far a pane can scroll.
-priv fn content_h(w: ui.Scene<Do>, id: ui.Id) -> Option<f32> {
+pub fn content_h(w: ui.Scene<Do>, id: ui.Id) -> Option<f32> {
     let port = w.slab.v.decl.find(id)?
     let all = w.slab.v.decl.find(id.child("in"))?
     .Some(std.num.max(w.slab.laid.target[all.to_u64()].h - w.slab.laid.target[port.to_u64()].h, 0.0))

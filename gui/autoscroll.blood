@@ -1,0 +1,89 @@
+/// The middle button scrolls the page, as in a browser: press it, and the page moves towards the pointer,
+/// faster the further that is from where it was pressed. Another press, a turn of the wheel or Escape
+/// ends it. So does letting go of the button, if the pointer moved away while it was held.
+namespace patch_gui
+
+/// This near to where the button was pressed, in points, the page lies still.
+pub const AUTOSCROLL_STILL: f32 = 15.0
+/// Points a second, for each squared point further away than that.
+priv const AUTOSCROLL_GAIN: f32 = 0.025
+/// The longest step in time, in nanoseconds. A window that slept doesn't catch up.
+priv const AUTOSCROLL_STEP_NS: u64 = 50_000_000
+priv const AUTOSCROLL_MARK: f32 = 32.0
+
+/// Where the button was pressed, and when the page last moved for it: 0 before the first time. While it
+/// `is_moving` the window has to draw one frame after the other, which nothing else makes it do.
+@derive(Copy)
+pub struct Autoscroll { pub x: f32, pub y: f32, pub at: u64 = 0, pub is_moving: bool = false }
+
+/// How fast the page moves, in points a second, with the pointer `dy` below where the button was pressed.
+pub fn autoscroll_speed(dy: f32) -> f32 {
+    let far = std.f32.abs(dy) - AUTOSCROLL_STILL
+    if !(far > 0.0) { return 0.0 }
+    let speed = far * far * AUTOSCROLL_GAIN
+    if dy < 0.0 { -speed } else { speed }
+}
+
+/// The button was let go. After a click the page goes on moving, and after a drag it stops.
+pub fn App.autoscroll_up(mut a: App, x: f32, y: f32) {
+    let .Some(s) = a.autoscroll else { return }
+    if std.f32.abs(x - s.x) > AUTOSCROLL_STILL || std.f32.abs(y - s.y) > AUTOSCROLL_STILL { a.autoscroll = .None }
+}
+
+/// Moves the page for the time since the last frame. `now_ns` is the window's clock. True when there is
+/// nothing to scroll there, which ends it.
+pub fn App.autoscroll_step(mut a: App, mut w: ui.Scene<Do>, now_ns: u64) -> bool {
+    let .Some(s) = a.autoscroll else { return false }
+    let id = pane(a.visit)
+    let most = content_h(w, id) ?? 0.0
+    let now = std.num.max(now_ns, 1)
+    if s.at == 0 {
+        let is_on_page = if w.rect_of(id) is .Some(r) { s.x >= r.x && s.x < r.x + r.w && s.y >= r.y && s.y < r.y + r.h } else { false }
+        if !is_on_page || most <= 0.0 { a.autoscroll = .None; return true }
+        s.at = now
+        a.autoscroll = .Some(s)
+        return false
+    }
+    let speed = autoscroll_speed(w.eph.pointer_y - s.y)
+    let top = w.eph.scroll_of(id)
+    s.is_moving = speed < 0.0 && top > 0.0 || speed > 0.0 && top < most
+    let is_moved = !s.is_moving
+    if s.is_moving {
+        let by = speed * std.num.min(std.u64.saturating_sub(now, s.at), AUTOSCROLL_STEP_NS).to_f32() / 1_000_000_000.0
+        w.pending = w.pending.join(ui.engine.FrameKind.Paint)
+        if w.eph.scroll_by(id, by, most, w.now_ns) { w.scroll_moved = true; is_moved = true }
+    }
+    // Too little to move it yet adds up until the next frame.
+    if is_moved { s.at = now }
+    a.autoscroll = .Some(s)
+    false
+}
+
+/// What the window, and text that can be selected, do with the middle button. Links and buttons take it.
+pub fn autoscroll_reply(e: ui.InputEvent) -> ui.Reply<Do> {
+    let (x, y) = (e.rect.x + e.x, e.rect.y + e.y)
+    match e.kind {
+        .Down { button: .Middle, .. } => .Send(.Autoscroll { x, y })
+        .Up { button: .Middle } => .Send(.AutoscrollUp { x, y })
+        _ => .Pass
+    }
+}
+
+/// The sign where the button was pressed. It lies over the whole window, so that the press that ends this
+/// does nothing else. Like the backdrop, it has to be drawn first to be at the top.
+pub fn autoscroll_sign(mut v: ui.View<Do>, l: Look, s: Autoscroll) needs { Pictures, Targets } {
+    v.col("autoscroll", ui.Box { w: .Fill, h: .Fixed(0.0) }) { mut v =>
+        let (w, h) = (v.width(), v.height())
+        v.stack("all", ui.Box { w: .Fixed(w), h: .Fixed(h), style: raised(mut v, true) }) { mut v =>
+            place(mut v, 0, std.num.max(s.x - AUTOSCROLL_MARK / 2.0, 0.0), std.num.max(s.y - AUTOSCROLL_MARK / 2.0, 0.0)) { mut v =>
+                let st = v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: AUTOSCROLL_MARK / 2.0 })
+                v.col("sign", ui.Box { w: .Fixed(AUTOSCROLL_MARK), h: .Fixed(AUTOSCROLL_MARK), align: .Center, justify: .Center, style: st }) { mut v =>
+                    icon(mut v, .ChevronUp, 12.0, l.muted)
+                    icon(mut v, .ChevronDown, 12.0, l.muted)
+                }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Wheel)) { move _e => .Send(.AutoscrollEnd) }
+        v.decorative()
+    }
+}

@@ -113,6 +113,10 @@ pub enum Do {
     PressHome { key: ui.KeyIn, mods: ui.Mods }
     /// Choose the keys that go home, and remember them.
     SetHome { shortcut: Shortcut }
+    /// The middle button was pressed on the page, or let go: the page follows the pointer.
+    Autoscroll { x: f32, y: f32 }
+    AutoscrollUp { x: f32, y: f32 }
+    AutoscrollEnd
 }
 
 @derive(Copy, Eq)
@@ -149,6 +153,8 @@ pub struct App {
     pub swipe: Swipe
     /// Whether the page was scrolled up or down since the last sideways scroll. Noted while drawing.
     pub crossed: std.cell.Cell<bool>
+    /// Set while the page follows the pointer.
+    pub autoscroll: Option<Autoscroll>
     pub theme_mode: ThemeMode
     /// Whether the system is dark, as far as is known.
     pub system_dark: bool
@@ -277,7 +283,7 @@ pub fn App.new_at(page: patch.Page, system_dark: bool, now: i64, now_ms: u64) ->
 /// The app at a page, seeded with unexpired persistent disk cache entries before the initial `ask`.
 pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: u64, disk_entries: Vec<(str, u64)>, wall_now_ms: u64) -> App {
     let a = App {
-        store: patch.Store.new(), page: page.clone(), back: [], forward: [], swipe: Swipe {}, crossed: std.cell.Cell.new(false), theme_mode: .Auto, system_dark, dark: system_dark,
+        store: patch.Store.new(), page: page.clone(), back: [], forward: [], swipe: Swipe {}, crossed: std.cell.Cell.new(false), autoscroll: .None, theme_mode: .Auto, system_dark, dark: system_dark,
         scale: Scale.default(), prefetch_mode: .Viewport, prefetcher: Prefetcher.new(),
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
@@ -446,6 +452,7 @@ pub fn App.go(mut a: App, move page: patch.Page) {
 /// Opens a menu, or none. The account's menu has shown why a switch failed once it closes.
 pub fn App.set_menu(mut a: App, menu: Menu) {
     if a.menu == .App && menu != .App { a.auth_error = ""; a.record(false) }
+    if menu != .None { a.autoscroll = .None }
     a.menu = menu
     // A text behind it that is no longer drawn can't let go of the selection itself.
     if menu != .None { a.unselect() }
@@ -455,6 +462,7 @@ pub fn App.set_menu(mut a: App, menu: Menu) {
 pub fn App.arrive(mut a: App) {
     a.set_menu(.None)
     a.unselect()
+    a.autoscroll = .None
     a.mention = MentionState {}
     a.visit += 1
     a.visit_epoch += 1
@@ -534,7 +542,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.draft.find = ""
             a.ask()
         }
-        .Shut => { if a.dismiss_mention() { return }; if a.selection.is_on() && !a.is_floating() { a.unselect(); return }; a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.repo_at = .None; a.ask() }
+        .Shut => { if a.autoscroll is .Some(_) { a.autoscroll = .None; return }; if a.dismiss_mention() { return }; if a.selection.is_on() && !a.is_floating() { a.unselect(); return }; a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.repo_at = .None; a.ask() }
         .Dismiss => {
             if a.dismiss_mention() { return }
             // What is typed under "Go to file" is all that keeps its results open.
@@ -652,6 +660,9 @@ pub fn App.act(mut a: App, move act: Do) {
             a.record(false)
             if shortcut != a.home_keys { a.home_keys = shortcut; a.chores.push(.KeepHome { shortcut }) }
         }
+        .Autoscroll { x, y } => a.autoscroll = .Some(Autoscroll { x, y })
+        .AutoscrollUp { x, y } => a.autoscroll_up(x, y)
+        .AutoscrollEnd => a.autoscroll = .None
     }
 }
 
@@ -723,6 +734,7 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
     a.window_focused = focused
     // Whatever is pressed after coming back isn't meant as a shortcut.
     if !focused && a.recording { a.record(false) }
+    if !focused { a.autoscroll = .None }
     if focused {
         if !a.has_focused {
             a.has_focused = true

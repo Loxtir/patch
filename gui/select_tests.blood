@@ -243,6 +243,22 @@ test "a click on a link follows it, and a drag over it selects" {
     }
 }
 
+test "a middle click on text scrolls the page, and on a link in it opens that" {
+    provide { ui.WindowHost } {
+        on(thread(), Hub {}, 1280.0) { mut d, win =>
+            d.click(win, d.start(win, "linked"), 1, ui.Mods {}, .Middle)
+            assert d.went == ["https://x.y/z"] && d.a.autoscroll is .None
+            let at = d.start(win, "small")
+            d.click(win, at, 1, ui.Mods {}, .Middle)
+            assert d.a.autoscroll is .Some(s) && std.f32.abs(s.x - at.0) < 0.1 && std.f32.abs(s.y - at.1) < 0.1
+            assert !d.a.selection.is_on() && d.went.len() == 1
+            // The click that ends it doesn't select, or follow the link that it is on.
+            d.click(win, d.start(win, "linked"))
+            assert d.a.autoscroll is .None && !d.a.selection.is_on() && d.went.len() == 1
+        }
+    }
+}
+
 test "a fold still opens and closes, and a video still plays" {
     provide { ui.WindowHost } {
         on(thread(), Hub { html: "<p>Before</p><details><summary>More of it</summary><p>Hidden words</p></details><video src=\"https://github.com/user-attachments/assets/demo.mp4\"></video>" }, 1280.0) { mut d, win =>

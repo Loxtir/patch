@@ -484,9 +484,9 @@ pub fn Hold.answer(h: Hold, e: ui.InputEvent, act: Option<Do>, url: str) -> ui.R
     let on_it = e.x >= 0.0 && e.y >= 0.0 && e.x < e.rect.w && e.y < e.rect.h
     match e.kind {
         .Down { button: .Left, clicks } => .Send(.Select { pick: .Press { area: h.area.clone(), x, y, clicks, extend: e.mods.shift } })
-        // Taking the press is what brings the release here.
-        .Down { button: .Middle, .. } => if url.is_empty() { .Pass } else { .Take }
-        .Up { button: .Middle } => if url.is_empty() || !on_it { .Take } else { .Send(.Browse { url: url.clone() }) }
+        // Taking the press is what brings the release here. The window doesn't hear one that is passed on.
+        .Down { button: .Middle, .. } => if url.is_empty() { autoscroll_reply(e) } else { .Take }
+        .Up { button: .Middle } => if url.is_empty() { autoscroll_reply(e) } else if on_it { .Send(.Browse { url: url.clone() }) } else { .Take }
         .Move => if h.pressed { .Send(.Select { pick: .Drag { x, y } }) } else { .Pass }
         .Up { button: .Left } => {
             if !h.pressed { return .Take }
