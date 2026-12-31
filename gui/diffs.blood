@@ -224,13 +224,13 @@ priv fn line_text(a: App, l: Look, r: patch.DiffRow, x: f32, y: f32, cols: u64, 
     }
     if r.to > r.from {
         let (_, _, word) = shades(l, r.kind)
-        for part in stressed(r.text, r.from, r.to, cols) {
+        for part in patch.code_spans(r.text, r.from, r.to, cols) {
             let _ = v.paint_rect(ui.PaintRect {
                 at: ui.Rect { x: x + part.0.to_f32() * a.adv, y: y + part.1.to_f32() * ROW + 1.0, w: part.2.to_f32() * a.adv, h: ROW - 2.0 }, fill: word, radius: 3.0,
             })
         }
     }
-    shade(a, l, mut v, area, i, r.text, x, y, cols)
+    tint_selection(a, l, mut v, area, i, r.text, x, y, cols)
     let sign = match r.kind { .Added => "+", .Removed => "-", _ => "" }
     if !sign.is_empty() { let _ = v.paint_text(sign, ui.PaintText { at: ui.Rect { x: x - 15.0, y: y + 2.0, w: 12.0, h: 18.0 }, color: l.fg, font: mono(12.0) }) }
     paint_code(mut v, l, r.text, r.tones, x, y, cols, a.adv)

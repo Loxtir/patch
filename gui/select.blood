@@ -55,7 +55,8 @@ pub struct Selection {
     priv clicks: u32 = 1
     /// What wasn't worked out yet.
     priv todo: Vec<Pick> = []
-    /// In a document, what to colour, and what was selected there when that was worked out.
+    /// In a document, what to colour, and what it said up to where the selection ends when that was
+    /// worked out.
     pub boxes: Vec<ui.Rect> = []
     priv said: str = ""
 }
@@ -69,6 +70,10 @@ pub fn Selection.ends(s: Selection) -> (Point, Point) { if s.caret.is_before(s.a
 priv const SLACK: f32 = 3.0
 
 priv fn is_far(ax: f32, ay: f32, bx: f32, by: f32) -> bool { std.f32.abs(ax - bx) > SLACK || std.f32.abs(ay - by) > SLACK }
+
+/// Whether the keys that copy and select all are for the selection. They aren't for what is behind a
+/// menu, and whatever is written in has them to itself.
+pub fn App.has_text_keys(a: App) -> bool { a.selection.area != .None && !a.is_floating() && a.focused_pad() is .None }
 
 /// Lets go of what is selected.
 pub fn App.unselect(mut a: App) { a.selection = Selection {} }
@@ -105,10 +110,15 @@ pub fn App.settle_selection(mut a: App, mut r: Ruler, w: ui.Window, made: bool) 
     if a.selection.area is .None { return false }
     if !a.has_area(a.selection.area) { a.unselect(); return true }
     if !made && a.selection.todo.len() == 0 { return false }
+    // Laid out again, it may say something else. Then no place in it means what it did, not even one
+    // that nothing is selected from.
+    if a.selection.area is .Laid { key } && a.laid.get_view(key) is .Some(d) && cut(d.text, 0, a.selection.ends().1.at) != a.selection.said { a.unselect(); return true }
     let s = std.mem.replace(mut a.selection, Selection {})
     let todo = std.mem.take(mut s.todo)
-    // Laid out again, it may say something else.
-    if s.is_on() && s.area is .Laid { .. } && a.selected_in(s) != s.said { s.anchor = Point { line: 0, at: 0 }; s.caret = s.anchor; s.from = s.anchor; s.from_end = s.anchor }
+    s.anchor = a.kept(s.area, s.anchor)
+    s.caret = a.kept(s.area, s.caret)
+    s.from = a.kept(s.area, s.from)
+    s.from_end = a.kept(s.area, s.from_end)
     for i in 0..todo.len() {
         match todo[i] {
             .Press { x, y, clicks, extend, .. } => {
@@ -155,10 +165,10 @@ pub fn App.settle_selection(mut a: App, mut r: Ruler, w: ui.Window, made: bool) 
     }
     s.boxes = []
     s.said = ""
-    if s.is_on() && s.area is .Laid { key } && a.laid.get_view(key) is .Some(d) {
+    if s.area is .Laid { key } && a.laid.get_view(key) is .Some(d) {
         let (lo, hi) = s.ends()
-        s.boxes = d.boxes(lo.at, hi.at, w)
-        s.said = cut(d.text, lo.at, hi.at)
+        if s.is_on() { s.boxes = d.boxes(lo.at, hi.at, w) }
+        s.said = cut(d.text, 0, hi.at)
     }
     a.selection = move s
     true
@@ -183,10 +193,55 @@ priv fn App.selected_in(a: App, s: Selection) -> str {
 
 /// Bytes `lo..hi` of a text, or as much of that as there is. It may have changed since they were found.
 priv fn cut(s: str, lo: u64, hi: u64) -> str {
-    let (from, to) = (std.num.min(lo, s.len()), std.num.min(hi, s.len()))
-    while from > 0 && !s.is_char_boundary(from) { from -= 1 }
-    while to > 0 && !s.is_char_boundary(to) { to -= 1 }
+    let (from, to) = (whole_at(s, lo), whole_at(s, hi))
     if from < to { s[from..to].clone() } else { "" }
+}
+
+/// The last place in a text that is no further than `at` and not inside a character.
+priv fn whole_at(s: str, at: u64) -> u64 {
+    let i = std.num.min(at, s.len())
+    while i > 0 && !s.is_char_boundary(i) { i -= 1 }
+    i
+}
+
+/// A place in an area, or the nearest before it that there is by now.
+priv fn App.kept(a: App, area: Area, p: Point) -> Point {
+    if area is .Laid { key } { return Point { line: 0, at: if a.laid.get_view(key) is .Some(d) { whole_at(d.text, p.at) } else { 0 } } }
+    let .Some(g) = a.grid(area) else { return Point { line: 0, at: 0 } }
+    let (_, first, last) = g
+    if p.line >= last { return a.whole(area).1 }
+    if p.line < first { return Point { line: first, at: 0 } }
+    let out = Point { line: p.line, at: 0 }
+    a.each_line(area, p.line, p.line + 1) { _, s, _ => out.at = whole_at(s, p.at) }
+    out
+}
+
+/// Every line of the file, the diff or the log that the selection is in, also what is folded away.
+/// Nothing for a document, which is compared once it is laid out.
+priv fn App.source(a: App) -> str {
+    let out = ""
+    match a.selection.area {
+        .None | .Laid { .. } => {}
+        .Blob => if a.page is .File { repo, rev, path } && a.store.look(.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) is .Some(.Blob { blob }) {
+            for x in blob.lines { out.push(x.text); out.push("\n") }
+        }
+        .Log { .. } => if a.page is .Run { repo, job, .. } && a.store.look(.Log { repo: repo.clone(), job }) is .Some(.Log { lines }) {
+            for x in lines { out.push(x.text); out.push("\n") }
+        }
+        .Diff { path, .. } => a.store.each_file(a.page) { file =>
+            // Where a line is depends on what kind it is, too.
+            if file.path == path { for x in file.rows { out.push("${x.kind} ${x.old} ${x.new} "); out.push(x.text); out.push("\n") } }
+        }
+    }
+    out
+}
+
+/// Files an answer in the store. What is selected stays only where it still says the same: lines are
+/// remembered by their numbers, and another text may have other lines there.
+pub fn App.restock(mut a: App, move l: patch.Landed) {
+    let was = a.source()
+    a.store.land(move l, a.now_ms)
+    if a.source() != was { a.unselect() }
 }
 
 priv fn App.has_area(a: App, area: Area) -> bool {
@@ -295,8 +350,8 @@ pub fn Run.reach(r: Run, text: str, at: u64, w: ui.Window) -> f32 needs { ui.Win
     if at >= r.hi { return r.w }
     match r.kind {
         .Whole => 0.0
-        .Grid { adv } => { let part = text[r.lo..at].clone(); patch.column_of(part, part.len()).to_f32() * adv }
-        .Words => std.num.min(w.measure_text(text[r.lo..at], r.font.size_pt, r.font.face, ""), r.w)
+        .Grid { adv } => patch.cells(cut(text, r.lo, at)).to_f32() * adv
+        .Words => std.num.min(w.measure_text(cut(text, r.lo, at), r.font.size_pt, r.font.face, ""), r.w)
     }
 }
 
@@ -354,7 +409,7 @@ priv fn Laid.boxes(d: Laid, lo: u64, hi: u64, w: ui.Window) -> Vec<ui.Rect> need
 }
 
 /// Colours what is selected of line `i` of a file, a diff or a log, which starts at `x` and `y`.
-pub fn shade(a: App, l: Look, mut v: ui.View<Do>, area: Area, i: u64, s: str, x: f32, y: f32, cols: u64) {
+pub fn tint_selection(a: App, l: Look, mut v: ui.View<Do>, area: Area, i: u64, s: str, x: f32, y: f32, cols: u64) {
     if !a.selection.is_on() || a.selection.area != area { return }
     let (lo, hi) = a.selection.ends()
     if i < lo.line || i > hi.line { return }
@@ -364,8 +419,8 @@ pub fn shade(a: App, l: Look, mut v: ui.View<Do>, area: Area, i: u64, s: str, x:
         let r = rows[k]
         let (p, q) = (std.num.max(from, r.lo), std.num.min(to, r.hi))
         if p > q { continue }
-        let left = (r.col + if p == r.lo { 0 } else { let part = cut(s, r.lo, p); patch.column_of(part, part.len()) }).to_f32()
-        let right = (r.col + if q == r.hi { r.cells } else { let part = cut(s, r.lo, q); patch.column_of(part, part.len()) }).to_f32()
+        let left = patch.cells(cut(s, r.lo, p)).to_f32()
+        let right = (if q == r.hi { r.cells } else { patch.cells(cut(s, r.lo, q)) }).to_f32()
         // A selected line end shows as well.
         if i < hi.line && k + 1 == rows.len() { right += 0.5 }
         if right > left { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + left * a.adv, y: y + k.to_f32() * ROW, w: (right - left) * a.adv, h: ROW }, fill: picked(l) }) }
@@ -406,12 +461,17 @@ pub fn Hold.inside(h: Hold, dx: f32, dy: f32) -> Hold { Hold { dx: h.dx + dx, dy
 /// only the draws for an input have to know.
 pub fn is_over(mut v: ui.View<Do>, id: ui.Id) -> bool { v.is_probe && v.hover_within(id) }
 
+/// Right of any line.
+priv const FAR: f32 = 1_000_000.0
+
 priv fn Hold.point(h: Hold, e: ui.InputEvent) -> (f32, f32) {
     let (x, y) = (e.x + h.dx, e.y + h.dy)
     let skipped: f32 = 0.0
     for g in h.gaps {
         if y < g.0 + skipped { break }
-        if y < g.0 + skipped + g.1 { return (x, g.0) }
+        // In a gap it is at the end of the line above, or at the start of the one below when it comes
+        // from there: never in the middle of a line that it isn't on.
+        if y < g.0 + skipped + g.1 { return if h.y < g.0 { (FAR, g.0 - 1.0) } else { (0.0, g.0) } }
         skipped += g.1
     }
     (x, y - skipped)

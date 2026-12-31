@@ -305,14 +305,16 @@ test "everything there is of one text can be selected, and let go again" {
             assert d.copied(win).starts_with("One small") && d.copied(win).ends_with("core\t12")
             d.key(win, .Escape)
             assert !d.a.selection.is_on() && d.copied(win) == ""
-            // An open menu closes first.
-            d.click(win, d.start(win, "small"), 2)
-            d.a.act(.Pop { menu: .Theme })
-            d.show(win)
-            d.key(win, .Escape)
-            assert d.a.menu == .None && d.copied(win) == "small"
-            d.key(win, .Escape)
-            assert d.copied(win) == ""
+            // A menu that opens takes it away.
+            for act in [patch_gui.Do.Pop { menu: .Theme }, .PopOn { menu: .Comment, mark: "c0" }] {
+                d.click(win, d.start(win, "small"), 2)
+                assert d.copied(win) == "small"
+                d.a.act(act.clone())
+                d.show(win)
+                assert d.a.menu != .None && d.a.selection.area == patch_gui.Area.None && d.copied(win) == ""
+                d.key(win, .Escape)
+                assert d.a.menu == .None
+            }
         }
     }
 }
@@ -440,6 +442,31 @@ test "a text that changes under its selection lets go of it" {
     }
 }
 
+test "a place where nothing is selected yet doesn't outlive its text" {
+    provide { ui.WindowHost } {
+        for tag in ["p", "pre"] {
+            on(thread(), Hub { html: "<$tag>abc</$tag>" }, 1280.0) { mut d, win =>
+                d.click(win, d.at(win, BODY, "c0", "b"))
+                assert !d.a.selection.is_on() && d.a.selection.caret.at == 1
+                d.hub.html = "<$tag>短x</$tag>"
+                d.a.act(.Refresh)
+                d.load(win)
+                assert d.a.selection.area == patch_gui.Area.None
+                // There is nothing to go on from, so this is a click like any other.
+                d.click(win, d.end(win, "短x"), 1, SHIFT)
+                assert !d.a.selection.is_on() && d.copied(win) == "" && d.a.selection.caret.at == "短x".len()
+                d.click(win, d.start(win, "短"), 1, SHIFT)
+                assert d.copied(win) == "短x"
+                // Whatever a place was before, measuring to it is safe.
+                d.a.selection.anchor.at = 1
+                d.a.selection.caret.at = 99
+                if d.a.laid.get_view("c0") is .Some(x) { for r in x.runs { for at in 0..9u64 { assert r.reach(x.text, at, win) <= r.w } } }
+                assert d.a.selected() == "短x"
+            }
+        }
+    }
+}
+
 test "a repository's description and a commit's message can be copied" {
     provide { ui.WindowHost } {
         on(.Code { repo: repo(), rev: "", path: "" }, Hub {}, 1280.0) { mut d, win =>
@@ -493,6 +520,113 @@ test "code is copied as it is in the file, without numbers or the breaks that wr
     }
 }
 
+/// Asks GitHub again, which has something else by now.
+fn Desk.again(mut d: Desk, win: ui.Window) needs { ui.WindowHost } { d.a.act(.Refresh); d.load(win) }
+
+test "a file that changes lets go of its selection, and one that is only wrapped again doesn't" {
+    provide { ui.WindowHost } {
+        on(.File { repo: repo(), rev: "", path: "x.rs" }, Hub { code: "first\nold ${std.text.join(["word$i" for i in 0..60u64], " ")}\nlast" }, 1280.0) { mut d, win =>
+            let box = d.box("beside/main/file/long")
+            let x = box.x + patch_gui.CODE_GUTTER + 1.0
+            d.click(win, (x, row_y(box, 1)), 2)
+            assert d.copied(win) == "old"
+            let cols: u64 = if d.a.rows.get_view("blob") is .Some(r) { r.cols } else { 0 }
+            d.a.act(.Sized { w: 700.0, h: 3000.0 })
+            d.show(win)
+            assert d.a.rows.get_view("blob") is .Some(r) && r.cols != cols
+            assert d.copied(win) == "old"
+            // The same again.
+            d.again(win)
+            assert d.copied(win) == "old"
+            d.hub.code = "first\nnew\nlast"
+            d.again(win)
+            assert d.a.selection.area == patch_gui.Area.None && d.copied(win) == ""
+            // A place without a selection goes too, also when its line is gone.
+            box = d.box("beside/main/file/long")
+            x = box.x + patch_gui.CODE_GUTTER + 1.0
+            d.click(win, (x + 20.0, row_y(box, 2)))
+            assert d.a.selection.area == patch_gui.Area.Blob && d.a.selection.caret.line == 2
+            d.hub.code = "短"
+            d.again(win)
+            assert d.a.selection.area == patch_gui.Area.None
+            d.click(win, (x + 300.0, row_y(box, 0)), 1, SHIFT)
+            assert !d.a.selection.is_on()
+            // A place that was never there is brought back to one that is.
+            d.a.selection.anchor = patch_gui.Point { line: 9, at: 9 }
+            d.a.selection.caret = patch_gui.Point { line: 0, at: 1 }
+            d.all(win)
+            assert d.copied(win) == "短"
+            d.a.selection.anchor = patch_gui.Point { line: 0, at: 1 }
+            d.click(win, (x + 300.0, row_y(box, 0)), 1, SHIFT)
+            assert d.a.selection.anchor.at == 0 && d.copied(win) == "短"
+        }
+    }
+}
+
+test "a diff and a log that change let go of their selection" {
+    provide { ui.WindowHost } {
+        for page in [patch.Page.Commit { repo: repo(), sha: "abcdef0123" }, .Thread { repo: repo(), number: 7, tab: .Files }] {
+            on(page, Hub { patch_text: PATCH }, 1280.0) { mut d, win =>
+                let box = d.box(if page is .Commit { .. } { "commit/long/one.rs/part0" } else { "thread/cols/diffs/long/one.rs/part0" })
+                let at = (box.x + patch_gui.DIFF_GUTTER + 1.0, box.y + 70.0)
+                d.click(win, at, 3)
+                assert d.copied(win) == "    new()"
+                d.again(win)
+                assert d.copied(win) == "    new()"
+                d.hub.patch_text = PATCH.replace("new()", "newer()")
+                d.again(win)
+                assert d.a.selection.area == patch_gui.Area.None && d.copied(win) == ""
+            }
+        }
+        let at = "1970-01-01T00:00:01.0000000Z"
+        on(.Run { repo: repo(), id: 8, job: 9 }, Hub { log: "$at old\n$at two\n" }, 1280.0) { mut d, win =>
+            d.a.act(.Flip { key: "step/9/1" })
+            d.show(win)
+            let box = d.box("run/cols/main/box/long/lines0")
+            d.click(win, (box.x + patch_gui.LOG_GUTTER + 1.0, box.y + 10.0), 2)
+            assert d.copied(win) == "old"
+            // The page asks for a finished log only once.
+            for log in ["$at old\n$at two\n", "$at new\n$at two\n"] {
+                d.a.land(patch.Landed { gen: d.a.store.account_gen, key: patch.Query.Log { repo: repo(), job: 9 }.key(), result: .Ok(.Log { lines: patch.read_log(log) }) })
+                d.show(win)
+                assert d.copied(win) == if log.contains("old") { "old" } else { "" }
+            }
+            assert d.a.selection.area == patch_gui.Area.None
+        }
+    }
+}
+
+test "the keys of a selection that is scrolled away aren't for what is behind a menu" {
+    provide { ui.WindowHost } {
+        let long = "@@ -1,400 +1,400 @@\n${std.text.join([" line$i" for i in 0..400u64], "\n")}"
+        on(.Commit { repo: repo(), sha: "abcdef0123" }, Hub { patch_text: long }, 1280.0) { mut d, win =>
+            let box = d.box("commit/long/one.rs/part0")
+            d.a.h = 600.0
+            d.click(win, (box.x + patch_gui.DIFF_GUTTER + 1.0, box.y + 30.0), 2)
+            assert d.copied(win) == "line0"
+            // Far below it the file isn't drawn any more, and nothing told the selection.
+            d.a.scroll = 60_000.0
+            d.a.scrolled = 60_000.0
+            d.show(win)
+            assert d.w.rect_of(ui.key("root").child("page${d.a.visit}").child("in").child("commit").child("long").child("one.rs")) is .None
+            assert d.copied(win) == "line0"
+            // However a menu came to be open.
+            d.a.menu = .Theme
+            d.show(win)
+            let was = d.a.selection.ends()
+            assert d.a.is_floating() && d.copied(win) == ""
+            d.all(win)
+            assert d.a.selection.ends() == was
+            d.a.menu = .None
+            d.show(win)
+            assert d.copied(win) == "line0"
+            d.a.act(.Pop { menu: .Theme })
+            d.show(win)
+            assert d.a.selection.area == patch_gui.Area.None && d.copied(win) == ""
+        }
+    }
+}
+
 const PATCH: str = "@@ -1,3 +1,3 @@\n fn main() {\n-    old()\n+    new()\n }"
 
 test "lines of a diff are copied without numbers, signs or conversations" {
@@ -504,9 +638,15 @@ test "lines of a diff are copied without numbers, signs or conversations" {
             let x = one.x + patch_gui.DIFF_GUTTER
             d.drag(win, (x + 1.0, one.y + 30.0), (x + 300.0, two.y + 10.0))
             assert d.copied(win) == "fn main() {\n    old()\n    new()\n}"
-            // Into the conversation, and no further.
-            d.drag(win, (x + 1.0, one.y + 30.0), (x + 300.0, two.y - 20.0))
-            assert d.copied(win).starts_with("fn main() {\n    old()\n    new()")
+            // Into the conversation, and no further, however far right the pointer is and from either side.
+            for dx in [1.0f32, d.a.adv * 6.0, 300.0] {
+                for dy in [4.0f32, 20.0] {
+                    d.drag(win, (x + 1.0, one.y + 30.0), (x + dx, two.y - dy))
+                    assert d.copied(win) == "fn main() {\n    old()\n    new()"
+                    d.drag(win, (x + 300.0, two.y + 10.0), (x + dx, two.y - dy))
+                    assert d.copied(win) == "}"
+                }
+            }
             d.click(win, (x + 1.0, one.y + 30.0))
             d.all(win)
             assert d.copied(win) == "fn main() {\n    old()\n    new()\n}"

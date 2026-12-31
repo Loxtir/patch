@@ -55,10 +55,11 @@ pub fn App.prepare(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.Wi
         .Thread { repo, number, tab } => made = a.prepare_thread(repo, number, tab, mut r, w)
         .Run { repo, job, .. } => {
             if job != 0 && a.store.look(.Log { repo, job }) is .Some(.Log { lines }) {
-                let cols = columns(a.log_w() - LOG_GUTTER - 32.0, a.adv)
+                // The lines of a group start two columns further in.
+                let cols = columns(a.log_w() - LOG_GUTTER - 32.0, a.adv) - 2
                 if a.stale("log", cols) {
                     // The lines of a folded group take no room.
-                    let tops = tops_of(lines.len(), { i => if lines[i].group != 0 && !a.open.contains("group/${lines[i].group - 1}") { 0 } else { patch.rows_for(lines[i].text, cols - 2) } })
+                    let tops = tops_of(lines.len(), { i => if lines[i].group != 0 && !a.open.contains("group/${lines[i].group - 1}") { 0 } else { patch.rows_for(lines[i].text, cols) } })
                     a.rows.insert("log", Rows { cols, tops })
                     made = true
                 }

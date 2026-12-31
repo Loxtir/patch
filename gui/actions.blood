@@ -347,7 +347,7 @@ priv fn log_lines(a: App, l: Look, key: str, lines: Vec<patch.LogLine>, rows: Ro
                 let sign = if a.open.contains("group/$i") { Icon.TriangleDown } else { Icon.TriangleRight }
                 let _ = v.paint_text(sign.text(), ui.PaintText { at: ui.Rect { x: LOG_GUTTER, y: ly + 2.0, w: 16.0, h: 16.0 }, color: l.fg, font: ui.Font.sized(12.0, ICONS) })
             }
-            shade(a, l, mut v, area, i, x.text, LOG_GUTTER + dx, ly, rows.cols)
+            tint_selection(a, l, mut v, area, i, x.text, LOG_GUTTER + dx, ly, rows.cols)
             paint_plain(mut v, x.text, LOG_GUTTER + dx, ly, rows.cols, a.adv, ink)
             i += 1
         }

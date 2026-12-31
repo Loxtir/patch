@@ -12,9 +12,10 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.key(.Left, ui.Mods { opt: true }, .Back)
     v.key(.Right, ui.Mods { opt: true }, .Forward)
     v.key(.Escape, ui.Mods {}, .Shut)
-    // Whatever is written in has these keys to itself while it has the keyboard.
-    if a.selection.is_on() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Select { pick: .Copy }) }
-    if a.selection.area != .None { v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .Select { pick: .All }) }
+    if a.has_text_keys() {
+        if a.selection.is_on() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Select { pick: .Copy }) }
+        v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .Select { pick: .All })
+    }
     zoom_shortcuts(std.os.macos(), mut v)
     if a.page is .NewIssue { repo } && a.is_form_drawn(repo) { v.key(.Enter, ui.Mods { cmd: true }, .Create) }
     if a.page is .Thread { .. } && a.focused_pad() is .Some(target) { v.key(.Enter, ui.Mods { cmd: true }, if target == .Edit { .SaveEdit } else { .Comment }) }

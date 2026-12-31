@@ -196,7 +196,7 @@ pub fn lay_print(x: Print, mut r: Ruler, w: ui.Window) -> Laid needs { ui.Window
             let part = s[row.lo..row.hi].clone()
             grid_words(mut p, part, [], 0.0, h + (x.lead - x.size * 1.5) / 2.0, adv, x.lead, patch.cells(part) + 1, font, .Some(x.ink), lean, mut r, w)
             p.line += 1
-            p.run(part, ui.Rect { x: 0.0, y: h, w: patch.column_of(part, part.len()).to_f32() * adv, h: x.lead }, font, .Grid { adv })
+            p.run(part, ui.Rect { x: 0.0, y: h, w: patch.cells(part).to_f32() * adv, h: x.lead }, font, .Grid { adv })
             p.part(if row.soft { .None } else { .Line })
             h += x.lead
         }
@@ -496,7 +496,7 @@ priv fn suggestion(mut p: Pen, lines: Vec<patch.SuggestionLine>, x: f32, y0: f32
         let tx = left + gutter + 22.0
         if !sign.is_empty() {
             p.marks.push(.Words { x: tx - 15.0, y: ty + 2.0, w: adv, text: sign, font, ink: .Fg })
-            for part in stressed(l.text, l.from, l.to, cols) {
+            for part in patch.code_spans(l.text, l.from, l.to, cols) {
                 p.marks.push(.Slab { x: tx + part.0.to_f32() * adv, y: ty + part.1.to_f32() * ROW + 1.0, w: part.2.to_f32() * adv, h: ROW - 2.0, fill: word, edge: .Clear, radius: 3.0 })
             }
         }
@@ -506,22 +506,6 @@ priv fn suggestion(mut p: Pen, lines: Vec<patch.SuggestionLine>, x: f32, y0: f32
     y += 1.0
     let _ = try p.marks.insert(at, .Slab { x, y: y0, w, h: y - y0, fill: .Subtle, edge: .Border, radius: 6.0 })
     y - y0
-}
-
-/// Where the bytes `from..to` of a line of code are when it is wrapped at `cols`: a column, a row and
-/// how many columns, for each row they are on.
-pub fn stressed(s: str, from: u64, to: u64, cols: u64) -> Vec<(u64, u64, u64)> {
-    let out: Vec<(u64, u64, u64)> = []
-    if to <= from { return out }
-    let c = patch.cells(s[0..from].clone())
-    let stop = c + patch.cells(s[from..to].clone())
-    while c < stop {
-        let row = c / cols
-        let end = std.num.min((row + 1) * cols, stop)
-        out.push((c - row * cols, row, end - c))
-        c = end
-    }
-    out
 }
 
 pub fn columns(w: f32, adv: f32) -> u64 {
@@ -537,7 +521,7 @@ priv fn code_line(mut p: Pen, text: str, tones: Vec<syntax.Span>, x: f32, y: f32
     for k in 0..rows.len() {
         let c = rows[k]
         p.line += 1
-        p.run(text[c.lo..c.hi].clone(), ui.Rect { x: x + c.col.to_f32() * adv, y: y + k.to_f32() * row, w: c.cells.to_f32() * adv, h: row }, font, .Grid { adv })
+        p.run(text[c.lo..c.hi].clone(), ui.Rect { x, y: y + k.to_f32() * row, w: c.cells.to_f32() * adv, h: row }, font, .Grid { adv })
     }
 }
 

@@ -387,6 +387,8 @@ pub fn App.go(mut a: App, move page: patch.Page) {
 pub fn App.set_menu(mut a: App, menu: Menu) {
     if a.menu == .App && menu != .App { a.auth_error = "" }
     a.menu = menu
+    // A text behind it that is no longer drawn can't let go of the selection itself.
+    if menu != .None { a.unselect() }
 }
 
 /// Between the tabs of one pull request, the views of one file: nothing else changes.
@@ -551,7 +553,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .Create => a.create()
         .Discard => if !a.draft.sending { a.discard() }
         .PopOn { menu, mark } => {
-            a.menu = if a.menu == menu && a.menu_on == mark { .None } else { menu }
+            a.set_menu(if a.menu == menu && a.menu_on == mark { .None } else { menu })
             a.menu_on = mark
             a.confirm = false
         }
@@ -664,7 +666,7 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
         a.laid.clear()
         a.rows.clear()
     }
-    a.store.land(move l, a.now_ms)
+    a.restock(move l)
     a.drop_hidden_focus()
     a.ask()
 }
