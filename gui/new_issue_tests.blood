@@ -289,7 +289,7 @@ test "selecting, cutting, copying and pasting" {
     // The main loop reads the clipboard and hands over what is on it.
     d.key(letter('v'), CMD)
     let chores = std.mem.take(mut d.a.chores)
-    assert chores.len() == 1 && chores[0] is .Paste { target: .NewIssue }
+    assert chores.len() == 1 && chores[0] is .Paste { target: .NewIssue, .. }
     d.a.write(.NewIssue, .Insert { text: "a\r\nb\rc\x07\td" })
     d.show()
     assert d.body() == "a\nb\nc\td"

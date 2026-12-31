@@ -87,7 +87,7 @@ pub enum Menu { None, Refs, Clone, State, App, Theme, Assignees, Labels, CloseRe
 pub enum Field { GoTo, Ref, File, Search, Title, Pick }
 
 /// Something only the main loop can do.
-pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, CheckUpdate, Restart, Paste { target: PadTarget } }
+pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 } }
 
 /// Where each line of a long text starts, in rows, when lines wrap at `cols` columns. One more
 /// entry than there are lines: the last is the total.
@@ -176,10 +176,15 @@ pub struct App {
     /// The comment whose menu is open, and whether that asks if it should be deleted.
     pub menu_on: str
     pub confirm: bool
-    /// The reactions and the deleted comments that GitHub hasn't answered for yet.
+    /// What GitHub hasn't answered for yet, whatever page or editor is open by now: reactions, deleted
+    /// and edited comments, and threads that close or reopen.
     pub toggles: Vec<Toggle>
     pub deleting: Vec<str>
+    pub edits: Vec<Editing>
+    pub turns: Vec<Turning>
     pub trouble: Trouble
+    /// The number of the last editor that was opened.
+    pub pad_seq: u64
 }
 
 @derive(Copy, Eq)
@@ -208,13 +213,44 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
-        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], trouble: Trouble {},
+        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, pad_seq: 0,
     }
     if disk_entries.len() > 0 { a.store.seed_disk(disk_entries, now_ms, wall_now_ms) }
     a.start_draft()
     a.start_thread()
     a.ask()
     a
+}
+
+/// Lets go of everything that was loaded and written with the account that was signed in. `me` is who
+/// is now, if anyone.
+pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
+    a.store.reset_for_account_switch(me, a.now_ms)
+    // None of the errands that are left is for this account.
+    let _ = a.take_errands()
+    a.draft = Draft {}
+    a.compose = Composer {}
+    a.edit = Edit {}
+    a.toggles.clear()
+    a.deleting.clear()
+    a.edits.clear()
+    a.turns.clear()
+    a.trouble = Trouble {}
+    // These two are about the app.
+    if !(a.menu is .App | .Theme) { a.menu = .None }
+    a.menu_on = ""
+    a.confirm = false
+    a.laid.clear()
+    a.rows.clear()
+    // As another page, so that nothing in the window keeps the keyboard for what was there.
+    a.visit += 1
+    a.scroll = 0.0
+    a.scrolled = 0.0
+    a.long_top = 0.0
+    if a.page is .NewIssue { repo } { let repo = repo.clone(); a.new_draft(repo) }
+    a.start_thread()
+    a.focus = .None
+    a.ask()
 }
 
 /// Changes the theme without remembering it.
@@ -236,7 +272,7 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
 }
 
 /// Whether the page is replaced by the sign-in notice.
-priv fn App.is_signed_out(a: App) -> bool {
+pub fn App.is_signed_out(a: App) -> bool {
     a.store.error(.Me) is .Some(e) && e is .NoCli | .SignedOut
 }
 
@@ -332,12 +368,13 @@ pub fn App.step(mut a: App, move act: Do, mut c: ui.Cmds<Do>) {
     match std.mem.replace(mut a.focus, .None) {
         .None => {}
         .Title => c.focus(a.in_form("Title"))
-        .Pad { target } => {
+        .Pad { target } => if a.is_pad_drawn(target) {
             // The window doesn't tell a pad that it only draws after this.
             a.write(target, .Focus { on: true })
             c.focus(a.pad_id(target))
         }
     }
+    a.drop_hidden_focus()
 }
 
 pub fn App.act(mut a: App, move act: Do) {
@@ -553,6 +590,7 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
         a.rows.clear()
     }
     a.store.land(move l, a.now_ms)
+    a.drop_hidden_focus()
     a.ask()
 }
 

@@ -209,7 +209,7 @@ priv fn review(a: App, l: Look, repo: patch.RepoId, number: u64, i: u64, id: u64
             say(mut v, "$words ${patch.when(c.at, l.now)}", regular(14.0), l.muted)
         }
     }
-    if !c.body.is_empty() {
+    if has_box(c) {
         thread_line(mut v, l, "m$i", 8.0)
         comment_box(a, l, "e$i", c, .Review, quotes, "left a comment", mut v)
     }
@@ -217,7 +217,7 @@ priv fn review(a: App, l: Look, repo: patch.RepoId, number: u64, i: u64, id: u64
     let .ReviewThreads { threads } = answer else { return }
     for k in 0..threads.len() {
         let t = threads[k]
-        if t.review != id { continue }
+        if !is_in_review(t, id) { continue }
         thread_line(mut v, l, "tl$k", 8.0)
         v.col("t$k", ui.Box { pad: ui.Insets { left: 56.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v => quoted_talk(a, l, k, t, quotes, mut v) }
     }

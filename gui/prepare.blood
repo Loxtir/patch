@@ -4,7 +4,8 @@ namespace patch_gui
 
 /// Lays out what is missing. True when there was something to do.
 pub fn App.prepare(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.WindowHost } {
-    a.adv = r.mono(w)
+    let adv = r.mono(w)
+    if adv != a.adv { a.adv = adv; a.settle_pads() }
     let made = false
     match a.page.clone() {
         .Home { .. } | .Commits { .. } | .Tickets { .. } | .Actions { .. } => {}

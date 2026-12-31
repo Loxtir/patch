@@ -19,6 +19,8 @@ pub struct Draft {
 
 /// Text being written, and how GitHub shows it.
 pub struct Writing {
+    /// Which editor this is of all there have been, from `App.new_writing`. 0 when nobody writes in it.
+    pub seq: u64 = 0
     pub body: Pad = Pad {}
     pub preview: bool = false
     pub drawn: Drawn = Drawn.None
@@ -31,7 +33,8 @@ pub struct Writing {
 pub enum Drawn { None, Loading, Ready { doc: patch.Doc }, Failed { why: str } }
 
 /// Something to have GitHub do. Its answer isn't kept for other pages, as a `patch.Query`'s is.
-pub struct Errand { pub id: u64, pub work: Work }
+/// `gen` is the account that asked: `Store.account_gen`.
+pub struct Errand { pub id: u64, pub gen: u64, pub work: Work }
 
 pub enum Work {
     Create { issue: patch.IssueDraft }
@@ -44,8 +47,8 @@ pub enum Work {
     React { at: Place, subject: str, kind: patch.ReactionKind, add: bool }
 }
 
-/// What came of an errand.
-pub struct Report { pub id: u64, pub outcome: Outcome }
+/// What came of an errand, for the account that asked for it.
+pub struct Report { pub id: u64, pub gen: u64 = 0, pub outcome: Outcome }
 
 pub enum Outcome {
     Created { repo: patch.RepoId, result: Result<u64, patch.ApiError> }
@@ -84,7 +87,7 @@ pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub } {
         .Delete { at, target, id } => .Deleted { at: at.clone(), id: id.clone(), result: try patch.delete_comment(target, id) }
         .React { at, subject, kind, add } => .Reacted { at: at.clone(), subject: subject.clone(), kind, add, result: try patch.toggle_reaction(subject, kind, add) }
     }
-    Report { id: e.id, outcome }
+    Report { id: e.id, gen: e.gen, outcome }
 }
 
 /// Whether there is enough to create it, and nobody is doing that already.
@@ -100,9 +103,14 @@ pub fn toggle(mut list: Vec<str>, move x: str) {
 pub fn App.start_draft(mut a: App) {
     let .NewIssue { repo } = a.page else { return }
     let repo = repo.clone()
-    if !(a.draft.repo is .Some(r) && r == repo) { a.draft = Draft { repo: .Some(repo) } }
+    if !(a.draft.repo is .Some(r) && r == repo) { a.new_draft(repo) }
     a.draft.text.body.focused = false
     a.focus = .Title
+}
+
+pub fn App.new_draft(mut a: App, move repo: patch.RepoId) {
+    let text = a.new_writing()
+    a.draft = Draft { repo: .Some(repo), text }
 }
 
 /// Something in the form's main column.
@@ -116,13 +124,28 @@ pub fn App.in_form(a: App, key: str) -> ui.Id {
 pub fn App.run(mut a: App, move work: Work) -> u64 {
     a.errand += 1
     a.running += 1
-    a.errands.push(Errand { id: a.errand, work: move work })
+    a.errands.push(Errand { id: a.errand, gen: a.store.account_gen, work: move work })
     a.errand
+}
+
+/// The errands for workers to do now. What was asked for with an account that is gone is never done
+/// with another one's.
+pub fn App.take_errands(mut a: App) -> Vec<Errand> {
+    let out: Vec<Errand> = []
+    for e in move std.mem.take(mut a.errands) {
+        if e.gen == a.store.account_gen { out.push(move e) } else if a.running > 0 { a.running -= 1 }
+    }
+    out
+}
+
+/// Takes back the errands that no worker has started.
+pub fn App.recall(mut a: App, errands: std.sync.Channel<Errand>) {
+    while move (errands.try_recv()) is .Ok(e) { a.errands.push(move e) }
 }
 
 pub fn App.create(mut a: App) {
     let .NewIssue { repo } = a.page else { return }
-    if !a.draft.is_ready() || a.form_state(repo) != .Open { return }
+    if !a.draft.is_ready() || a.form_state(repo) != .Open || !a.is_form_drawn(repo) { return }
     let issue = patch.IssueDraft {
         repo: repo.clone(), title: a.draft.title.trim(), body: a.draft.text.body.text.clone(), labels: a.draft.labels.clone(), assignees: a.draft.assignees.clone(),
     }
@@ -136,7 +159,9 @@ pub fn App.create(mut a: App) {
 /// Takes what came of an errand.
 pub fn App.report(mut a: App, move r: Report) {
     if a.running > 0 { a.running -= 1 }
-    let Report { id, outcome } = move r
+    let Report { id, gen, outcome } = move r
+    // Nothing of it is for whoever is signed in now, not even that it failed.
+    if gen != a.store.account_gen { return }
     // Also when the answer comes too late to show.
     if outcome.error() is .Some(e) { a.store.note_global_error(e, a.now_ms) }
     match move outcome {
@@ -196,6 +221,11 @@ pub fn App.form_state(a: App, repo: patch.RepoId) -> FormState {
         return if m.has_issues { .Open } else { .Off }
     }
     if a.store.error(.IssueMeta { repo: repo.clone() }) is .Some(_) { .Open } else { .Loading }
+}
+
+/// Whether the form is on the page, and not a notice in its place.
+pub fn App.is_form_drawn(a: App, repo: patch.RepoId) -> bool {
+    !a.is_signed_out() && a.store.error(.Repo { repo: repo.clone() }) is .None && a.form_state(repo) is .Loading | .Open
 }
 
 pub fn new_issue(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {

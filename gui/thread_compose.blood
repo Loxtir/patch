@@ -59,24 +59,25 @@ pub fn compose_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: 
             let is_tight = a.reply_w() < 440.0
             v.col("end", ui.Box {}) { mut v =>
                 // It has no height, so what floats from it goes up, and nothing moves.
-                v.row("above", ui.Box { h: .Fixed(0.0), align: .End, justify: .End, pad: ui.Insets { left: 0.0, right: if is_tight { 0.0 } else { wide(mut v, label, medium(14.0)) + 34.0 }, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.row("above", ui.Box { h: .Fixed(0.0), align: .End, justify: .End, pad: ui.Insets { left: 0.0, right: if is_tight { 0.0 } else { button_w(mut v, .None, label, .None, .Primary) + 8.0 }, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
                     if a.menu == .CloseReason && a.menu_visible() { reason_menu(a, l, mut v) }
                 }
-                if is_tight { v.col("acts", ui.Box { gap: 8.0, align: .End }) { mut v => compose_acts(a, l, t, label, mut v) } }
-                else { v.row("acts", ui.Box { gap: 8.0, justify: .End }) { mut v => compose_acts(a, l, t, label, mut v) } }
+                if is_tight { v.col("acts", ui.Box { gap: 8.0, align: .End }) { mut v => compose_acts(a, l, repo, t, label, mut v) } }
+                else { v.row("acts", ui.Box { gap: 8.0, justify: .End }) { mut v => compose_acts(a, l, repo, t, label, mut v) } }
             }
         }
     }
 }
 
-priv fn compose_acts(a: App, l: Look, t: patch.Thread, label: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn compose_acts(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, label: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let c = a.compose
-    turn_button(a, l, turn_of(t), mut v)
+    turn_button(a, l, turn_of(t), a.turning(repo, t.number), mut v)
     if c.is_ready() { button(mut v, l, "Comment", .None, label, .None, .Primary, .Plain { act: .Comment }) } else { button_face(mut v, l, "Comment", .None, label, .None, .Primary, false) }
 }
 
 /// Closes or reopens the thread. An issue closes as one of two things, which the arrow chooses.
-priv fn turn_button(a: App, l: Look, turn: Turn, mut v: ui.View<Do>) needs { Pictures, Targets } {
+/// `out` is what is on its way to be done with it.
+priv fn turn_button(a: App, l: Look, turn: Turn, out: Turn, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let c = a.compose
     let not_planned = c.reason == .NotPlanned
     let (sign, ink, name): (Icon, ui.Color, str) = match turn {
@@ -87,14 +88,14 @@ priv fn turn_button(a: App, l: Look, turn: Turn, mut v: ui.View<Do>) needs { Pic
         .ReopenPull => (.GitPullRequest, l.success, "Reopen pull request")
     }
     let closes = turn is .CloseIssue | .ClosePull
-    let label = if c.sending == .Turn { if closes { "Closing…" } else { "Reopening…" } } else if c.text.body.text.trim().is_empty() { name } else if closes { "Close with comment" } else { "Reopen with comment" }
-    let on = c.sending == .None
+    let label = if out != .None { if out is .CloseIssue | .ClosePull { "Closing…" } else { "Reopening…" } } else if c.text.body.text.trim().is_empty() { name } else if closes { "Close with comment" } else { "Reopen with comment" }
+    let on = c.sending == .None && out == .None
     let edge = v.style(ui.Style { bg: .Some(l.button), border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true, opacity: if on { 1.0 } else { 0.5 } })
     let half = v.style(ui.Style { bg: .Some(l.button), hover_bg: .Some(if on { l.button_hover } else { l.button }) })
     v.row("turn", ui.Box { w: .Hug, h: .Fixed(32.0), style: edge }) { mut v =>
         v.row("go", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: half }) { mut v =>
             icon(mut v, sign, 16.0, ink)
-            say(mut v, label, medium(14.0), l.fg)
+            line(mut v, "label", label, medium(14.0), l.fg, .Hug)
         }
         if on { on_act(mut v, .TurnThread) }
         if turn != .CloseIssue { return }
@@ -153,14 +154,16 @@ pub fn comment_menu(a: App, l: Look, key: str, c: patch.Comment, target: patch.C
                 if on { on_act(mut v, .Quote { raw: c.raw.clone() }) }
             }
             if edit {
-                menu_item(mut v, l, "edit", "Edit", l.fg)
-                on_act(mut v, .EditComment { target, id: c.id.clone(), raw: c.raw.clone() })
+                let on = a.edit.id == c.id || !a.is_changing(c.id)
+                menu_item(mut v, l, "edit", "Edit", if on { l.fg } else { l.muted })
+                if on { on_act(mut v, .EditComment { target, id: c.id.clone(), raw: c.raw.clone() }) }
             }
             if !delete { return }
             if quote || edit { v.col("gap", ui.Box { pad: ui.Insets.xy(0.0, 4.0) }) { mut v => rule(mut v, "r", l.soft) } }
             if !a.confirm {
-                menu_item(mut v, l, "delete", "Delete", l.danger)
-                on_act(mut v, .AskDelete)
+                let on = !a.is_changing(c.id)
+                menu_item(mut v, l, "delete", "Delete", if on { l.danger } else { l.muted })
+                if on { on_act(mut v, .AskDelete) }
                 return
             }
             // The question is where Delete was, so that a second click there does nothing.

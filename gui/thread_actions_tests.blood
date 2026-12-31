@@ -84,8 +84,14 @@ fn closed(state: patch.TicketState) -> patch.Thread {
     t
 }
 
+/// The conversation on the code that hangs from the review in `pull`.
+fn talk() -> patch.ReviewThread {
+    let rows = patch.read_patch("@@ -1,2 +1,2 @@\n-let count = 1\n+let count = 2", "one.rs")
+    patch.ReviewThread { review: 5, path: "one.rs", line: 1, is_old: false, is_resolved: false, is_outdated: false, hunk: rows, comments: [comment("RC_1", "why two"), comment("RC_2", "because")] }
+}
+
 /// The whole app in a window that isn't there. Its GitHub always has `t` as every thread.
-struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, t: patch.Thread, archived: bool, time: u64 }
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, t: patch.Thread, talks: Vec<patch.ReviewThread>, archived: bool, time: u64 }
 
 fn page(number: u64, tab: patch.ThreadTab = .Talk) -> patch.Page { .Thread { repo: repo(), number, tab } }
 
@@ -94,10 +100,7 @@ fn Desk.answer(d: Desk, q: patch.Query) -> Option<patch.Answer> {
         .Me => .Me { me: person("mona") }
         .Repo { .. } => .Repo { info: patch.RepoInfo { id: repo(), is_archived: d.archived, ..patch_gui.press_tests.about() } }
         .Thread { number, .. } => .Thread { thread: patch.Thread { number, ..d.t.clone() } }
-        .ReviewThreads { .. } => {
-            let rows = patch.read_patch("@@ -1,2 +1,2 @@\n-let count = 1\n+let count = 2", "one.rs")
-            .ReviewThreads { threads: [patch.ReviewThread { review: 5, path: "one.rs", line: 1, is_old: false, is_resolved: false, is_outdated: false, hunk: rows, comments: [comment("RC_1", "why two"), comment("RC_2", "because")] }] }
-        }
+        .ReviewThreads { .. } => .ReviewThreads { threads: d.talks.clone() }
         .PullChecks { .. } => .Checks { checks: [] }
         _ => return .None
     })
@@ -110,7 +113,7 @@ fn open(t: patch.Thread, w: f32 = 1280.0, archived: bool = false) -> Desk {
     let a = patch_gui.App.new(page(7), true, NOW)
     a.w = w
     a.h = 2400.0
-    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, w, 2400.0), sh: ui.FakeShell {}, t: t.clone(), archived, time: 1 }
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, w, 2400.0), sh: ui.FakeShell {}, t: t.clone(), talks: [talk()], archived, time: 1 }
     d.w.prefer(.Instant)
     d.load()
     d
@@ -215,7 +218,7 @@ fn Desk.serve(mut d: Desk, move errands: Vec<patch_gui.Errand>, not: str = "") -
 
 fn Desk.hub(mut d: Desk, not: str = "") -> Vec<str> { d.serve(std.mem.take(mut d.a.errands), not) }
 
-fn sent(body: str, path: str) -> str { patch.text(std.json.Value.parse(body) catch { _ => std.json.Value.Null }, path) }
+fn sent(body: str, path: str) -> str { patch.text(std.json.Value.parse(body) catch { std.json.Bad { .. } => std.json.Value.Null }, path) }
 
 fn Desk.thread(d: Desk, number: u64 = 7) -> patch.Thread {
     if d.a.store.thread(repo(), number) is .Some(t) { return t.to_owned() }
@@ -418,10 +421,10 @@ test "answers that come late change their own thread and nothing else" {
     d.a.act(.Go { page: page(8) })
     d.load()
     d.a.write(.Reply, .Insert { text: "for eight" })
-    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "other" })
+    d.a.act(.EditComment { target: .IssueComment, id: "IC_2", raw: "other" })
     d.a.act(.Comment)
     let _ = d.serve(move late)
-    assert d.a.compose.sending == .Comment && d.reply() == "for eight" && d.a.compose.error == "" && d.a.edit.id == "IC_1" && d.a.edit.text.body.text == "other"
+    assert d.a.compose.sending == .Comment && d.reply() == "for eight" && d.a.compose.error == "" && d.a.edit.id == "IC_2" && d.a.edit.text.body.text == "other"
     assert d.thread(8).state == .Open && d.thread(8).events.len() == 2
     // The other is no longer what was known of it, so it is asked for when it is opened.
     assert d.thread(7).id == "gone"
@@ -432,13 +435,13 @@ test "answers that come late change their own thread and nothing else" {
     let late = std.mem.take(mut d.a.errands)
     d.a.act(.Go { page: page(9) })
     d.load()
-    let at = patch_gui.Place { repo: repo(), number: 7, gen: d.a.store.account_gen }
+    let at = patch_gui.Place { repo: repo(), number: 7 }
     for e in late { if e.work is .React { .. } { d.a.report(patch_gui.Report { id: e.id, outcome: .Reacted { at: at.clone(), subject: "IC_1", kind: .Eyes, add: true, result: .Err(.RateLimited) } }) } }
     assert d.a.trouble.id == "" && d.a.store.is_prefetch_paused(d.a.now_ms) && d.a.toggles.len() == 0
 }
 
 test "a limit stops prefetching whatever ran into it" {
-    let at = patch_gui.Place { repo: repo(), number: 7, gen: 0 }
+    let at = patch_gui.Place { repo: repo(), number: 7 }
     let all: Vec<patch_gui.Outcome> = [
         .Commented { at: at.clone(), result: .Err(.RateLimited) }, .Turned { at: at.clone(), turn: .CloseIssue, posted: .None, comment_failed: false, result: .Err(.RateLimited) },
         .Edited { at: at.clone(), id: "x", result: .Err(.RateLimited) }, .Deleted { at: at.clone(), id: "x", result: .Err(.RateLimited) },
@@ -456,8 +459,7 @@ test "an answer for another account leaves this one's threads alone" {
     let d = open(issue())
     d.a.act(.React { id: "IC_1", kind: .ThumbsUp })
     let late = std.mem.take(mut d.a.errands)
-    d.a.store.reset_for_account_switch(.Some(.Me { me: person("other") }), d.a.now_ms)
-    d.a.ask()
+    d.a.reset_for_account_switch(.Some(.Me { me: person("other") }))
     d.load_new()
     let _ = d.serve(move late)
     assert d.event(0).reactions == [reaction(.ThumbsUp, 2, false), reaction(.Heart, 1, true)] && d.a.toggles.len() == 0
@@ -689,7 +691,7 @@ test "two reactions at once both stay, whichever answer comes last" {
         assert d.a.errands.len() == 2
         assert d.a.shown_reactions(d.event(1)) == [reaction(.ThumbsUp, 1, true), reaction(.Eyes, 1, true)]
         // Neither answer knows of the other's reaction.
-        let at = patch_gui.Place { repo: repo(), number: 7, gen: d.a.store.account_gen }
+        let at = patch_gui.Place { repo: repo(), number: 7 }
         let one = patch_gui.Report { id: d.a.errands[0].id, outcome: .Reacted { at: at.clone(), subject: "IC_2", kind: .ThumbsUp, add: true, result: .Ok([reaction(.ThumbsUp, 1, true)]) } }
         let two = patch_gui.Report { id: d.a.errands[1].id, outcome: .Reacted { at, subject: "IC_2", kind: .Eyes, add: true, result: .Ok([reaction(.Eyes, 1, true)]) } }
         if swap { d.a.report(move two); d.a.report(move one) } else { d.a.report(move one); d.a.report(move two) }
@@ -753,7 +755,7 @@ test "each pad gets its own strokes and pastes" {
     assert !d.a.edit.text.body.focused && d.a.focused_pad() == .Some(.Reply)
     d.key(.Char { ch: 'v' }, CMD)
     let chores = std.mem.take(mut d.a.chores)
-    assert chores.len() == 2 && chores[0] is .Paste { target: .Edit } && chores[1] is .Paste { target: .Reply }
+    assert chores.len() == 2 && chores[0] is .Paste { target: .Edit, .. } && chores[1] is .Paste { target: .Reply, .. }
     d.a.write(.Edit, .Insert { text: "E" })
     assert d.a.edit.text.body.text.len() == 2 && d.reply() == "r"
     // The editor may be gone by then.
@@ -805,6 +807,9 @@ test "everything fits at every width" {
                 let (turn, send) = (d.box("$BOX/end/acts/turn"), d.box("$BOX/end/acts/Comment"))
                 // Beside each other, or under each other: never on top.
                 assert turn.x + turn.w <= send.x || turn.y + turn.h <= send.y
+                // The label keeps to one line.
+                assert d.box("$BOX/end/acts/turn/go/label").h < 32.0
+                if turn.y == send.y { assert std.f32.abs(turn.x + turn.w + 8.0 - send.x) < 0.1 }
                 assert send.x + send.w == box.x + box.w && turn.h == 32.0 && d.box("$BOX/end/acts/turn/go").w >= 80.0
             }
             let row = d.box("main/row-e0/box")
@@ -848,4 +853,315 @@ test "a menu whose comment went away takes no clicks" {
     d.a.act(.Flip { key: "talk/0" })
     d.show()
     assert !d.a.is_floating()
+}
+
+/// Gets what GitHub has now.
+fn Desk.refresh(mut d: Desk) { d.a.act(.Refresh); d.load() }
+fn Desk.go(mut d: Desk, move p: patch.Page) { d.a.act(.Go { page: p }); d.load() }
+fn Desk.edit(mut d: Desk, id: str, raw: str, target: patch.CommentTarget = .IssueComment) { d.a.act(.EditComment { target, id: id.clone(), raw: raw.clone() }) }
+
+test "another account finds nothing of the last one's" {
+    let d = open(issue())
+    d.a.write(.Reply, .Focus { on: true })
+    d.a.write(.Reply, .Insert { text: "secret" })
+    d.a.act(.Preview { target: .Reply, on: true })
+    d.a.act(.React { id: "IC_1", kind: .ThumbsUp })
+    d.edit("IC_1", "first")
+    d.a.write(.Edit, .Insert { text: "!" })
+    d.a.act(.SaveEdit)
+    d.a.act(.PopOn { menu: .Comment, mark: "IC_2" })
+    d.a.act(.AskDelete)
+    d.a.act(.DeleteComment { target: .IssueComment, id: "IC_2" })
+    d.a.act(.TurnThread)
+    d.a.trouble = patch_gui.Trouble { id: "IC_1", title: "x", why: "y" }
+    d.a.draft.title = "secret"
+    d.a.act(.PopOn { menu: .Comment, mark: "IC_1" })
+    d.a.act(.AskDelete)
+    assert d.a.errands.len() == 5 && d.a.running == 5 && d.a.is_floating() && d.a.turns.len() == 1 && d.a.edits.len() == 1 && d.a.deleting.len() == 1
+    // Two are with a worker, one waits for a worker, and two were never handed over.
+    let out: Vec<patch_gui.Errand> = d.a.take_errands()
+    let queue = std.sync.Channel.new<patch_gui.Errand>(0)
+    for i in 0..3 { if (try out.pop()).ok() is .Some(e) { if i == 0 { let _ = queue.try_send(move e) } else { d.a.errands.push(move e) } } }
+    let old = d.a.store.account_gen
+    d.a.recall(queue)
+    let visit = d.a.visit
+    d.a.reset_for_account_switch(.Some(.Me { me: person("other") }))
+    let _ = std.sync.Channel.into_vec(move queue)
+    assert out.len() == 2 && d.a.running == 2 && d.a.errands.len() == 0 && d.a.visit != visit
+    assert d.reply() == "" && !d.a.compose.text.body.focused && !d.a.compose.text.preview && d.a.compose.sending == .None && d.a.compose.number == 7
+    assert d.a.edit.id == "" && d.a.draft.title == "" && d.a.trouble.id == "" && !d.a.confirm && d.a.menu == .None && d.a.menu_on == "" && !d.a.is_floating()
+    assert d.a.toggles.len() == 0 && d.a.edits.len() == 0 && d.a.turns.len() == 0 && d.a.deleting.len() == 0
+    d.load_new()
+    let _ = d.asks()
+    // What comes back changes nothing, whether it worked or not.
+    let _ = d.serve(move out)
+    assert d.a.running == 0 && d.event(0).raw == "first\nline" && d.event(0).reactions.len() == 2 && d.thread().state == .Open && !d.asks()
+    let at = patch_gui.Place { repo: repo(), number: 7 }
+    let late: Vec<patch_gui.Outcome> = [
+        .Drawn { target: .Reply, result: .Err(.RateLimited) }, .Created { repo: repo(), result: .Err(.RateLimited) }, .Commented { at: at.clone(), result: .Err(.RateLimited) },
+        .Turned { at: at.clone(), turn: .CloseIssue, posted: .Some(comment("IC_9", "late")), comment_failed: false, result: .Err(.Offline) }, .Edited { at: at.clone(), id: "IC_1", result: .Err(.RateLimited) },
+        .Deleted { at: at.clone(), id: "IC_1", result: .Ok(()) }, .Reacted { at, subject: "IC_1", kind: .Eyes, add: true, result: .Err(.RateLimited) },
+    ]
+    d.a.running = late.len()
+    // They have the numbers that a new composer and editor start with.
+    for o in move late { d.a.report(patch_gui.Report { id: 0, gen: old, outcome: move o }) }
+    assert d.a.running == 0 && !d.a.store.is_prefetch_paused(d.a.now_ms) && !d.asks() && d.thread().events.len() == 2
+    assert d.a.compose.error == "" && d.a.compose.text.drawn is .None && d.a.trouble.id == "" && d.a.draft.error == ""
+    // An errand that slipped through isn't handed to a worker either.
+    d.a.act(.React { id: "IC_1", kind: .Eyes })
+    d.a.store.reset_for_account_switch(.None, d.a.now_ms)
+    assert d.a.take_errands().len() == 0 && d.a.running == 0
+}
+
+test "a new issue starts over with another account" {
+    let d = open(issue())
+    d.a.act(.Go { page: .NewIssue { repo: repo() } })
+    d.a.draft.title = "secret"
+    d.a.write(.NewIssue, .Focus { on: true })
+    d.a.write(.NewIssue, .Edit { key: .Paste })
+    d.a.draft.sending = true
+    let was = d.a.draft.text.seq
+    let old = d.a.store.account_gen
+    d.a.reset_for_account_switch(.None)
+    // It still belongs to the repository on the page, which its preview needs.
+    assert d.a.draft.title == "" && !d.a.draft.sending && d.a.draft.repo == Option.Some(repo()) && !d.a.draft.text.body.focused && d.a.focus == .None
+    assert !d.a.paste(.NewIssue, was, "secret") && d.a.draft.text.body.text == ""
+    d.a.report(patch_gui.Report { id: 0, gen: old, outcome: .Created { repo: repo(), result: .Ok(42) } })
+    assert d.a.page is .NewIssue { .. }
+}
+
+test "only the pad that is written in is sent with the keyboard" {
+    let d = open(pull(.Open))
+    let edit = "main/t0/open/b0/edit"
+    d.click("main/t0/open/h0/more/open")
+    d.click("main/t0/open/h0/more/menu/edit")
+    d.type_in("!")
+    assert d.a.focused_pad() == .Some(.Edit)
+    // Whatever gives one the keyboard takes it from the others.
+    d.a.write(.Reply, .Focus { on: true })
+    assert d.a.focused_pad() == .Some(.Reply) && !d.a.edit.text.body.focused
+    d.a.write(.Edit, .Press { x: 20.0, y: 20.0, clicks: 1, extend: false })
+    assert d.a.focused_pad() == .Some(.Edit) && !d.a.compose.text.body.focused
+    d.click("main/row-e0/box/head/more/open")
+    d.click("main/row-e0/box/head/more/menu/quote")
+    assert d.a.focused_pad() == .Some(.Reply) && !d.a.edit.text.body.focused
+    d.click("$edit/write/Edit comment")
+    // Somebody resolves the conversation, which folds it with the editor in it.
+    d.talks[0].is_resolved = true
+    d.refresh()
+    assert d.find(edit) is .None && d.a.edit.id == "RC_1" && d.a.focused_pad() == .None
+    d.key(.Enter, CMD)
+    assert d.a.errands.len() == 0
+    d.a.act(.SaveEdit)
+    assert d.a.errands.len() == 0
+    d.click("$BOX/write/Comment")
+    d.type_in("reply")
+    d.key(.Enter, CMD)
+    assert d.a.errands.len() == 1 && d.a.errands[0].work is .Comment { .. } && d.a.edits.len() == 0
+    let _ = d.hub()
+    // The editor is there again with its text, and without the keyboard.
+    d.a.act(.Flip { key: "talk/0" })
+    d.show()
+    assert d.find(edit) is .Some(_) && d.a.edit.text.body.text.contains("!") && d.a.focused_pad() != .Some(.Edit)
+    // One that is looked at isn't written in.
+    d.click("$BOX/write/Comment")
+    d.type_in("more")
+    d.click("$BOX/write/tabs/Preview")
+    let _ = d.hub()
+    d.key(.Enter, CMD)
+    assert d.a.focused_pad() == .None && d.a.errands.len() == 0
+    d.click("$BOX/write/tabs/Write")
+    assert d.a.focused_pad() == .Some(.Reply)
+    // Nor is one on another tab.
+    d.go(page(7, .Commits))
+    d.key(.Enter, CMD)
+    d.a.act(.Comment)
+    d.a.act(.TurnThread)
+    assert d.a.errands.len() == 0
+}
+
+test "a thread closes once, also for someone who left and came back" {
+    let d = open(issue())
+    d.click("$BOX/end/acts/turn/go")
+    let late = d.a.take_errands()
+    d.go(page(8))
+    // Another thread doesn't wait for it.
+    assert d.says("Close issue") && d.a.turning(repo(), 8) == .None
+    d.go(page(7))
+    assert d.a.compose.sending == .None && d.says("Closing…") && !d.says("Close issue")
+    d.click("$BOX/end/acts/turn/go")
+    d.click("$BOX/end/acts/turn/why")
+    d.a.act(.TurnThread)
+    d.a.act(.Pop { menu: .CloseReason })
+    assert d.a.errands.len() == 0 && !d.a.is_floating()
+    // They learn that it failed, and can try again.
+    let _ = d.serve(move late, "closeIssue")
+    assert d.a.turns.len() == 0 && d.says("Couldn't close the issue") && d.says("Close issue")
+    d.a.act(.Dismiss)
+    d.show()
+    d.click("$BOX/end/acts/turn/go")
+    assert d.hub().len() == 1 && d.thread().state == .Closed && d.a.turns.len() == 0 && d.says("Reopen issue")
+}
+
+test "a comment is changed by one thing at a time, whatever editor is open" {
+    let d = open(issue())
+    let head = "main/row-e0/box/head/more"
+    d.edit("IC_1", "first")
+    d.a.write(.Edit, .Insert { text: " one" })
+    d.a.act(.SaveEdit)
+    let late = d.a.take_errands()
+    assert late.len() == 1 && d.a.is_changing("IC_1")
+    // Another editor takes its place, and the first comment can't be edited or deleted meanwhile.
+    d.edit("I_7", "opening", .Issue)
+    d.show()
+    d.click("$head/open")
+    d.click("$head/menu/edit")
+    assert d.a.edit.id == "I_7"
+    d.click("$head/menu/delete")
+    assert !d.a.confirm
+    d.a.confirm = true
+    d.a.act(.DeleteComment { target: .IssueComment, id: "IC_1" })
+    d.edit("IC_1", "first")
+    assert d.a.edit.id == "I_7" && d.a.errands.len() == 0 && d.a.deleting.len() == 0
+    // Nor after going away and back.
+    d.go(page(8))
+    d.go(page(7))
+    d.edit("IC_1", "first")
+    d.a.edit = patch_gui.Edit { id: "IC_1", was: "first", text: patch_gui.Writing {} }
+    d.a.write(.Edit, .Insert { text: "second" })
+    assert d.a.edit.is_ready()
+    d.a.act(.SaveEdit)
+    assert d.a.errands.len() == 0 && !d.a.edit.sending
+    d.a.edit = patch_gui.Edit {}
+    // The other comment goes its own way.
+    d.edit("I_7", "opening", .Issue)
+    d.a.write(.Edit, .Insert { text: "!" })
+    d.a.act(.SaveEdit)
+    assert d.a.errands.len() == 1 && d.a.edits.len() == 2
+    let first = late[0].id
+    let _ = d.serve(move late)
+    assert d.event(0).raw == "New **words**" && d.a.edits.len() == 1 && d.a.edit.id == "I_7" && d.a.edit.sending
+    let _ = d.hub()
+    assert d.a.edits.len() == 0 && d.a.edit.id == ""
+    // An answer to an older edit doesn't replace a newer one.
+    let at = patch_gui.Place { repo: repo(), number: 7 }
+    d.a.report(patch_gui.Report { id: first, outcome: .Edited { at, id: "IC_1", result: .Ok(comment("IC_1", "older")) } })
+    assert d.event(0).raw == "New **words**"
+    // One that is being deleted isn't edited.
+    d.a.act(.PopOn { menu: .Comment, mark: "IC_1" })
+    d.a.act(.AskDelete)
+    d.a.act(.DeleteComment { target: .IssueComment, id: "IC_1" })
+    d.edit("IC_1", "first")
+    assert d.a.errands.len() == 1 && d.a.edit.id == ""
+}
+
+test "what counts as shown is what the page draws" {
+    let silent = pull(.Open)
+    if silent.events[0] is .Review { id, state, comment: c } { silent.events = [.Review { id, state, comment: patch.Comment { body: patch.Doc.from_html(""), ..c.clone() } }] }
+    let gone = pull(.Open)
+    gone.events = []
+    for x in [(pull(.Open), false, true, true), (pull(.Open), true, true, false), (silent, false, false, true), (gone, false, false, false)] {
+        let d = open(x.0)
+        d.talks[0].is_resolved = x.1
+        d.refresh()
+        let (box, talk_) = (d.find("main/row-e0/box") is .Some(_), d.find("main/t0/open/h0/more") is .Some(_))
+        assert box == x.2 && talk_ == x.3
+        assert (d.a.spot("PRR_1") != .None) == box && (d.a.spot("RC_1") != .None) == talk_ && d.a.spot("PR_7") == .Opening
+        for menu in [patch_gui.Menu.Comment, .React] {
+            for y in [("PRR_1", box), ("RC_2", talk_), ("PR_7", true)] {
+                d.a.act(.PopOn { menu, mark: y.0.clone() })
+                d.show()
+                assert d.a.menu_visible() == y.1 && d.a.is_floating() == y.1
+                d.a.act(.Dismiss)
+            }
+        }
+    }
+    // The review goes while a menu in its conversation is open, and what is said there is still known.
+    let d = open(pull(.Open))
+    d.click("main/t0/open/h0/more/open")
+    assert d.a.is_floating()
+    d.t.events = []
+    d.refresh()
+    assert d.a.store.look(.ReviewThreads { repo: repo(), number: 7 }) is .Some(.ReviewThreads { threads }) && threads.len() == 1
+    assert d.a.menu == .Comment && !d.a.is_floating() && d.find("away/all") is .None
+}
+
+test "a paste goes to the editor that asked for it, or nowhere" {
+    let d = open(issue())
+    let ask = asked_by(mut d, .Edit)
+    assert ask == 0
+    d.edit("IC_1", "first")
+    let one = asked_by(mut d, .Edit)
+    d.edit("I_7", "opening", .Issue)
+    assert one != 0 && !d.a.paste(.Edit, one, "late") && d.a.edit.text.body.text == "opening"
+    // Nor to a new editor of the same comment.
+    d.edit("IC_1", "first")
+    assert !d.a.paste(.Edit, one, "late") && d.a.edit.text.body.text == "first"
+    let two = asked_by(mut d, .Edit)
+    assert two != one && d.a.paste(.Edit, two, " now") && d.a.edit.text.body.text == "first now" && !d.a.paste(.Edit, two, "")
+    d.a.act(.CancelEdit)
+    assert !d.a.paste(.Edit, two, "late") && !d.a.paste(.Edit, 0, "late") && d.a.edit.text.body.text == ""
+    // A comment that was sent, and another thread's, have new ones.
+    d.a.write(.Reply, .Insert { text: "words" })
+    let three = asked_by(mut d, .Reply)
+    assert d.a.paste(.Reply, three, "!") && d.reply() == "words!"
+    d.a.act(.Comment)
+    let _ = d.hub()
+    assert !d.a.paste(.Reply, three, "late") && d.reply() == ""
+    let four = asked_by(mut d, .Reply)
+    d.go(page(8))
+    assert !d.a.paste(.Reply, four, "late") && d.reply() == ""
+}
+
+/// Asks for a paste, and says which editor it is for. 0 when nothing was asked.
+fn asked_by(mut d: Desk, target: patch_gui.PadTarget) -> u64 {
+    d.a.chores.clear()
+    d.a.write(target, .Edit { key: .Paste })
+    for c in d.a.chores { if c is .Paste { target: t, seq } && t == target { return seq } }
+    0
+}
+
+fn sees_caret(a: patch_gui.App, target: patch_gui.PadTarget) -> bool {
+    let g = a.sheet(target)
+    let body = a.writing(target).body
+    let y = body.row_y(body.caret_at(g).0)
+    y >= 0.0 && y + patch_gui.PAD_LEAD <= g.h(patch_gui.pad_rows(body.text, g.cols).len())
+}
+
+test "the caret stays in sight when the window gets narrow" {
+    for back in [0u64, 1500] {
+        for window in [false, true] {
+            let d = open(issue(), 1280.0)
+            d.edit("IC_1", "")
+            for target in [patch_gui.PadTarget.Reply, .Edit] {
+                d.a.act(.Sized { w: 1280.0, h: 860.0 })
+                d.a.write(target, .Focus { on: true })
+                d.a.write(target, .Insert { text: "word ".repeat(700) })
+                for _ in 0..back { d.a.write(target, .Edit { key: .Move { unit: .Grapheme, right: false, extend: false } }) }
+                assert sees_caret(d.a, target)
+                d.a.act(if window { .Window { w: 400.0, h: 860.0, focused: true } } else { .Sized { w: 400.0, h: 860.0 } })
+                assert d.a.w == 400.0 && sees_caret(d.a, target)
+            }
+        }
+    }
+}
+
+test "the ways to close hang from their button, whose words keep to one line" {
+    // With letters this wide, what is drawn is as wide as it was measured. Wider ones need more room.
+    for advance in [7.8f32, 14.0] {
+        for w in [400.0f32, 640.0, 1280.0] {
+            for text in ["", "words"] {
+                let d = open(issue(), w)
+                if !text.is_empty() { d.a.write(.Reply, .Insert { text: text.clone() }) }
+                d.a.act(.Pop { menu: .CloseReason })
+                d.w.invalidate()
+                let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText { advance }, draw)
+                let (go, label) = (d.box("$BOX/end/acts/turn/go"), d.box("$BOX/end/acts/turn/go/label"))
+                assert label.h == patch_gui.line_box(patch_gui.medium(14.0)) && std.f32.abs(label.y + label.h / 2.0 - go.y - go.h / 2.0) < 0.1
+                let (turn, menu) = (d.box("$BOX/end/acts/turn"), d.box("$BOX/end/above/reasons"))
+                assert inside(menu, 0.0, w)
+                if advance < 8.0 { assert std.f32.abs(menu.x + menu.w - turn.x - turn.w) < 0.1 }
+            }
+        }
+    }
 }
