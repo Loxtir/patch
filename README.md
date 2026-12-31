@@ -52,7 +52,11 @@ menu has the buttons under Zoom, Patch remembers the choice, and `--zoom 125` pi
 When the GitHub CLI has more than one account, or `GH_TOKEN` or `GITHUB_TOKEN` is set, the account's menu lists them under
 Account. The choice is Patch's own: it never runs `gh auth switch` or writes to `gh`'s files, so terminals keep the account
 they use. Patch remembers the name in `patch/account` in the config folder, and reads the token from `gh` each time it starts.
-Choosing the account tagged `default` follows `gh` again, also when `gh auth switch` changes it.
+If that fails, Patch goes back to the account `gh` uses and the menu says why.
+
+The account tagged `default` is the one `gh` uses. Choosing it follows `gh` again, also when `gh auth switch` changes it. With
+`GH_TOKEN` or `GITHUB_TOKEN` set, no account is tagged, and an Environment row stands for that token instead. Patch looks for
+changes to `gh`'s accounts when you come back to the window and when you open the menu, without asking GitHub.
 
 Pages can load before you open them. The account's menu has the choice under Prefetch, and Patch remembers it:
 

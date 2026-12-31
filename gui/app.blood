@@ -166,6 +166,11 @@ pub struct App {
     pub auth_switching: str
     /// Why the last switch failed.
     pub auth_error: str
+    /// The number of the last token that was asked for. Others come too late.
+    pub auth_id: u64
+    /// Whether GitHub refused the chosen account's token. It stays until GitHub takes one, as asking
+    /// again forgets the store's error.
+    pub auth_token_refused: bool
     pub adv: f32
     pub chores: Vec<Chore>
     /// Counts the pages visited, so each has its own scroll position.
@@ -221,7 +226,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         scale: Scale.default(), prefetch_mode: .Viewport, prefetcher: Prefetcher.new(),
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
-        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", adv: 7.2, chores: [], visit: 0, copied: "",
+        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
         compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, pad_seq: 0,
     }
@@ -246,6 +251,7 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.edits.clear()
     a.turns.clear()
     a.trouble = Trouble {}
+    a.auth_token_refused = false
     a.prefetcher = Prefetcher.new()
     // These two are about the app.
     if !(a.menu is .App | .Theme) { a.menu = .None }
@@ -478,6 +484,8 @@ pub fn App.act(mut a: App, move act: Do) {
         .Refresh => {
             a.visit_epoch += 1
             a.store.refresh(a.page_wants(), a.visit_epoch, a.now_ms)
+            // The token GitHub refused would only be refused again.
+            if !a.auth_pinned.is_empty() && a.auth_token_refused { a.chores.push(.RefreshAuth) }
         }
         .Copy { text } => { a.copied = text.clone(); a.chores.push(.Copy { text }) }
         .Split { on } => { a.split = on; a.rows.clear() }
@@ -603,6 +611,7 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
 /// Files an answer from a worker.
 pub fn App.land(mut a: App, move l: patch.Landed) {
     if l.gen != a.store.account_gen { a.store.land(move l, a.now_ms); return }
+    if l.key == "me" { a.note_me(l.result) }
     // Nothing on screen waits for a prefetch.
     if a.store.is_prefetching(l.key) { a.store.land(move l, a.now_ms); return }
     // An answer that replaces another may read differently. Other layouts stay.

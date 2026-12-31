@@ -269,3 +269,263 @@ test "the worker answers every request with its number and name" {
         }
     }
 }
+
+/// A program in place of `gh`, in a folder of its own.
+fn stand_in(script: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "d=$$(mktemp -d) && printf '#!/bin/sh\\n%s\\n' \"$$1\" > $$d/gh && chmod +x $$d/gh && printf %s $$d/gh", "sh", script.clone()] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.run_bytes(cmd, 0) catch { _ => return "" }
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+fn tidy(program: str) needs { std.sys.Process } {
+    if !program.ends_with("/gh") { return }
+    let cmd = std.sys.command("/bin/rm")
+    for a in ["-r", patch.dir_name(program)] { std.sys.arg(mut cmd, a) }
+    let _ = try std.sys.run_bytes(cmd, 0)
+}
+
+fn log_of(gh: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(std.path.join(patch.dir_name(gh), "log"))).ok() ?? "" }
+
+/// One errand of every kind that changes something, and a preview.
+fn works() -> Vec<patch_gui.Work> {
+    let repo = patch_gui.menu_tests.repo()
+    let at = patch_gui.Place { repo: repo.clone(), number: 7 }
+    [
+        .Create { issue: patch.IssueDraft { repo: repo.clone(), title: "t", body: "b", labels: [], assignees: [] } },
+        .Draw { target: .Reply, repo, text: "x" },
+        .Comment { at: at.clone(), subject: "I_1", body: "x" },
+        .Turn { at: at.clone(), subject: "I_1", turn: .CloseIssue, reason: .Completed, body: "x" },
+        .Edit { at: at.clone(), target: .IssueComment, id: "IC_1", body: "x" },
+        .Delete { at: at.clone(), target: .IssueComment, id: "IC_1" },
+        .React { at, subject: "IC_1", kind: .Eyes, add: true },
+    ]
+}
+
+test "a worker never sends an errand of an account that is gone" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let gh = stand_in("cat > /dev/null; printf '%s\\n' \"$$GH_TOKEN\" >> \"$$(dirname \"$$0\")/log\"; printf '<p>drawn</p>'")
+        defer tidy(gh)
+        let a = patch_gui.App.new(patch_gui.menu_tests.front(), true, 0)
+        let auth = patch.AuthOverride.new()
+        defer patch.AuthOverride.release(move auth)
+        auth.set_for(.Some("tok-mona"), a.store.account_gen)
+        let errands = std.sync.Channel.new<patch_gui.Errand>(0)
+        defer std.sync.Channel.release(move errands)
+        let reports = std.sync.Channel.new<patch_gui.Report>(0)
+        defer std.sync.Channel.release(move reports)
+        for w in move works() { let _ = a.run(move w) }
+        let late = a.errands.len()
+        for e in move a.take_errands() { let _ = errands.try_send(move e) }
+        // A worker holds these already when the account changes, so nobody can take them back.
+        a.reset_for_account_switch(.None)
+        auth.set_for(.Some("tok-hubot"), a.store.account_gen)
+        let _ = a.run(.Draw { target: .Reply, repo: patch_gui.menu_tests.repo(), text: "mine" })
+        for e in move a.take_errands() { let _ = errands.try_send(move e) }
+        assert late == 7 && a.running == 8
+        errands.close()
+        patch_gui.run_errands(gh, [("PATH", "/usr/bin:/bin")], auth, errands, reports)
+        assert log_of(gh) == "tok-hubot\n"
+        // Each is still reported, or the window would wait for it forever, and says nothing.
+        for i in 0..8 {
+            let .Ok(r) = reports.try_recv() else { assert false; return }
+            assert (r.gen == a.store.account_gen) == (i == 7)
+            if i == 7 { assert r.outcome is .Drawn { result: .Ok(_), .. } }
+            a.report(move r)
+            assert a.running == 7 - i && !a.store.is_prefetch_paused(a.now_ms) && a.trouble.id == ""
+        }
+    }
+}
+
+test "an errand that has begun ends with the account it began with" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The comment is only answered once the account has changed.
+        let comment = patch_gui.thread_actions_tests.said("addComment(")
+        let closed = patch_gui.thread_actions_tests.said("closeIssue(")
+        let gh = stand_in("d=$$(dirname \"$$0\"); body=$$(cat); printf '%s\\n' \"$$GH_TOKEN\" >> \"$$d/log\"; case \"$$body\" in *addComment*) i=0; while [ ! -e \"$$d/go\" ] && [ $$i -lt 500 ]; do sleep 0.02; i=$$((i+1)); done; printf %s '$comment';; *) printf %s '$closed';; esac")
+        defer tidy(gh)
+        let auth = patch.AuthOverride.new()
+        defer patch.AuthOverride.release(move auth)
+        auth.set_for(.Some("tok-mona"), 0)
+        let errands = std.sync.Channel.new<patch_gui.Errand>(0)
+        defer std.sync.Channel.release(move errands)
+        let reports = std.sync.Channel.new<patch_gui.Report>(0)
+        defer std.sync.Channel.release(move reports)
+        for w in move works() { if w is .Turn { .. } { let _ = errands.try_send(patch_gui.Errand { id: 1, gen: 0, work: move w }) } }
+        errands.close()
+        scope {
+            let t = fork { patch_gui.run_errands(gh, [("PATH", "/usr/bin:/bin")], auth, errands, reports) }
+            for _ in 0..500 { if !log_of(gh).is_empty() { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+            auth.set_for(.Some("tok-hubot"), 1)
+            let _ = try std.sys.write_text(std.path.join(patch.dir_name(gh), "go"), "")
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
+        }
+        assert log_of(gh) == "tok-mona\ntok-mona\n"
+        assert reports.try_recv() is .Ok(r) && r.gen == 0 && r.outcome is .Turned { result: .Ok(_), .. }
+    }
+}
+
+const WALL: u64 = 1_700_000_000_000
+
+/// Leaves an answer of `owner`'s to `Query.MyRepos` on disk, as an earlier run did.
+fn leave(owner: str) -> patch.DiskCache needs { std.sys.Fs } {
+    let disk = patch.DiskCache.open("/cache", WALL)
+    let _ = disk.set_account(owner)
+    commit(mut disk, "secret")
+    disk.flush()
+    patch.DiskCache.open("/cache", WALL)
+}
+
+fn staged(path: str) -> patch.DiskSaved needs { std.sys.Fs } {
+    patch.write_cache_entry("/cache", path, WALL, [.Ok { bytes: std.bytes.of_str("{}") }]) ?? patch.DiskSaved { file: "", size: 0, wall_ms: 0 }
+}
+
+fn commit(mut disk: patch.DiskCache, key: str) needs { std.sys.Fs } { let _ = disk.commit(key, staged(key)) }
+
+test "nothing on disk shows before it is known who this is" {
+    // A token in the environment, no accounts at all, and one that says who it is.
+    for x in [(config(["mona"], "mona", "GH_TOKEN"), ""), (config([], ""), ""), (two(), "mona")] {
+        provide { std.sys.MemFs() } {
+            let disk = leave("mona")
+            assert disk.account == "mona" && disk.len() == 1
+            assert patch_gui.claim_disk(mut disk, patch_gui.Access { config: x.0.clone() }.expected()) == x.1
+            // It stays for whoever this turns out to be.
+            assert disk.account == "mona" && disk.len() == 1
+        }
+    }
+    provide { std.sys.MemFs() } {
+        // What nobody is known to have seen goes at once, and so does another account's.
+        let disk = leave("")
+        assert disk.len() == 1 && patch_gui.claim_disk(mut disk, "") == "" && disk.len() == 0
+        let disk = leave("mona")
+        assert patch_gui.claim_disk(mut disk, "hubot") == "hubot" && disk.account == "hubot" && disk.len() == 0
+    }
+}
+
+test "what is on disk is used once GitHub says that it is theirs, and gone if it isn't" {
+    for x in [("Mona", true), ("hubot", false)] {
+        provide { std.sys.MemFs() } {
+            let disk = leave("mona")
+            let account = patch_gui.claim_disk(mut disk, "")
+            let a = patch_gui.App.new_with_disk(patch_gui.menu_tests.front(), true, 0, 1_000, [], WALL)
+            assert !a.store.has_any_cached() && a.store.take_disk_loads().len() == 0
+            // An answer that comes first isn't filed with what may be someone else's.
+            let q = patch.Query.Repo { repo: patch_gui.menu_tests.repo() }
+            let saved = staged(q.key())
+            let .Some(ans) = patch_gui.menu_tests.answer(q) else { assert false; return }
+            a.land(patch.Landed { key: q.key(), result: .Ok(move ans), disk: .Some(saved) })
+            patch_gui.sync_disk(mut a, mut disk, account)
+            assert disk.account == "mona" && disk.len() == 1 && disk.file_for(q.key()) is .None
+            account = a.meet(mut disk, x.0, WALL)
+            assert patch_gui.same_login(disk.account, x.0) && account == x.0
+            assert a.store.has_disk("secret", a.now_ms) == x.1 && (disk.file_for("secret") is .Some(_)) == x.1
+            patch_gui.sync_disk(mut a, mut disk, account)
+            assert (disk.file_for(q.key()) is .Some(_)) == x.1
+        }
+    }
+}
+
+test "a switch ends when its account is gone" {
+    let a = patch_gui.App.new(patch_gui.menu_tests.front(), true, 0)
+    a.auth = two()
+    a.switch_account("hubot")
+    let req = a.ask_token("hubot")
+    assert req.id == a.auth_id && a.auth_switching == "hubot"
+    // Another look that still has it changes nothing.
+    assert a.look_again(two(), "mona") == .None && a.auth_switching == "hubot" && a.auth_id == req.id
+    assert a.look_again(config(["mona"], "mona"), "mona") == .None
+    assert a.auth_switching == "" && a.auth_error.contains("hubot") && a.auth_id != req.id && a.auth.accounts == ["mona"]
+    // Its token comes too late, whatever the accounts are by then.
+    assert a.take_token(patch_gui.AuthRes { id: req.id, login: "hubot", result: .Ok("tok") }, two(), .None) is .None && a.auth_pinned == ""
+
+    // `gh` signed out while nobody looked.
+    a.auth = two()
+    a.switch_account("hubot")
+    let req = a.ask_token("hubot")
+    a.chores.clear()
+    assert a.take_token(patch_gui.AuthRes { id: req.id, login: "hubot", result: .Ok("tok") }, config(["mona"], "mona"), .None) is .None
+    assert a.auth_switching == "" && a.auth_error.contains("hubot") && looks(a) == 1
+    // Going back to `gh`'s own account isn't a switch to one named `default`.
+    a.auth_pinned = "mona"
+    a.switch_account("")
+    assert a.look_again(two(), "mona") == .None && a.auth_switching == "default"
+}
+
+test "an account goes by the name that gh has for it" {
+    let a = patch_gui.App.new(patch_gui.menu_tests.front(), true, 0)
+    a.auth = config(["Mona", "HuBot"], "Mona")
+    let req = a.ask_token("hubot")
+    assert req.login == "HuBot"
+    assert a.take_token(patch_gui.AuthRes { id: req.id, login: "hubot", result: .Ok("tok") }, a.auth.clone(), .None) == .Some(("HuBot", "tok"))
+    // A token that couldn't be read says why.
+    let req = a.ask_token("hubot")
+    assert a.take_token(patch_gui.AuthRes { id: req.id, login: "HuBot", result: .Err(.SignedOut) }, a.auth.clone(), .None) is .None && a.auth_error == patch.ApiError.SignedOut.message()
+}
+
+/// GitHub turns down the token in use.
+fn refuse(mut a: patch_gui.App) { a.land(patch.Landed { key: "me", result: .Err(.SignedOut), gen: a.store.account_gen }) }
+
+test "a refused token is read again on coming back and on trying again" {
+    let a = patch_gui.App.new(patch_gui.menu_tests.front(), true, 0)
+    a.auth = two()
+    a.act(.Window { w: 1280.0, h: 900.0, focused: true })
+    // `gh`'s own token is `gh`'s business.
+    refuse(mut a)
+    assert !a.auth_token_refused
+    a.auth_pinned = "hubot"
+    a.act(.Refresh)
+    assert looks(a) == 0
+    refuse(mut a)
+    assert a.auth_token_refused
+    // Coming back asks GitHub again, which forgets the error before the accounts are looked at.
+    a.act(.Window { w: 1280.0, h: 900.0, focused: false })
+    a.act(.Window { w: 1280.0, h: 900.0, focused: true })
+    assert a.store.error(.Me) is .None && looks(a) == 1
+    assert a.look_again(two(), "") == .Renew
+    a.auth_switching = "hubot"
+    // Once is enough while the token is on the way.
+    assert a.look_again(two(), "") == .None
+    // The same token as before isn't worth starting over for, and may be replaced later.
+    let req = a.ask_token("hubot")
+    assert a.take_token(patch_gui.AuthRes { id: req.id, login: "hubot", result: .Ok("old") }, two(), .Some("old")) is .None && a.auth_token_refused
+    a.chores.clear()
+    a.act(.Refresh)
+    assert a.store.error(.Me) is .None && looks(a) == 1 && a.look_again(two(), "") == .Renew
+    let req = a.ask_token("hubot")
+    assert a.take_token(patch_gui.AuthRes { id: req.id, login: "hubot", result: .Ok("new") }, two(), .Some("old")) == .Some(("hubot", "new"))
+    a.reset_for_account_switch(.None)
+    assert !a.auth_token_refused && a.look_again(two(), "hubot") == .None
+    // GitHub can also take the old one after all.
+    refuse(mut a)
+    a.land(patch.Landed { key: "me", result: .Ok(.Me { me: patch_gui.menu_tests.person("hubot") }), gen: a.store.account_gen })
+    a.chores.clear()
+    a.act(.Refresh)
+    assert !a.auth_token_refused && looks(a) == 0
+}
+
+test "links of the last frame aren't loaded for another account" {
+    let d = patch_gui.menu_tests.open_at(patch_gui.menu_tests.front(), 1280.0, 900.0)
+    d.a.prefetch_mode = .Render
+    let target = patch_gui.PrefetchTarget.Queries { queries: [patch.Query.MyRepos] }
+    let frame = patch_gui.Targets.Frame { visit: d.a.visit, count: 1, targets: [patch_gui.Target { id: ui.key("root").child("page${d.a.visit}"), target: target.clone() }] }
+    // It counts for the account that it was drawn for.
+    d.a.prefetcher.look(.Render, d.a.visit, frame, d.w, false, 0.0, 1_000)
+    assert d.a.prefetcher.waiting == [target]
+    let visit = d.a.visit
+    d.a.reset_for_account_switch(.None)
+    assert d.a.visit != visit && d.a.prefetcher.waiting.len() == 0 && d.a.prefetcher.spent() == 0
+    d.a.look_ahead(frame, d.w)
+    assert d.a.prefetcher.waiting.len() == 0 && d.a.store.take_prefetch_jobs(10_000).len() == 0
+}
+
+test "why the chosen account couldn't be used shows with a single account too" {
+    for c in [config(["mona"], "mona"), config([], "")] {
+        let d = menu(c, "")
+        assert d.find("$MENU/in/account") is .None
+        d.a.auth_error = "No luck"
+        d.show()
+        assert d.box("$MENU/in/account/auth_err").h > 0.0
+    }
+}
