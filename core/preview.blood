@@ -142,36 +142,61 @@ pub fn needs_github_markdown(text: str) -> bool {
     let in_fence = false
     let fence_char: u8 = 0
     let fence_len: u64 = 0
+    let fence_quote_depth: u64 = 0
     let failed_ticks: u64 = 0
+    let long_ticks_scanned = false
+    let long_ticks: Map<u64, u64> = Map.new()
+    let no_image_close = false
     let line_start: u64 = 0
 
     while i < n {
-        // Handle start-of-line checks (blank lines and fenced code blocks).
+        // Handle start-of-line checks (fenced code blocks, blockquote closure, and blank lines).
         if i == line_start {
             let line_end = find_line_end(text, i)
             let next_line = if line_end < n { line_end + 1 } else { n }
-            if is_blank_range(text, i, line_end) {
-                if !in_fence { failed_ticks = 0 }
-                i = next_line
-                line_start = next_line
-                continue
-            }
             if in_fence {
-                if is_fence_close(text, i, line_end, fence_char, fence_len) {
-                    in_fence = false
-                    fence_char = 0
-                    fence_len = 0
+                let (still_quoted, after_quotes) = skip_quote_depth(text, i, line_end, fence_quote_depth)
+                if still_quoted {
+                    if is_fence_close_at(text, after_quotes, line_end, fence_char, fence_len) {
+                        in_fence = false
+                        fence_char = 0
+                        fence_len = 0
+                        fence_quote_depth = 0
+                    }
+                    i = next_line
+                    line_start = next_line
+                    continue
                 }
+                // Fewer leading `>` quote markers than when the fence started: the blockquote
+                // ended, closing the fence so this line is parsed outside the fence.
+                in_fence = false
+                fence_char = 0
+                fence_len = 0
+                fence_quote_depth = 0
+            }
+            if is_blank_range(text, i, line_end) {
+                failed_ticks = 0
+                if long_ticks_scanned {
+                    long_ticks.clear()
+                    long_ticks_scanned = false
+                }
+                no_image_close = false
                 i = next_line
                 line_start = next_line
                 continue
             }
-            let (opened, fc, fl) = check_fence_open(text, i, line_end)
+            let (opened, fc, fl, qdepth) = check_fence_open(text, i, line_end)
             if opened {
                 in_fence = true
                 fence_char = fc
                 fence_len = fl
+                fence_quote_depth = qdepth
                 failed_ticks = 0
+                if long_ticks_scanned {
+                    long_ticks.clear()
+                    long_ticks_scanned = false
+                }
+                no_image_close = false
                 i = next_line
                 line_start = next_line
                 continue
@@ -185,23 +210,50 @@ pub fn needs_github_markdown(text: str) -> bool {
             continue
         }
 
-        // Backslash-escaped backtick does not open an inline code span.
-        if b == '\\' && i + 1 < n && text.byte(i + 1) == '`' {
-            i += 2
-            continue
+        // Backslash-escaped delimiters (`\\`, `` \` ``, `\!`).
+        if b == '\\' && i + 1 < n {
+            let esc = text.byte(i + 1)
+            if esc == '\\' || esc == '`' || esc == '!' {
+                i += 2
+                continue
+            }
         }
 
-        // Skip inline code spans (`...`, ``...``) in O(N) amortized time.
+        // Skip inline code spans (`...`, ``...``) in O(N) amortized time for all run lengths.
         if b == '`' {
             let k = run_of(text, i, '`')
-            let bit: u64 = if k < 64 { 1u64 << k } else { 0u64 }
-            if bit != 0 && (failed_ticks & bit) != 0 {
+            if k < 64 {
+                let bit: u64 = 1u64 << k
+                if (failed_ticks & bit) != 0 {
+                    i += k
+                    continue
+                }
+                let close = find_closing_ticks(text, i + k, k)
+                if close > 0 {
+                    // Advance line_start past any newlines inside the code span.
+                    let scan = i + k
+                    while scan < close {
+                        if text.byte(scan) == '\n' { line_start = scan + 1 }
+                        scan += 1
+                    }
+                    i = close + k
+                    continue
+                }
+                failed_ticks = failed_ticks | bit
+                i += k
+                continue
+            }
+            if !long_ticks_scanned {
+                scan_long_ticks(text, i + k, mut long_ticks)
+                long_ticks_scanned = true
+            }
+            let has_later = if long_ticks.lookup(k) is .Some(last) { last > i } else { false }
+            if !has_later {
                 i += k
                 continue
             }
             let close = find_closing_ticks(text, i + k, k)
             if close > 0 {
-                // Advance line_start past any newlines inside the code span.
                 let scan = i + k
                 while scan < close {
                     if text.byte(scan) == '\n' { line_start = scan + 1 }
@@ -210,8 +262,18 @@ pub fn needs_github_markdown(text: str) -> bool {
                 i = close + k
                 continue
             }
-            if bit != 0 { failed_ticks = failed_ticks | bit }
             i += k
+            continue
+        }
+
+        // 0. Markdown images (`![alt](url)`, `![alt][id]`, `![alt]`): external images require
+        //    GitHub's camo proxy URLs and repo-relative images require GitHub's repo context.
+        if b == '!' && i + 1 < n && text.byte(i + 1) == '[' {
+            if !no_image_close {
+                if has_image_close(text, i + 2) { return true }
+                no_image_close = true
+            }
+            i += 2
             continue
         }
 
@@ -293,14 +355,51 @@ priv fn is_blank_range(s: str, from: u64, to: u64) -> bool {
     true
 }
 
-/// Skips leading spaces/tabs and blockquote `>` prefixes on a line.
-priv fn skip_container_prefix(s: str, from: u64, to: u64) -> u64 {
+/// Advances past `depth` leading blockquote `>` markers (and surrounding spaces/tabs).
+/// Returns `(ok, pos)` where `ok` is `true` when at least `depth` markers were present.
+priv fn skip_quote_depth(s: str, from: u64, to: u64, depth: u64) -> (bool, u64) {
     let i = from
-    while i < to {
-        let c = s.byte(i)
-        if c == ' ' || c == '\t' || c == '>' { i += 1 } else { break }
+    let seen: u64 = 0
+    while seen < depth {
+        while i < to && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+        if i >= to || s.byte(i) != '>' { return (false, i) }
+        seen += 1
+        i += 1
     }
-    i
+    while i < to && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    (true, i)
+}
+
+/// Skips leading blockquote `>` and list markers (`- `, `* `, `+ `, `1. `, `1) `) on a line
+/// outside a fence. Returns `(pos, quote_depth)`.
+priv fn skip_open_container_prefix(s: str, from: u64, to: u64) -> (u64, u64) {
+    let i = from
+    let qdepth: u64 = 0
+    loop {
+        let ws = i
+        while ws < to && (s.byte(ws) == ' ' || s.byte(ws) == '\t') { ws += 1 }
+        if ws >= to { return (ws, qdepth) }
+        let c = s.byte(ws)
+        if c == '>' {
+            qdepth += 1
+            i = ws + 1
+            if i < to && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+            continue
+        }
+        if (c == '-' || c == '*' || c == '+') && ws + 1 < to && (s.byte(ws + 1) == ' ' || s.byte(ws + 1) == '\t') {
+            i = ws + 2
+            continue
+        }
+        if pv_digit(c) {
+            let d = ws
+            while d < to && pv_digit(s.byte(d)) && d - ws < 9 { d += 1 }
+            if d > ws && d + 1 < to && (s.byte(d) == '.' || s.byte(d) == ')') && (s.byte(d + 1) == ' ' || s.byte(d + 1) == '\t') {
+                i = d + 2
+                continue
+            }
+        }
+        return (ws, qdepth)
+    }
 }
 
 priv fn run_of(s: str, from: u64, ch: u8) -> u64 {
@@ -310,28 +409,27 @@ priv fn run_of(s: str, from: u64, ch: u8) -> u64 {
     i - from
 }
 
-priv fn check_fence_open(s: str, from: u64, to: u64) -> (bool, u8, u64) {
-    let at = skip_container_prefix(s, from, to)
-    if at >= to { return (false, 0, 0) }
+priv fn check_fence_open(s: str, from: u64, to: u64) -> (bool, u8, u64, u64) {
+    let (at, qdepth) = skip_open_container_prefix(s, from, to)
+    if at >= to { return (false, 0, 0, 0) }
     let c = s.byte(at)
-    if c != '`' && c != '~' { return (false, 0, 0) }
+    if c != '`' && c != '~' { return (false, 0, 0, 0) }
     let j = at
     while j < to && s.byte(j) == c { j += 1 }
     let run = j - at
-    if run < 3 { return (false, 0, 0) }
+    if run < 3 { return (false, 0, 0, 0) }
     // CommonMark: backtick fence info strings cannot contain backticks (prevents ```code``` on one line).
     if c == '`' {
         let k = j
         while k < to {
-            if s.byte(k) == '`' { return (false, 0, 0) }
+            if s.byte(k) == '`' { return (false, 0, 0, 0) }
             k += 1
         }
     }
-    (true, c, run)
+    (true, c, run, qdepth)
 }
 
-priv fn is_fence_close(s: str, from: u64, to: u64, fc: u8, fl: u64) -> bool {
-    let at = skip_container_prefix(s, from, to)
+priv fn is_fence_close_at(s: str, at: u64, to: u64, fc: u8, fl: u64) -> bool {
     let j = at
     while j < to && s.byte(j) == fc { j += 1 }
     if j - at < fl { return false }
@@ -349,7 +447,7 @@ priv fn find_closing_ticks(s: str, from: u64, k: u64) -> u64 {
             let ls = i + 1
             let le = find_line_end(s, ls)
             if is_blank_range(s, ls, le) { return 0 }
-            let (opened, _, _) = check_fence_open(s, ls, le)
+            let (opened, _, _, _) = check_fence_open(s, ls, le)
             if opened { return 0 }
             i = ls
             continue
@@ -363,6 +461,61 @@ priv fn find_closing_ticks(s: str, from: u64, k: u64) -> u64 {
         i += 1
     }
     0
+}
+
+/// Records the last start offset within the current paragraph (before any blank line or opening
+/// fence) for every backtick run of length >= 64 starting at or after `from`.
+priv fn scan_long_ticks(s: str, from: u64, mut last_pos: Map<u64, u64>) {
+    let n = s.len()
+    let i = from
+    while i < n {
+        let b = s.byte(i)
+        if b == '\n' {
+            let ls = i + 1
+            let le = find_line_end(s, ls)
+            if is_blank_range(s, ls, le) { return }
+            let (opened, _, _, _) = check_fence_open(s, ls, le)
+            if opened { return }
+            i = ls
+            continue
+        }
+        if b == '`' {
+            let run = run_of(s, i, '`')
+            if run >= 64 { last_pos.insert(run, i) }
+            i += run
+            continue
+        }
+        i += 1
+    }
+}
+
+/// True when an unescaped `]` closes a Markdown image alt text starting at `from` within the
+/// same paragraph (stopping at a blank line or fenced code block opener).
+priv fn has_image_close(s: str, from: u64) -> bool {
+    let n = s.len()
+    let i = from
+    while i < n {
+        let b = s.byte(i)
+        if b == '\n' {
+            let ls = i + 1
+            let le = find_line_end(s, ls)
+            if is_blank_range(s, ls, le) { return false }
+            let (opened, _, _, _) = check_fence_open(s, ls, le)
+            if opened { return false }
+            i = ls
+            continue
+        }
+        if b == '\\' && i + 1 < n {
+            let esc = s.byte(i + 1)
+            if esc == '\\' || esc == ']' {
+                i += 2
+                continue
+            }
+        }
+        if b == ']' { return true }
+        i += 1
+    }
+    false
 }
 
 // --- Byte classification helpers ---
@@ -386,22 +539,56 @@ priv fn ascii_eq_ci(s: str, at: u64, lit: str) -> bool {
     true
 }
 
-priv fn pv_word_byte(b: u8) -> bool { pv_alnum(b) || b == '_' }
+/// True when the run of `_` immediately before `pos` is a Markdown emphasis delimiter rather
+/// than part of an identifier (i.e. not preceded by an ASCII alphanumeric byte).
+priv fn is_underscore_left_delim(s: str, pos: u64, line_start: u64) -> bool {
+    let p = pos
+    while p > line_start && s.byte(p - 1) == '_' { p -= 1 }
+    p == line_start || !pv_alnum(s.byte(p - 1))
+}
+
+/// True when the run of `_` starting at `pos` is a Markdown emphasis delimiter rather than part
+/// of an identifier (i.e. not followed by an ASCII alphanumeric byte).
+priv fn is_underscore_right_delim(s: str, pos: u64) -> bool {
+    let n = s.len()
+    let p = pos
+    while p < n && s.byte(p) == '_' { p += 1 }
+    p >= n || !pv_alnum(s.byte(p))
+}
+
+priv fn is_word_left_blocked(s: str, pos: u64, line_start: u64) -> bool {
+    if pos <= line_start { return false }
+    let prev = s.byte(pos - 1)
+    if pv_alnum(prev) { return true }
+    prev == '_' && !is_underscore_left_delim(s, pos, line_start)
+}
+
+priv fn is_word_right_blocked(s: str, pos: u64) -> bool {
+    if pos >= s.len() { return false }
+    let next = s.byte(pos)
+    if pv_alnum(next) { return true }
+    next == '_' && !is_underscore_right_delim(s, pos)
+}
+
+priv fn is_hash_left_boundary(s: str, pos: u64, line_start: u64) -> bool {
+    if pos == line_start { return true }
+    let prev = s.byte(pos - 1)
+    if pv_space(prev) || prev == '(' || prev == '[' || prev == '{' || prev == '>' || prev == '"' || prev == '\'' || prev == ',' || prev == ';' || prev == '*' || prev == '~' || prev == '|' {
+        return true
+    }
+    prev == '_' && is_underscore_left_delim(s, pos, line_start)
+}
 
 // --- Pattern detectors ---
 
-/// `#<digits>` preceded by a boundary (` `, `(`, `[`, etc.) or `<owner>/<repo>`.
+/// `#<digits>` preceded by a boundary (` `, `(`, `[`, `_`, `|`, etc.) or `<owner>/<repo>`.
 priv fn is_issue_hash(s: str, i: u64, line_start: u64) -> bool {
     let n = s.len()
     if i + 1 >= n || !pv_digit(s.byte(i + 1)) { return false }
     let j = i + 1
     while j < n && pv_digit(s.byte(j)) { j += 1 }
-    if j < n && pv_word_byte(s.byte(j)) { return false }
-    if i == line_start { return true }
-    let prev = s.byte(i - 1)
-    if pv_space(prev) || prev == '(' || prev == '[' || prev == '{' || prev == '>' || prev == '"' || prev == '\'' || prev == ',' || prev == ';' || prev == '*' || prev == '~' {
-        return true
-    }
+    if is_word_right_blocked(s, j) { return false }
+    if is_hash_left_boundary(s, i, line_start) { return true }
     is_owner_repo_before(s, i, line_start)
 }
 
@@ -421,52 +608,74 @@ priv fn is_owner_repo_before(s: str, hash_at: u64, line_start: u64) -> bool {
         if pv_alnum(c) || c == '-' { q -= 1 } else { break }
     }
     if q == slash { return false }
-    if q == line_start { return true }
-    let before = s.byte(q - 1)
-    pv_space(before) || before == '(' || before == '[' || before == '{' || before == '>' || before == '"' || before == '\'' || before == ',' || before == ';' || before == '*' || before == '~'
+    is_hash_left_boundary(s, q, line_start)
 }
 
-/// `@<ascii-alnum>` preceded by a non-email boundary.
+/// `@<ascii-alnum>` preceded by a non-email boundary (allowing emphasis `_@alice_` while
+/// rejecting emails like `foo@bar.com`, `a.b@c.com`, and `foo_bar@baz.com`).
 priv fn is_mention(s: str, i: u64, line_start: u64) -> bool {
     let n = s.len()
     if i + 1 >= n || !pv_alnum(s.byte(i + 1)) { return false }
     if i == line_start { return true }
     let prev = s.byte(i - 1)
-    if pv_alnum(prev) || prev == '.' || prev == '_' || prev == '%' || prev == '+' || prev == '-' || prev == '/' || prev == '@' {
+    if prev == '_' { return is_underscore_left_delim(s, i, line_start) }
+    if pv_alnum(prev) || prev == '.' || prev == '%' || prev == '+' || prev == '-' || prev == '/' || prev == '@' {
         return false
     }
     true
 }
 
-/// `:<alnum/+/-/_>:` with at least one ASCII alphanumeric character (so `|:---:|` tables are
-/// excluded) and non-word/non-colon boundaries (so `12:30:45` and `std::io::Error` are excluded).
+/// Scans a single `:shortcode:` body starting at `start` (where `s.byte(start) == ':'`).
+/// Returns the byte index of the closing `:`, or `0` if invalid.
+priv fn scan_single_shortcode(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let j = start + 1
+    let lim = if start + 66 < n { start + 66 } else { n }
+    let has_alnum = false
+    while j < lim {
+        let c = s.byte(j)
+        if c == ':' {
+            if j == start + 1 || !has_alnum { return 0 }
+            return j
+        }
+        if pv_alnum(c) {
+            has_alnum = true
+        } else if c != '_' && c != '+' && c != '-' {
+            return 0
+        }
+        j += 1
+    }
+    0
+}
+
+/// One or more adjacent `:<alnum/+/-/_>:` shortcodes (e.g. `:rocket:` or `:rocket::tada:`),
+/// excluding table alignments `|:---:|`, times `12:30:45`, paths `std::io::Error`, and CSS
+/// `:hover::before`.
 priv fn is_emoji_shortcode(s: str, i: u64, line_start: u64) -> bool {
     let n = s.len()
     if i > line_start {
         let prev = s.byte(i - 1)
         if pv_alnum(prev) || prev == ':' || prev == '/' { return false }
     }
-    let j = i + 1
-    let lim = if i + 66 < n { i + 66 } else { n }
-    let has_alnum = false
-    while j < lim {
-        let c = s.byte(j)
-        if c == ':' {
-            if j == i + 1 || !has_alnum { return false }
-            if j + 1 < n {
-                let after = s.byte(j + 1)
-                if pv_alnum(after) || after == ':' || after == '/' { return false }
+    let cur = i
+    loop {
+        let close = scan_single_shortcode(s, cur)
+        if close == 0 { return false }
+        if close + 1 >= n { return true }
+        let after = s.byte(close + 1)
+        if after == ':' {
+            if close + 2 < n {
+                let next_c = s.byte(close + 2)
+                if pv_alnum(next_c) || next_c == '_' || next_c == '+' || next_c == '-' {
+                    cur = close + 1
+                    continue
+                }
             }
             return true
         }
-        if pv_alnum(c) {
-            has_alnum = true
-        } else if c != '_' && c != '+' && c != '-' {
-            return false
-        }
-        j += 1
+        if pv_alnum(after) || after == '/' { return false }
+        return true
     }
-    false
 }
 
 /// `https://github.com/` or `http://github.com/` (case-insensitive).
@@ -477,40 +686,31 @@ priv fn is_github_url(s: str, i: u64) -> bool {
 /// `GH-<digits>` (case-insensitive) at a token boundary.
 priv fn is_gh_ref(s: str, i: u64, line_start: u64) -> bool {
     let n = s.len()
-    if i > line_start {
-        let prev = s.byte(i - 1)
-        if pv_word_byte(prev) || prev == '-' { return false }
-    }
+    if is_word_left_blocked(s, i, line_start) || (i > line_start && s.byte(i - 1) == '-') { return false }
     if i + 3 >= n || !ascii_eq_ci(s, i, "gh-") || !pv_digit(s.byte(i + 3)) { return false }
     let j = i + 3
     while j < n && pv_digit(s.byte(j)) { j += 1 }
-    if j < n && pv_word_byte(s.byte(j)) { return false }
+    if is_word_right_blocked(s, j) { return false }
     true
 }
 
 /// `GHSA-` security advisory identifier at a token boundary.
 priv fn is_ghsa(s: str, i: u64, line_start: u64) -> bool {
-    if i > line_start {
-        let prev = s.byte(i - 1)
-        if pv_word_byte(prev) || prev == '-' { return false }
-    }
+    if is_word_left_blocked(s, i, line_start) || (i > line_start && s.byte(i - 1) == '-') { return false }
     ascii_eq_ci(s, i, "ghsa-") && i + 5 < s.len() && pv_alnum(s.byte(i + 5))
 }
 
 /// Uppercase `[A-Z]{2,}-[0-9]+` custom autolink prefix (e.g. `JIRA-123`, `LIN-42`).
 priv fn is_custom_autolink(s: str, i: u64, line_start: u64) -> bool {
     let n = s.len()
-    if i > line_start {
-        let prev = s.byte(i - 1)
-        if pv_word_byte(prev) || prev == '-' || prev == '/' { return false }
-    }
+    if is_word_left_blocked(s, i, line_start) || (i > line_start && (s.byte(i - 1) == '-' || s.byte(i - 1) == '/')) { return false }
     let j = i
     while j < n && pv_upper(s.byte(j)) { j += 1 }
     if j - i < 2 || j + 1 >= n || s.byte(j) != '-' { return false }
     let d = j + 1
     if !pv_digit(s.byte(d)) { return false }
     while d < n && pv_digit(s.byte(d)) { d += 1 }
-    if d < n && (pv_word_byte(s.byte(d)) || s.byte(d) == '-') { return false }
+    if is_word_right_blocked(s, d) || (d < n && s.byte(d) == '-') { return false }
     let token = s[i..d]
     if token == "UTF-8" || token == "UTF-16" || token == "UTF-32" { return false }
     true
@@ -536,7 +736,7 @@ priv fn check_commit_sha(s: str, i: u64, line_start: u64) -> u64 {
         true
     } else {
         let prev = s.byte(i - 1)
-        if pv_word_byte(prev) || prev == '-' || prev == '/' {
+        if is_word_left_blocked(s, i, line_start) || prev == '-' || prev == '/' {
             false
         } else if prev == '.' {
             i >= line_start + 3 && s.byte(i - 2) == '.' && s.byte(i - 3) == '.'
@@ -568,7 +768,7 @@ priv fn is_sha_end_boundary(s: str, j: u64) -> bool {
     let n = s.len()
     if j >= n { return true }
     let next = s.byte(j)
-    if pv_word_byte(next) || next == '-' || next == '/' { return false }
+    if is_word_right_blocked(s, j) || next == '-' || next == '/' { return false }
     // Avoid matching filenames like `a1b2c3d.png`, while allowing end-of-sentence `a1b2c3d.`.
     if next == '.' {
         if j + 1 >= n { return true }
@@ -600,7 +800,7 @@ priv fn is_raw_html_tag(s: str, i: u64, line_start: u64) -> bool {
     let name = std.text.ascii_lower_str(s[at..end].clone())
     if name.len() == 1 {
         // Avoid false positives on generic type params like `Foo<A>`, `Vec<B>`, `Option<S>`.
-        if i > line_start && pv_word_byte(s.byte(i - 1)) { return false }
+        if is_word_left_blocked(s, i, line_start) { return false }
         if name == "a" { return pv_space(delim) }
         return match name {
             "b" | "i" | "p" | "q" | "s" | "u" => true

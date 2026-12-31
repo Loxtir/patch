@@ -443,7 +443,7 @@ priv fn leading_checkbox(li: str) -> Option<bool> {
         }
     }
     if at + 6 >= n || li.byte(at) != '<' { return .None }
-    if std.text.ascii_lower_str(li[(at + 1)..(at + 6)].clone()) != "input" { return .None }
+    if !starts_with_ascii_ci(li, at + 1, "input") { return .None }
     let sep = li.byte(at + 6)
     if sep != ' ' && sep != '\t' && sep != '\n' && sep != '\r' { return .None }
     let close = li.find_from(">", at + 6) catch { _ => return .None }
@@ -452,6 +452,16 @@ priv fn leading_checkbox(li: str) -> Option<bool> {
     let kind = attr(attrs, "type") ?? ""
     if std.text.ascii_lower_str(kind) != "checkbox" { return .None }
     .Some(attr(attrs, "checked") is .Some(_))
+}
+
+/// Byte-level case-insensitive ASCII prefix match, avoiding mid-codepoint UTF-8 slices.
+priv fn starts_with_ascii_ci(s: str, at: u64, lit: str) -> bool {
+    let len = lit.len()
+    if at + len > s.len() { return false }
+    for j in 0..len {
+        if std.text.ascii_lower(s.byte(at + j)) != std.text.ascii_lower(lit.byte(j)) { return false }
+    }
+    true
 }
 
 priv fn skip_ws(s: str, from: u64) -> u64 {
