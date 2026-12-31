@@ -19,6 +19,9 @@ pub struct FileDiff {
 @derive(Copy, Eq, Show)
 pub enum RowKind { Hunk, Same, Added, Removed, NoNewline }
 
+/// Whether it is a line of one of the files, and not about them.
+pub fn DiffRow.is_code(r: DiffRow) -> bool { r.kind != .Hunk && r.kind != .NoNewline }
+
 pub struct DiffRow {
     pub kind: RowKind
     /// Line numbers from 1; 0 where the line isn't in that file.

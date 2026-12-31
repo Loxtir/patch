@@ -19,7 +19,7 @@ fn row(kind: str, numbers: Vec<u64>, code: str) -> str {
 fn suggest(rows: Vec<str>) -> str { "<div class=\"js-suggested-changes-blob\"><div>Suggested change</div><table><tbody>${std.text.join(rows, "")}</tbody></table></div>" }
 
 /// The suggestion of the pull request that this was made for.
-fn friend() -> str { suggest([row("deletion", [2], "    label = name.strip()"), row("addition", [2], "    label = name.strip()<span class=\"x x-first x-last\"> or \"friend\"</span>")]) }
+pub fn friend() -> str { suggest([row("deletion", [2], "    label = name.strip()"), row("addition", [2], "    label = name.strip()<span class=\"x x-first x-last\"> or \"friend\"</span>")]) }
 
 /// A document laid out and drawn, with the width of a character of code.
 struct Sheet { laid: patch_gui.Laid, adv: f32 }
@@ -217,8 +217,8 @@ test "suggested code in other scripts keeps its columns and has its fonts" {
 }
 
 test "what is stressed is cut where its line is" {
-    assert patch_gui.stressed("abcdef", 2, 2, 4).len() == 0
-    assert patch_gui.stressed("abcdef", 1, 3, 4) == [(1u64, 0u64, 2u64)]
-    assert patch_gui.stressed("abcdefghij", 2, 10, 4) == [(2u64, 0u64, 2u64), (0, 1, 4), (0, 2, 2)]
-    assert patch_gui.stressed("中文ab", 3, 7, 8) == [(2u64, 0u64, 3u64)]
+    assert patch.code_spans("abcdef", 2, 2, 4).len() == 0
+    assert patch.code_spans("abcdef", 1, 3, 4) == [(1u64, 0u64, 2u64)]
+    assert patch.code_spans("abcdefghij", 2, 10, 4) == [(2u64, 0u64, 2u64), (0, 1, 4), (0, 2, 2)]
+    assert patch.code_spans("中文ab", 3, 7, 8) == [(2u64, 0u64, 3u64)]
 }

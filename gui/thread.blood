@@ -49,7 +49,8 @@ priv fn thread_title(a: App, l: Look, room: f32, repo: patch.RepoId, t: patch.Th
     v.row("title", ui.Box { gap: 16.0, align: .Start }) { mut v =>
         let font = ui.Font { line_height: 40.0, trim_line_height: false, ..bold(30.0) }
         let st = v.style(ui.Style { font, color: .Some(l.fg) })
-        if !code_title(mut v, l, "t", "${t.title} #${t.number}", bold(30.0), l.fg, room, .None) {
+        if printed(a, l, mut v, "t", "title") {}
+        else if !code_title(mut v, l, "t", "${t.title} #${t.number}", bold(30.0), l.fg, room, .None) {
             let title = "${t.title} #${t.number}"
             if has_script(title) { wrapped(mut v, "t", title, ui.Style { font: bold(30.0), color: .Some(l.fg) }, room, 40.0); v.space() } else { v.text_box("t", title, .Fill, .Hug, st) }
         } else { v.space() }

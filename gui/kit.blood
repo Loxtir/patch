@@ -537,11 +537,16 @@ pub const FRAME_TOP: ui.CornerRadii = ui.CornerRadii { tl: 5.0, tr: 5.0, br: 0.0
 
 /// The message in an empty list or in place of something that failed.
 pub fn blank(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, title: str, about: str) needs { Pictures, Targets } {
+    blank_with(mut v, l, key, sign, title) { mut v => if !about.is_empty() { say(mut v, about, regular(14.0), l.muted) } }
+}
+
+/// The same with anything under the title.
+pub fn blank_with(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, title: str, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
     let st = frame(mut v, l)
     v.col(key, ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(32.0, 48.0), style: st }) { mut v =>
         icon(mut v, sign, 24.0, l.muted)
         say(mut v, title, bold(20.0), l.fg)
-        if !about.is_empty() { say(mut v, about, regular(14.0), l.muted) }
+        body(mut v)
     }
 }
 

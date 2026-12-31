@@ -55,17 +55,74 @@ pub fn App.prepare(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.Wi
         .Thread { repo, number, tab } => made = a.prepare_thread(repo, number, tab, mut r, w)
         .Run { repo, job, .. } => {
             if job != 0 && a.store.look(.Log { repo, job }) is .Some(.Log { lines }) {
-                let cols = columns(a.log_w() - LOG_GUTTER - 32.0, a.adv)
+                // The lines of a group start two columns further in.
+                let cols = columns(a.log_w() - LOG_GUTTER - 32.0, a.adv) - 2
                 if a.stale("log", cols) {
                     // The lines of a folded group take no room.
-                    let tops = tops_of(lines.len(), { i => if lines[i].group != 0 && !a.open.contains("group/${lines[i].group - 1}") { 0 } else { patch.rows_for(lines[i].text, cols - 2) } })
+                    let tops = tops_of(lines.len(), { i => if lines[i].group != 0 && !a.open.contains("group/${lines[i].group - 1}") { 0 } else { patch.rows_for(lines[i].text, cols) } })
                     a.rows.insert("log", Rows { cols, tops })
                     made = true
                 }
             }
         }
     }
+    if a.lay_prints(mut r, w) { made = true }
+    if a.settle_selection(mut r, w, made) { made = true }
     made
+}
+
+/// The page's titles and other text that is no document but can be selected as one, by the key each
+/// has in `laid`.
+priv fn App.prints(a: App) -> Vec<(str, Print)> {
+    let out: Vec<(str, Print)> = []
+    match a.page {
+        .Home { search } => {
+            let q = if search.is_empty() { patch.Query.MyRepos } else { patch.Query.FindRepos { text: search.clone() } }
+            if a.store.look(q) is .Some(.Repos { repos }) {
+                for i in 0..repos.len() { if !repos[i].about.is_empty() { out.push(("repo$i", Print { words: repos[i].about.clone(), width: std.num.min(a.full(), 900.0), size: 14.0, lead: 21.0, ink: .Muted })) } }
+            }
+        }
+        .Code { repo, path, .. } => if path.is_empty() && a.store.repo(repo) is .Some(info) && !info.about.is_empty() {
+            out.push(("about", Print { words: info.about.clone(), width: if a.is_wide() { SIDE } else { a.full() }, size: 16.0, lead: 24.0 }))
+        }
+        .Commit { repo, sha } => if a.store.look(.Commit { repo: repo.clone(), sha: sha.clone() }) is .Some(.Commit { commit: c, .. }) {
+            out.push(("commit-title", Print { words: c.title.clone(), width: a.full() - 34.0, size: 18.0, lead: 27.0, heavy: true }))
+            if !c.body.is_empty() { out.push(("commit-body", Print { words: c.body.clone(), width: a.full() - 34.0, size: 12.0, lead: 18.0, ink: .Muted, is_code: true })) }
+        }
+        .Releases { repo, page } => if a.store.look(.Releases { repo: repo.clone(), page }) is .Some(.Releases { releases, .. }) {
+            // The pills beside it keep their room.
+            for i in 0..releases.len() { out.push(("release-name$i", Print { words: releases[i].name.clone(), width: a.release_w() - 180.0, size: 24.0, lead: 34.0, heavy: true, hugs: true })) }
+        }
+        .Thread { repo, number, .. } => if a.store.thread(repo, number) is .Some(t) {
+            out.push(("title", Print { words: "${t.title} #${t.number}", width: a.full(), size: 30.0, lead: 40.0, heavy: true, ticks: true }))
+        }
+        .Run { repo, id, job } => {
+            if a.store.run(repo, id) is .Some(run) { out.push(("run-title", Print { words: "${run.title} #${run.number}", width: a.full() - 220.0, size: 20.0, lead: 28.0, heavy: true })) }
+            if job == 0 {
+                let notes = a.notes_of(repo, id)
+                for i in 0..std.num.min(notes.len(), NOTES) {
+                    out.push(("note-title$i", Print { words: note_heading(notes[i]), width: a.log_w() - 62.0, size: 14.0, lead: 21.0, heavy: true }))
+                    out.push(("note$i", Print { words: notes[i].text.clone(), width: a.log_w() - 62.0, size: 12.0, lead: 18.0, ink: .Muted }))
+                }
+            }
+        }
+        _ => {}
+    }
+    for q in a.page_wants() {
+        // The folder tree is too narrow for this.
+        if q is .Paths { .. } { continue }
+        if a.store.error(q) is .Some(e) { out.push(("error/${q.key()}", Print { words: e.message(), width: std.num.min(a.full() - 66.0, 720.0), size: 14.0, lead: 21.0, ink: .Muted, hugs: true })) }
+    }
+    out
+}
+
+priv fn App.lay_prints(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.WindowHost } {
+    let some: Vec<(str, Laid)> = []
+    for x in a.prints() {
+        if a.laid.get_view(x.0) is .Some(old) && old.room == x.1.width && old.words == x.1.words { continue }
+        some.push((x.0.clone(), lay_print(x.1, mut r, w)))
+    }
+    a.keep_all(move some)
 }
 
 /// The space for line numbers beside a file, a unified diff, half a split diff and a log.

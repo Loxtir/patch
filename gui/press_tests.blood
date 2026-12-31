@@ -254,7 +254,7 @@ fn show(page: patch.Page, menu: patch_gui.Menu) -> ui.View<patch_gui.Do> {
 
 /// Whether node `ix` is a link.
 fn is_link(v: ui.View<patch_gui.Do>, ix: u64) -> bool {
-    for m in v.decl.marks { if m.node.to_u64() == ix && m.input_mask == patch_gui.link_mask().bits() { return true } }
+    for m in v.decl.marks { if m.node.to_u64() == ix && patch_gui.is_link_mask(m.input_mask) { return true } }
     false
 }
 

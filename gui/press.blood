@@ -98,7 +98,8 @@ pub fn is_file_or_folder_page(page: patch.Page) -> bool {
 
 /// Makes the last thing drawn a link. Without an address it isn't one: it is a button if it does
 /// something else, and nothing at all if it doesn't.
-pub fn on_link(mut v: ui.View<Do>, move to: Link) needs { Targets } {
+/// In a text that can be selected, `hold` keeps a drag from being a click.
+pub fn on_link(mut v: ui.View<Do>, move to: Link, hold: Option<Hold> = .None) needs { Targets } {
     // The toolkit draws again to find a click's handler, and only a part of the window.
     let rule: PrefetchRule = match to {
         .Page { prefetch, .. } | .Both { prefetch, .. } => prefetch
@@ -117,7 +118,7 @@ pub fn on_link(mut v: ui.View<Do>, move to: Link) needs { Targets } {
     match move to {
         .Page { page, .. } => on_link_fn(mut v, .Go { page: page.clone() }) { page.url() }
         .Web { url } => if !url.is_empty() { on_link_fn(mut v, .Browse { url: url.clone() }) { url.clone() } }
-        .Both { act, url, .. } => if url.is_empty() { on_act(mut v, move act) } else { on_link_fn(mut v, move act) { url.clone() } }
+        .Both { act, url, .. } => if hold is .Some(h) { on_text_link(mut v, h, move act, url) } else if url.is_empty() { on_act(mut v, move act) } else { on_link_fn(mut v, move act) { url.clone() } }
     }
     if page is .Some(p) && node_of(v, before) is .Some(id) {
         let effective_rule = if is_follow_href && rule == .Follow && is_file_or_folder_page(p) {
@@ -160,14 +161,20 @@ pub fn on_link_fn(mut v: ui.View<Do>, move act: Do, url: () -> str) {
 /// What a link listens for. A button never waits for the release, so this also tells them apart.
 pub fn link_mask() -> ui.InputMask { ui.InputMask.of(.Down).with(.Up) }
 
+/// Whether what listens for this is a link, by itself or in a text that can be selected.
+pub fn is_link_mask(bits: u16) -> bool { bits == link_mask().bits() || bits == text_link_mask().bits() }
+
 /// The pointer's shape for what is under it. It is read from the window's own record of what was
 /// drawn, which the extra draws that find a click's handler leave alone.
 pub fn cursor_on(w: ui.Scene<Do>) -> ui.PointerCursor {
     let .Some(node) = w.slab.v.decl.find(w.hovered()) else { return .Default }
-    let want = link_mask().bits()
     for m in w.slab.v.decl.marks {
-        if m.node == node && m.input_mask == want { return .Pointer }
-        if m.node == node && m.input_mask == pad_mask().bits() { return .Text }
+        if m.node != node { continue }
+        let .Some(mask) = ui.InputMask.from_bits(m.input_mask) else { continue }
+        // Text also listens for this while it is pressed.
+        let bits = mask.without(.Move).bits()
+        if is_link_mask(bits) { return .Pointer }
+        if bits == text_mask().bits() || bits == pad_mask().without(.Move).bits() { return .Text }
     }
     .Default
 }

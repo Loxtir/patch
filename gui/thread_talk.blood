@@ -179,6 +179,7 @@ pub fn App.paste(mut a: App, target: PadTarget, seq: u64, move text: str) -> boo
 
 pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
     if target == .Edit && a.edit.id.is_empty() { return }
+    if stroke is .Press { .. } | .Focus { on: true } { a.unselect() }
     // Only one has the keyboard. The window doesn't always say that a press gave it.
     if stroke is .Press { .. } && !a.writing(target).body.focused { a.write(target, .Focus { on: true }) }
     if stroke is .Focus { on: true } { for other in PADS { if other != target { a.let_go(other) } } }

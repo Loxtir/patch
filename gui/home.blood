@@ -27,7 +27,7 @@ priv fn repo_row(a: App, l: Look, i: u64, r: patch.RepoCard, mut v: ui.View<Do>)
             link(mut v, "to", r.id.slug(), bold(20.0), l.accent, l.accent, .Hug, .Page { page: .Code { repo: r.id.clone(), rev: "", path: "" } })
             outline_pill(mut v, "v", if r.is_private { "Private" } else if r.is_archived { "Public archive" } else { "Public" }, l.muted, l.border)
         }
-        if !r.about.is_empty() { prose_in(mut v, "a", r.about, regular(14.0), l.muted, a.full()) }
+        if !r.about.is_empty() && !printed(a, l, mut v, "a", "repo$i") { prose_in(mut v, "a", r.about, regular(14.0), l.muted, a.full()) }
         v.row("f", ui.Box { gap: 16.0, align: .Center }) { mut v =>
             if !r.language.is_empty() {
                 v.row("lang", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>

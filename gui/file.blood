@@ -141,15 +141,19 @@ priv fn code_lines(a: App, l: Look, lines: Vec<patch.CodeLine>, mut v: ui.View<D
     let .Some(rows) = a.rows.get_view("blob") else { return }
     let (from, to) = near(a, a.long_top, rows.total())
     let font = mono(12.0)
+    let id = v.scope_id().child("long")
+    let hold = a.hold(.Blob, 0.0 - CODE_GUTTER, -8.0, is_over(mut v, id))
     v.stack("long", ui.Box { h: .Fixed(rows.total().to_f32() * ROW + 16.0) }) { mut v =>
         let i = rows.at(from)
         while i < lines.len() && rows.tops[i].to_u64() < to {
             let y = 8.0 + rows.tops[i].to_f32() * ROW
             let _ = v.paint_text("${i + 1}", ui.PaintText { at: ui.Rect { x: 0.0, y: y + 2.0, w: 50.0, h: 18.0 }, color: l.muted, font: ui.Font { align: .Right, ..font } })
+            tint_selection(a, l, mut v, .Blob, i, lines[i].text, CODE_GUTTER, y, rows.cols)
             paint_code(mut v, l, lines[i].text, lines[i].tones, CODE_GUTTER, y, rows.cols, a.adv)
             i += 1
         }
     }
+    on_text(mut v, hold)
 }
 
 /// Paints one line of code, wrapped at `cols`.
