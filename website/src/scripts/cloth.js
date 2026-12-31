@@ -20,7 +20,6 @@ function joins(g, k, put) {
   const at = (x, y) => g[y]?.[x] === "#", n = k >> 1
   g.forEach((l, y) => { for (let x = -1; x < l.length; x++) for (const s of [0, 1]) if (at(x + s, y) && at(x + 1 - s, y + 1) && !at(x + 1 - s, y) && !at(x + s, y + 1)) for (let i = 0; i < n; i++) for (let j = 0; j < n - i; j++) { put(s ? (x + 1) * k - 1 - i : (x + 1) * k + i, (y + 1) * k - 1 - j); put(s ? (x + 1) * k + i : (x + 1) * k - 1 - i, (y + 1) * k + j) } })
 }
-const MARK = "......##...............|......##...##...##.....|......##...##...##.....|......##...##...##.....|......##...##...##.....|.######################|######################.|.....##....##....##....|.....##....##....##....|.....##....##....##....|.....##....##....##....|...........##.........."
 export const wide = (s, k = 1) => [...s].reduce((w, c) => w + (F[c].split("|")[0].length + 1) * k, -k)
 
 let C, off, D, ctx, mine = new Set, stamps = {}
@@ -62,7 +61,6 @@ export function sew({ cell, margin, plan }) {
       W, C, small, cols, m, inner: cols - 2 * m, off,
       put: (c, r, t, z) => jobs.push(() => cross(c, r, t, z)),
       word(text, c, r, k, t, z = 1, join = false) { for (const ch of text) { const g = F[ch].split("|"); g.forEach((l, y) => [...l].forEach((p, x) => { if (p === "#") for (let a = 0; a < k; a++) for (let b = 0; b < k; b++) s.put(c + (x * k + a) * z, r + (y * k + b) * z, t, z) })); if (k > 1 && join) joins(g, k, (a, b) => s.put(c + a * z, r + b * z, t, z)); c += (g[0].length + 1) * k * z } return c },
-      mark(c, r, z = 1) { MARK.split("|").forEach((l, y) => [...l].forEach((p, x) => p === "#" && s.put(c + x * z, r + y * z, "r", z))) },
       pic(name, c, r, z = 1) { const g = PIC[name].split("|"); g.forEach((l, y) => [...l].forEach((p, x) => p !== "." && s.put(c + x * z, r + y * z, p, z))); return [g[0].length * z, g.length * z] },
       // Another colour of cloth: edge to edge, or from one column to another
       panel(r0, r1, color, c0, c1) { const e = document.createElement("div"); e.className = "panel made"; e.style.cssText = `top:${r0 * C}px;height:${(r1 - r0) * C}px;background-image:${aida(color)}` + (c0 === undefined ? "" : `;left:${off + c0 * C}px;right:auto;width:${(c1 - c0) * C}px;background-position:0 0`); cv.before(e); return e },
