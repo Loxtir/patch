@@ -91,8 +91,7 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
         let forward_prefetch: Prefetch = if a.forward.len() > 0 { .Page { page: a.forward[a.forward.len() - 1].clone() } } else { .None }
         round_button(mut v, l, "Back", .ArrowLeft, a.back.len() > 0, .Plain { act: .Back, prefetch: back_prefetch })
         round_button(mut v, l, "Forward", .ArrowRight, a.forward.len() > 0, .Plain { act: .Forward, prefetch: forward_prefetch })
-        let logo = v.style(ui.Style { font: ui.Font.sized(28.0, ICONS), color: .Some(l.fg) })
-        v.text("home", Icon.MarkGithub.text(), logo)
+        logo(mut v, l, "home", 28.0)
         on_link(mut v, .Page { page: .Home { search: "" } })
         v.describe_click_label("Home")
         v.spacer("s1", .Fixed(4.0), .Hug)

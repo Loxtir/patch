@@ -37,6 +37,34 @@ pub fn icon(mut v: ui.View<Do>, i: Icon, size: f32, color: ui.Color) needs { Pic
     v.label_styled(i.text(), st)
 }
 
+/// Patch's own icon, as in `assets/icon.svg`: a dark tile that catches light along its top edge, with
+/// red stitches. It is drawn from shapes and a glyph, so that it is sharp at every scale and needs no file.
+pub fn logo(mut v: ui.View<Do>, l: Look, key: str, size: f32) needs { Pictures, Targets } {
+    // The drawing is 1024 wide.
+    let k = size / 1024.0
+    let (rim, r) = (10.0 * k, 232.0 * k)
+    // On the dark theme's bar the tile would have no lower edge, so there the light goes all the way round.
+    let edge = v.style(ui.Style { radius: r, gradient: if l.dark { shade(0x7C7C80, 0x4A4A4E) } else { shade(0x636366, 0x0F0F10) } })
+    // A gradient has two colours, and the tile's has a third in the middle. That one is also behind both
+    // halves, as they may meet inside a pixel.
+    let tile = v.style(ui.Style { radius: r - rim, bg: .Some(rgb(0x131315)) })
+    let top = v.style(ui.Style { radii: .Some(ui.CornerRadii { tl: r - rim, tr: r - rim, br: 0.0, bl: 0.0 }), gradient: shade(0x26262A, 0x131315) })
+    let bottom = v.style(ui.Style { radii: .Some(ui.CornerRadii { tl: 0.0, tr: 0.0, br: r - rim, bl: r - rim }), gradient: shade(0x131315, 0x0A0A0B) })
+    let half = ui.Box { w: .Fill, h: .Fixed(size / 2.0 - rim) }
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: edge }) { mut v =>
+        v.col("in", ui.Box { w: .Fixed(size), h: .Fixed(size), pad: ui.Insets.all(rim) }) { mut v =>
+            v.col("tile", ui.Box { w: .Fill, style: tile }) { mut v =>
+                v.rect("top", ui.Box { style: top, ..half })
+                v.rect("bottom", ui.Box { style: bottom, ..half })
+            }
+        }
+        icon(mut v, .Stitches, size, rgb(0xF0313F))
+    }
+}
+
+/// A colour that turns into another, from top to bottom.
+priv fn shade(from: u32, to: u32) -> Option<ui.Gradient> { .Some(ui.Gradient { from: rgb(from), to: rgb(to), vertical: true }) }
+
 /// An icon in a button or a link: it takes the hover colour of whatever it sits in.
 pub fn icon_in(mut v: ui.View<Do>, i: Icon, size: f32, color: ui.Color, hover: ui.Color) needs { Pictures, Targets } {
     let st = v.style(ui.Style { font: ui.Font.sized(size, ICONS), color: .Some(color), hover_color: .Some(hover), inherit_hover: true })
