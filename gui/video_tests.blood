@@ -1,0 +1,184 @@
+/// Videos and folds in documents: where they are on the page, and what a click on them does.
+namespace patch_gui.video_tests
+
+const URL: str = "https://github.com/user-attachments/assets/demo.mp4"
+const POSTER: str = "https://x.y/poster.png"
+const DEMO: str = "<details open=\"\"><summary>demo.mp4</summary><video src=\"https://github.com/user-attachments/assets/demo.mp4\" controls></video></details>"
+
+/// Posters that have loaded, by their size.
+layer Posters(have: view Map<str, patch_gui.Picture>): patch_gui.Pictures {
+    fn find(url: str) -> Option<patch_gui.Picture> { have.lookup(url) }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
+
+fn is_near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.1 }
+
+/// A document on a page of its own, laid out in a window that nobody sees and drawn in one that isn't there.
+struct Desk { a: patch_gui.App, d: patch.Doc, width: f32, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, t: u64 = 1 }
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) {
+    provide { Posters(a.pictures), patch_gui.NoTargets } { v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => patch_gui.paper(a, a.look(), mut v, "page") } }
+}
+
+fn open(html: str, width: f32, poster: Option<(f32, f32)> = .None, dark: bool = true) -> Desk needs { ui.WindowHost } {
+    let a = patch_gui.App.new(.Home { search: "" }, dark, 0)
+    if poster is .Some(p) { a.pictures.insert(POSTER.clone(), patch_gui.Picture { id: ui.ImageId { raw: 1 }, w: p.0, h: p.1 }) }
+    let d = Desk { a, d: patch.Doc.from_html(html), width, w: ui.Scene.new<patch_gui.Do>(1000.0, 2000.0), sh: ui.FakeShell {} }
+    d.w.prefer(.Instant)
+    d.show()
+    d
+}
+
+fn Desk.show(mut d: Desk) needs { ui.WindowHost } {
+    // Nothing here depends on how wide words are, so a window that isn't there can measure them.
+    let ruler = patch_gui.Ruler.new()
+    d.a.laid.insert("page", patch_gui.lay(d.d, d.width, 14.0, mut ruler, ui.Window.headless(.Dark), patch_gui.Facts { open: d.a.open, pictures: d.a.pictures, key: "page" }))
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+}
+
+fn Desk.press(mut d: Desk, x: f32, y: f32) needs { ui.WindowHost } {
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+        d.t += 1_000_000
+        d.w.input_with(mut d.a, ev, draw, { mut a, move m, move c => a.act(move m); c })
+    }
+    d.sh.set_cursor(patch_gui.cursor_on(d.w))
+    if d.a.laid.len() == 0 { d.show() }
+}
+
+/// Where the videos are.
+fn Desk.videos(d: Desk) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    if d.a.laid.get_view("page") is .Some(l) { for m in l.marks { if m is .Video { x, y, w, h, .. } { out.push(ui.Rect { x, y, w, h }) } } }
+    out
+}
+
+fn Desk.folds(d: Desk) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    if d.a.laid.get_view("page") is .Some(l) { for m in l.marks { if m is .Fold { x, y, w, h, .. } { out.push(ui.Rect { x, y, w, h }) } } }
+    out
+}
+
+fn Desk.click(mut d: Desk, r: ui.Rect) needs { ui.WindowHost } { d.press(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+fn Desk.laid_h(d: Desk) -> f32 { if d.a.laid.get_view("page") is .Some(l) { l.h } else { 0.0 } }
+
+fn video(attrs: str) -> str { "<video src=\"$URL\" $attrs></video>" }
+
+fn size_of(attrs: str, room: f32, poster: Option<(f32, f32)> = .None) -> (f32, f32) needs { ui.WindowHost, std.r#test.Asserts } {
+    let d = open(video(attrs), room, poster)
+    let all = d.videos()
+    assert all.len() == 1 && all[0].x >= 0.0 && all[0].x + all[0].w <= room + 0.01
+    assert is_near(d.laid_h(), all[0].h)
+    (all[0].w, all[0].h)
+}
+
+fn is_size(got: (f32, f32), w: f32, h: f32) -> bool { is_near(got.0, w) && is_near(got.1, h) }
+
+test "a video has its own shape, or its poster's, or 16 by 9" {
+    provide { ui.WindowHost } {
+        let with_poster = "poster=\"$POSTER\""
+        assert is_size(size_of("", 900.0), 640.0, 360.0)
+        assert is_size(size_of("", 480.0), 480.0, 270.0)
+        assert is_size(size_of("width=\"400\" height=\"300\"", 900.0), 400.0, 300.0)
+        // Too wide for the page.
+        assert is_size(size_of("width=\"1920\" height=\"1080\"", 500.0), 500.0, 280.0)
+        assert is_size(size_of(with_poster, 900.0), 640.0, 360.0)
+        assert is_size(size_of(with_poster, 900.0, .Some((1000.0, 500.0))), 640.0, 320.0)
+        assert is_size(size_of("$with_poster width=\"400\"", 900.0, .Some((1000.0, 500.0))), 400.0, 200.0)
+        assert is_size(size_of("$with_poster width=\"400\" height=\"300\"", 900.0, .Some((1000.0, 500.0))), 400.0, 300.0)
+        // One filmed upright is narrower instead of too tall, and a flat one keeps room for its button.
+        assert is_size(size_of("width=\"1080\" height=\"1920\"", 900.0), 236.0, 420.0)
+        assert is_size(size_of("width=\"100\" height=\"2000\"", 900.0), 200.0, 420.0)
+        assert is_size(size_of("width=\"600\" height=\"100\"", 900.0), 600.0, 180.0)
+        assert is_size(size_of("", 120.0), 120.0, 180.0)
+    }
+}
+
+test "a video stands where its paragraph does" {
+    provide { ui.WindowHost } {
+        for x in [("left", 0.0f32), ("center", 250.0), ("right", 500.0)] {
+            let d = open("<div align=\"${x.0}\">${video("width=\"400\" height=\"300\"")}</div>", 900.0)
+            assert d.videos().len() == 1 && is_near(d.videos()[0].x, x.1)
+        }
+    }
+}
+
+fn waits(html: str) -> bool needs { ui.WindowHost } { if open(html, 700.0).a.laid.get_view("page") is .Some(l) { l.has_images } else { false } }
+
+test "only a video with a poster waits for a picture" {
+    provide { ui.WindowHost } {
+        assert waits(video("poster=\"$POSTER\"")) && !waits(video(""))
+        // Once it is there, the page is laid out again in its shape.
+        let d = open(video("poster=\"$POSTER\""), 700.0)
+        assert is_near(d.videos()[0].h, 360.0)
+        d.a.show(POSTER, patch_gui.Picture { id: ui.ImageId { raw: 1 }, w: 400.0, h: 400.0 })
+        assert d.a.laid.len() == 0
+        d.show()
+        assert is_near(d.videos()[0].w, 420.0) && is_near(d.videos()[0].h, 420.0)
+    }
+}
+
+test "a click anywhere on a video opens it in the browser" {
+    provide { ui.WindowHost } {
+        for poster in [Option<(f32, f32)>.None, .Some((800.0, 450.0)), .Some((300.0, 900.0))] {
+            for room in [150.0f32, 320.0, 900.0] {
+                for dark in [true, false] {
+                    let d = open("<p>before</p>${video("title=\"How it works, in quite a few more words than there is room for\" poster=\"$POSTER\"")}", room, poster, dark)
+                    let all = d.videos()
+                    assert all.len() == 1
+                    let r = all[0]
+                    // Its button, its caption, and two corners.
+                    for at in [(r.x + r.w / 2.0, r.y + r.h / 2.0), (r.x + r.w - 20.0, r.y + r.h - 18.0), (r.x + 8.0, r.y + 8.0), (r.x + 20.0, r.y + r.h - 18.0)] {
+                        d.press(at.0, at.1)
+                        assert d.a.chores.len() == 1 && d.a.chores[0] is .Browse { url } && url == URL
+                        assert d.sh.cursor == .Pointer
+                        d.a.chores.clear()
+                    }
+                    d.press(r.x + r.w / 2.0, r.y - 8.0)
+                    assert d.a.chores.len() == 0
+                }
+            }
+        }
+    }
+}
+
+test "a fold that starts open closes with a click and opens with another" {
+    provide { ui.WindowHost } {
+        let d = open(DEMO, 700.0)
+        assert d.videos().len() == 1 && d.folds().len() == 1 && d.a.open.len() == 0
+        let tall = d.laid_h()
+        d.click(d.folds()[0])
+        assert d.videos().len() == 0 && d.laid_h() < 40.0
+        d.click(d.folds()[0])
+        assert d.videos().len() == 1 && d.laid_h() == tall
+        d.click(d.videos()[0])
+        assert d.a.chores.len() == 1 && d.a.chores[0] is .Browse { url } && url == URL
+    }
+}
+
+test "a fold that starts closed opens with a click and closes with another" {
+    provide { ui.WindowHost } {
+        let d = open("<details><summary>demo.mp4</summary>${video("")}</details>", 700.0)
+        assert d.videos().len() == 0
+        d.click(d.folds()[0])
+        assert d.videos().len() == 1
+        d.click(d.folds()[0])
+        assert d.videos().len() == 0
+    }
+}
+
+test "opening a fold leaves the ones below it as they are" {
+    provide { ui.WindowHost } {
+        let inner = "<details><summary>in</summary><p>x</p></details>"
+        // A closed fold with two more in it, then one that shows a video.
+        let d = open("<details><summary>out</summary>$inner<ul><li>$inner</li></ul></details><details><summary>last</summary>${video("")}</details>", 700.0)
+        assert d.folds().len() == 2
+        d.click(d.folds()[1])
+        assert d.videos().len() == 1
+        d.click(d.folds()[0])
+        assert d.folds().len() == 4 && d.videos().len() == 1
+        d.click(d.folds()[0])
+        assert d.folds().len() == 2 && d.videos().len() == 1
+    }
+}

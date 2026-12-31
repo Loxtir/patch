@@ -1,0 +1,149 @@
+/// Pictures that move: which frame each one shows, and when its next is due. A frame takes the place of
+/// the one before in the window's own picture, so the page is neither laid out nor asked for again.
+namespace patch_gui
+
+/// One whole picture of an animation, and how long it shows.
+pub struct AnimFrame { pub rgba: Vec<u8>, pub delay_ms: u32 }
+
+/// Most a page's animations take together, in bytes. One that comes after stays still.
+pub const MAX_ALL_ANIM_BYTES: u64 = 192 * 1024 * 1024
+
+/// An animation in the window's picture `id`. `loop_count` is how often it starts again: 0 is
+/// forever, and without one it plays once.
+pub struct Anim {
+    pub id: ui.ImageId
+    pub pw: u64
+    pub ph: u64
+    pub frames: Vec<AnimFrame>
+    pub loop_count: Option<u32>
+    pub index: u64 = 0
+    pub loops_done: u32 = 0
+    pub next_at_ms: u64 = 0
+}
+
+/// An animation whose first frame shows from `now_ms` on.
+pub fn Anim.new(id: ui.ImageId, pw: u64, ph: u64, move frames: Vec<AnimFrame>, loop_count: Option<u32>, now_ms: u64) -> Anim {
+    let first: u64 = if frames.len() > 0 { frames[0].delay_ms.to_u64() } else { 0 }
+    Anim { id, pw, ph, frames, loop_count, next_at_ms: now_ms + first }
+}
+
+/// When the next frame is due. None once it has ended, and for a picture that never moves.
+pub fn Anim.next_deadline_ms(a: Anim) -> Option<u64> {
+    if a.frames.len() < 2 { return .None }
+    let is_last = a.index + 1 == a.frames.len()
+    let is_over = is_last && (match a.loop_count { .None => true, .Some(n) => n > 0 && a.loops_done >= n })
+    if is_over { .None } else { .Some(a.next_at_ms) }
+}
+
+/// Goes on to the next frame when that is due, and says which it is. After a pause it goes on from
+/// where it was, and doesn't hurry through what it missed.
+pub fn Anim.advance(mut a: Anim, now_ms: u64) -> Option<u64> {
+    let due = a.next_deadline_ms()?
+    if now_ms < due { return .None }
+    a.index += 1
+    if a.index == a.frames.len() {
+        a.index = 0
+        a.loops_done = std.u32.saturating_add(a.loops_done, 1)
+    }
+    let delay = a.frames[a.index].delay_ms.to_u64()
+    a.next_at_ms = if due + delay > now_ms { due + delay } else { now_ms + delay }
+    .Some(a.index)
+}
+
+pub fn Anim.bytes(a: Anim) -> u64 { a.pw * a.ph * 4 * a.frames.len() }
+
+/// The window's animations by address. Only those in the last frame that was drawn move.
+pub struct Anims {
+    priv all: Map<str, Anim>
+    priv shown: Set<str>
+    priv most: u64
+    /// When the window has to wake for the next frame, by its own clock. None while nothing moves.
+    pub wake_ns: Option<u64>
+}
+
+pub fn Anims.new(most: u64 = MAX_ALL_ANIM_BYTES) -> Anims { Anims { all: Map.new(), shown: Set.new(), most, wake_ns: .None } }
+
+pub fn Anims.len(s: Anims) -> u64 { s.all.len() }
+
+pub fn Anims.get(s: Anims, url: str) -> Option<view Anim> { s.all.get_view(url) }
+
+pub fn Anims.clear(mut s: Anims) {
+    s.all.clear()
+    s.shown.clear()
+    s.wake_ns = .None
+}
+
+/// Takes an animation, unless there is no room for it even without the ones that don't show.
+pub fn Anims.add(mut s: Anims, url: str, move x: Anim) -> bool {
+    let more = x.bytes()
+    if s.bytes() + more > s.most {
+        s.all.retain { k, _ => s.shown.contains(k) }
+        if s.bytes() + more > s.most { return false }
+    }
+    // It was asked for because it shows.
+    let _ = s.shown.insert(url.clone())
+    s.all.insert(url.clone(), move x)
+    true
+}
+
+priv fn Anims.bytes(s: Anims) -> u64 {
+    let n: u64 = 0
+    for x in s.all.values_view() { n += x.bytes() }
+    n
+}
+
+/// Learns what was drawn: the addresses of a frame's animations come after an empty one.
+pub fn Anims.see(mut s: Anims, drawn: std.sync.Channel<str>) {
+    while move (drawn.try_recv()) is .Ok(url) {
+        if url.is_empty() { s.shown.clear() } else { let _ = s.shown.insert(url) }
+    }
+}
+
+/// Counts every animation as shown until the next frame says which are. The window sleeps right after
+/// it draws, so one that only then comes into view would otherwise have nothing to wake it.
+pub fn Anims.expect_all(mut s: Anims) {
+    for k in s.all.keys_view() { let _ = s.shown.insert(k.clone()) }
+}
+
+/// Moves what shows and is due, and answers the addresses of those.
+pub fn Anims.tick(mut s: Anims, now_ms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.all.len() {
+        let url = s.all.keys_view()[i].clone()
+        if !s.shown.contains(url) { continue }
+        s.all.with_value_mut(i) { mut x => if x.advance(now_ms) is .Some(_) { out.push(url.clone()) } }
+    }
+    out
+}
+
+/// When the next frame of anything that shows is due.
+pub fn Anims.next_deadline_ms(s: Anims) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..s.all.len() {
+        if !s.shown.contains(s.all.keys_view()[i]) { continue }
+        if s.all.values_view()[i].next_deadline_ms() is .Some(t) { best = .Some(if best is .Some(b) { std.num.min(b, t) } else { t }) }
+    }
+    best
+}
+
+/// Gives the window the frames that are due, and learns when the next is. Nothing moves unless
+/// `is_on`. `is_new` says that the page is about to be drawn anew. True when a frame changed.
+pub fn Anims.play(mut s: Anims, mut r: ui.app.Runner<ui.app.Main, Do>, now_ms: u64, is_on: bool, is_new: bool) -> bool needs { ui.WindowHost } {
+    s.wake_ns = .None
+    let any = false
+    if is_on {
+        for url in s.tick(now_ms) {
+            let is_there = false
+            if s.all.get_view(url) is .Some(x) {
+                let _ = r.with_window(ui.app.MAIN) { mut w => is_there = !w.replace_image(x.id, x.frames[x.index].rgba, x.pw, x.ph).is_none() }
+            }
+            if is_there { any = true } else { let _ = s.all.remove(url) }
+        }
+    }
+    if is_new { s.expect_all() }
+    if is_on && s.next_deadline_ms() is .Some(t) {
+        // A little late, as waking too early would only draw the same frame again.
+        s.wake_ns = .Some(ui.WindowHost.now_ns() + (std.u64.saturating_sub(t, now_ms) + 1) * 1_000_000)
+    }
+    any
+}

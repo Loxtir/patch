@@ -15,6 +15,8 @@ pub enum Mark {
     /// Where a click opens or closes a fold.
     Fold { x: f32, y: f32, w: f32, h: f32, key: str }
     Chip { x: f32, y: f32, w: f32, name: str, color: u32 }
+    /// A video, which plays in the browser. `poster` can be empty.
+    Video { x: f32, y: f32, w: f32, h: f32, url: str, poster: str, title: str }
     /// The start of a heading, for links to a section.
     Section { y: f32, slug: str }
 }
@@ -186,20 +188,59 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 y += 4.0
                 gap = 24.0
             }
-            .Details { summary, blocks: inner, .. } => {
+            .Details { summary, blocks: inner, open } => {
                 p.folds += 1
                 let key = "${facts.key}/fold${p.folds}"
-                let is_open = facts.open.contains(key)
+                // The keys are of the folds that aren't as they start.
+                let is_open = facts.open.contains(key) != open
                 p.marks.push(.Words { x, y: y + 3.0, w: 16.0, text: if is_open { Icon.TriangleDown.text() } else { Icon.TriangleRight.text() }, font: ui.Font.sized(16.0, ICONS), ink: way.ink })
                 let h = flow(mut p, summary, x + 18.0, y, w - 18.0, way, mut r, sh, facts)
                 p.marks.push(.Fold { x, y, w, h, key })
                 y += h
                 if is_open && inner.len() > 0 { y += 8.0; y += blocks(mut p, inner, x, y, w, way, mut r, sh, facts) }
+                // What is hidden counts too, so that the folds below keep their keys.
+                if !is_open { p.folds += folds_in(inner) }
             }
-            .Video { .. } => {}
+            .Video { url, poster, title, side, width, height } => {
+                if !poster.is_empty() { p.images = true }
+                let still = facts.pictures.lookup(poster)
+                let own: (f32, f32) = if width > 0 && height > 0 { (width.to_f32(), height.to_f32()) } else if still is .Some(k) { (k.w, k.h) } else { (0.0, 0.0) }
+                let (vw, vh) = video_size(width.to_f32(), own, w)
+                let vx = x + (match side { .Left => 0.0, .Center => std.f32.round((w - vw) / 2.0), .Right => w - vw })
+                p.marks.push(.Video { x: vx, y, w: vw, h: vh, url: url.clone(), poster: poster.clone(), title: title.clone() })
+                y += vh
+            }
         }
     }
     y - y0
+}
+
+priv fn even(x: f32) -> f32 { std.f32.floor(x / 2.0) * 2.0 }
+
+/// How many folds there are in some blocks, at any depth.
+priv fn folds_in(list: Vec<patch.Block>) -> u64 {
+    let n: u64 = 0
+    for b in list {
+        match b {
+            .Details { blocks: inner, .. } => n += 1 + folds_in(inner)
+            .Quote { blocks: inner } | .Alert { blocks: inner, .. } => n += folds_in(inner)
+            .List { items, .. } => { for i in items { n += folds_in(i.blocks) } }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// A video's size on the page. `asked` is the width the document gives it, and `own` a size in its
+/// shape, both 0 when not known.
+pub fn video_size(asked: f32, own: (f32, f32), room: f32) -> (f32, f32) {
+    let shape: f32 = if own.0 > 0.0 && own.1 > 0.0 { own.0 / own.1 } else { 16.0 / 9.0 }
+    let w = if asked > 0.0 && asked < room { asked } else { std.num.min(room, 640.0) }
+    let h = w / shape
+    if h > 420.0 { h = 420.0; w = h * shape }
+    // The least that its button and its caption need. A video of another shape stands in its middle.
+    // Even, as the sign in the middle is blurred between two pixels.
+    (even(std.num.max(w, std.num.min(room, 200.0))), even(std.num.max(h, 180.0)))
 }
 
 priv fn alert_title(k: patch.AlertKind) -> (Icon, str) {
