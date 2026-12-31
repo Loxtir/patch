@@ -14,6 +14,74 @@ channel="stable"
 say() { [ "$quiet" = 1 ] || printf '%s\n' "$*"; }
 fail() { printf 'Patch: %s\n' "$*" >&2; exit 1; }
 
+desktop_icon_esc() {
+  DESKTOP_VAL="$1" LC_ALL=C awk '
+    BEGIN {
+      s = ENVIRON["DESKTOP_VAL"]
+      n = length(s)
+      lead = 1
+      trail = n
+      while (lead <= n && substr(s, lead, 1) == " ") lead++
+      while (trail >= lead && substr(s, trail, 1) == " ") trail--
+      out = ""
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c == "\\") out = out "\\\\"
+        else if (c == "\t") out = out "\\t"
+        else if (c == "\r") out = out "\\r"
+        else if (c == "\n") out = out "\\n"
+        else if (c == " " && (i < lead || i > trail)) out = out "\\s"
+        else out = out c
+      }
+      printf "%s", out
+    }
+  ' </dev/null
+}
+
+desktop_exec_esc() {
+  DESKTOP_VAL="$1" LC_ALL=C awk '
+    BEGIN {
+      s = ENVIRON["DESKTOP_VAL"]
+      n = length(s)
+      out = ""
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c == "\\") out = out "\\\\\\\\"
+        else if (c == "\"") out = out "\\\\\""
+        else if (c == "$") out = out "\\\\$"
+        else if (c == "`") out = out "\\\\`"
+        else if (c == "%") out = out "%%"
+        else if (c == "\t") out = out "\\t"
+        else if (c == "\r") out = out "\\r"
+        else if (c == "\n") out = out "\\n"
+        else out = out c
+      }
+      printf "%s", out
+    }
+  ' </dev/null
+}
+
+refresh_desktop() {
+  if [ -d "$data/icons/hicolor" ]; then
+    touch "$data/icons/hicolor" 2>/dev/null || true
+    if [ -f "$data/icons/hicolor/icon-theme.cache" ]; then
+      if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t -q "$data/icons/hicolor" 2>/dev/null || true
+      elif command -v gtk4-update-icon-cache >/dev/null 2>&1; then
+        gtk4-update-icon-cache -f -t -q "$data/icons/hicolor" 2>/dev/null || true
+      fi
+    fi
+  fi
+  if [ -d "$data/applications" ] && command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q "$data/applications" 2>/dev/null || true
+  fi
+  if command -v kbuildsycoca6 >/dev/null 2>&1; then
+    kbuildsycoca6 >/dev/null 2>&1 || true
+  elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+    kbuildsycoca5 >/dev/null 2>&1 || true
+  fi
+}
+
 # All of it is in one function, so that half a download runs nothing.
 main() {
   quiet=0
@@ -56,7 +124,10 @@ main() {
 
   if [ "$remove" = 1 ]; then
     rm -f "$bin/patch-gui" "$bin/patch-tui" "$data/applications/patch-gui.desktop" "$data/icons/hicolor/scalable/apps/patch-gui.svg"
-    case "$kind" in macos-*) rm -rf "$HOME/Applications/Patch.app" ;; esac
+    case "$kind" in
+      macos-*) rm -rf "$HOME/Applications/Patch.app" ;;
+      linux-*) refresh_desktop ;;
+    esac
     say "Patch is removed."
     return
   fi
@@ -229,18 +300,33 @@ EOF
       ;;
     linux-*)
       put "$tmp/new/patch-gui" patch-gui
-      mkdir -p "$data/applications" "$data/icons/hicolor/scalable/apps"
-      cp "$tmp/new/patch.svg" "$data/icons/hicolor/scalable/apps/patch-gui.svg"
-      cat > "$data/applications/patch-gui.desktop" <<DESKTOP
+      apps_dir="$data/applications"
+      icon_dir="$data/icons/hicolor/scalable/apps"
+      icon_file="$icon_dir/patch-gui.svg"
+      mkdir -p "$apps_dir" "$icon_dir"
+      icon_tmp="$icon_dir/.patch-gui.svg.$$.new"
+      if ! cp "$tmp/new/patch.svg" "$icon_tmp" || ! chmod 644 "$icon_tmp" || ! mv -f "$icon_tmp" "$icon_file"; then
+        rm -f "$icon_tmp"
+        exit 1
+      fi
+      exec_bin="$(desktop_exec_esc "$bin/patch-gui")"
+      icon_path="$(desktop_icon_esc "$icon_file")"
+      desktop_tmp="$apps_dir/.patch-gui.desktop.$$.new"
+      cat > "$desktop_tmp" <<DESKTOP || { rm -f "$desktop_tmp"; exit 1; }
 [Desktop Entry]
 Type=Application
 Name=Patch
 Comment=A GitHub client
-Exec="$bin/patch-gui"
-Icon=patch-gui
+Exec="$exec_bin"
+Icon=$icon_path
 StartupWMClass=patch-gui
 Categories=Development;
 DESKTOP
+      if ! chmod 644 "$desktop_tmp" || ! mv -f "$desktop_tmp" "$apps_dir/patch-gui.desktop"; then
+        rm -f "$desktop_tmp"
+        exit 1
+      fi
+      refresh_desktop
       ;;
   esac
 

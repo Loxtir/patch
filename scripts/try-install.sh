@@ -155,6 +155,56 @@ said="$("$bin/patch-gui$exe" --version | tr -d '\r')"
 echo "--- install over it"
 install > /dev/null
 
+check_linux_desktop() { # bin_dir data_dir
+  local check_bin="$1"
+  local check_data="$2"
+  local icon="$check_data/icons/hicolor/scalable/apps/patch-gui.svg"
+  local desktop="$check_data/applications/patch-gui.desktop"
+  local expected_exec="${check_bin//\\/\\\\\\\\}"
+  expected_exec="${expected_exec//\"/\\\\\"}"
+  expected_exec="${expected_exec//\$/\\\\\$}"
+  expected_exec="${expected_exec//\`/\\\\\`}"
+  expected_exec="${expected_exec//%/%%}/patch-gui"
+  local expected_icon="${icon//\\/\\\\}"
+
+  [ -r "$icon" ] && [ -s "$icon" ] || { echo "::error::installed icon missing or unreadable at $icon"; return 1; }
+  [ -r "$desktop" ] || { echo "::error::installed desktop entry missing at $desktop"; return 1; }
+  if grep -qxF 'Icon=patch-gui' "$desktop"; then
+    echo "::error::$desktop still uses bare Icon=patch-gui instead of an absolute path"
+    return 1
+  fi
+  grep -qxF "Icon=$expected_icon" "$desktop" || { echo "::error::$desktop missing expected Icon=$expected_icon"; cat "$desktop"; return 1; }
+  grep -qxF "Exec=\"$expected_exec\"" "$desktop" || { echo "::error::$desktop missing expected Exec=\"$expected_exec\""; cat "$desktop"; return 1; }
+  grep -qxF 'StartupWMClass=patch-gui' "$desktop" || { echo "::error::$desktop missing StartupWMClass=patch-gui"; cat "$desktop"; return 1; }
+  if command -v desktop-file-validate > /dev/null 2>&1; then
+    desktop-file-validate "$desktop" || { echo "::error::$desktop failed desktop-file-validate"; cat "$desktop"; return 1; }
+  fi
+}
+
+case "$(uname -s)/$(uname -m)" in
+  Linux/*)
+    data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    echo "--- linux desktop entry and icon"
+    check_linux_desktop "$bin" "$data"
+
+    echo "--- linux desktop entry escaping (spaces and %)"
+    special_home="$web/My Home %1"
+    special_data="$web/My Data %1"
+    mkdir -p "$special_home" "$special_data"
+    HOME="$special_home" XDG_DATA_HOME="$special_data" PATH="$special_home/.local/bin:$PATH" install > /dev/null
+    check_linux_desktop "$special_home/.local/bin" "$special_data"
+    if [ -e "$special_data/icons/hicolor/icon-theme.cache" ]; then
+      echo "::error::install unexpectedly created icon-theme.cache"
+      exit 1
+    fi
+    HOME="$special_home" XDG_DATA_HOME="$special_data" remove > /dev/null
+    if [ -e "$special_home/.local/bin/patch-gui" ] || [ -e "$special_data/applications/patch-gui.desktop" ] || [ -e "$special_data/icons/hicolor/scalable/apps/patch-gui.svg" ]; then
+      echo "::error::special-path uninstall left files behind"
+      exit 1
+    fi
+    ;;
+esac
+
 echo "--- pictures"
 shot() { # name address
   "$bin/patch-gui$exe" "$2" --shot "$(native "$pictures/$1.png")" --headless-daemon || { echo "::error::no picture of $2"; return 1; }
@@ -194,4 +244,10 @@ wait "$app" 2> /dev/null || true
 echo "--- remove"
 remove
 if [ -e "$bin/patch-gui$exe" ]; then echo "::error::it is still there"; exit 1; fi
+case "$(uname -s)/$(uname -m)" in
+  Linux/*)
+    if [ -e "$data/applications/patch-gui.desktop" ]; then echo "::error::patch-gui.desktop is still there"; exit 1; fi
+    if [ -e "$data/icons/hicolor/scalable/apps/patch-gui.svg" ]; then echo "::error::patch-gui.svg is still there"; exit 1; fi
+    ;;
+esac
 echo "All of it works."
