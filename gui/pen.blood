@@ -129,7 +129,7 @@ priv fn blocks_lean(list: Vec<patch.Block>) -> Lean {
             .Table { rows } => { for row in rows { for c in row { l = l.and(inline_lean(c.text)) } } }
             .Details { summary, blocks: inner, .. } => l = l.and(inline_lean(summary)).and(blocks_lean(inner))
             .Video { title, .. } => l = l.and(Lean.of(title))
-            .Code { .. } | .Rule => {}
+            .Code { .. } | .Suggestion { .. } | .Rule => {}
         }
     }
     l
@@ -211,6 +211,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 p.marks.push(.Video { x: vx, y, w: vw, h: vh, url: url.clone(), poster: poster.clone(), title: title.clone() })
                 y += vh
             }
+            .Suggestion { .. } => {}
         }
     }
     y - y0
