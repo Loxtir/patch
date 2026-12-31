@@ -1,0 +1,487 @@
+namespace patch.thread_actions_tests
+
+fn repo(name: str = "b") -> patch.RepoId { patch.RepoId { owner: "a", name: name.clone() } }
+
+/// Mock GitHub layer that records each sent request and returns a scripted response.
+layer RecordingSend(sent: std.sync.Channel<str>, move answer: Result<str, patch.ApiError>): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let words = match r {
+            .Graph { query, .. } => "GRAPH $query"
+            .Rest { path, .. } => "GET $path"
+            .Post { path, body, accept } => "POST $path $body$accept"
+        }
+        let _ = sent.try_send(words)
+        match answer {
+            .Ok(body) => std.bytes.of_str(body)
+            .Err(e) => fail e.clone()
+        }
+    }
+}
+
+fn sent_json(s: str) -> std.json.Value {
+    let prefix = "POST graphql "
+    assert s.starts_with(prefix)
+    let raw = s[prefix.len()..s.len()].clone()
+    std.json.Value.parse(raw) catch { _ => std.json.Value.Null }
+}
+
+fn sample_comment_json(id: str, raw: str, html: str, can_delete: bool, submitted: str = "") -> str {
+    let del = if can_delete { ",\"viewerCanDelete\":true" } else { "" }
+    let sub = if submitted.is_empty() { "" } else { ",\"submittedAt\":\"$submitted\"" }
+    "{\"id\":\"$id\",\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"https://a/1\"},\"authorAssociation\":\"MEMBER\",\"createdAt\":\"2026-01-02T03:04:05Z\"$sub,\"body\":${patch.quoted(raw)},\"bodyHTML\":${patch.quoted(html)},\"viewerCanUpdate\":true$del,\"viewerCanReact\":true,\"viewerDidAuthor\":true,\"reactionGroups\":[{\"content\":\"THUMBS_UP\",\"viewerHasReacted\":true,\"reactors\":{\"totalCount\":2}},{\"content\":\"HEART\",\"viewerHasReacted\":false,\"reactors\":{\"totalCount\":0}},{\"content\":\"ROCKET\",\"viewerHasReacted\":false,\"reactors\":{\"totalCount\":1}}]}"
+}
+
+test "ReactionKind helpers cover all 8 GitHub reactions in order" {
+    let all = patch.ReactionKind.all()
+    assert all.len() == 8
+    assert all == [.ThumbsUp, .ThumbsDown, .Laugh, .Hooray, .Confused, .Heart, .Rocket, .Eyes]
+    for k in all {
+        assert patch.ReactionKind.parse(k.api()) == .Some(k)
+        assert !k.emoji().is_empty()
+        assert !k.label().is_empty()
+    }
+    assert patch.ReactionKind.ThumbsUp.emoji() == "👍" && patch.ReactionKind.ThumbsUp.api() == "THUMBS_UP" && patch.ReactionKind.ThumbsUp.label() == "Thumbs up"
+    assert patch.ReactionKind.ThumbsDown.emoji() == "👎" && patch.ReactionKind.ThumbsDown.api() == "THUMBS_DOWN" && patch.ReactionKind.ThumbsDown.label() == "Thumbs down"
+    assert patch.ReactionKind.Laugh.emoji() == "😄" && patch.ReactionKind.Laugh.api() == "LAUGH" && patch.ReactionKind.Laugh.label() == "Laugh"
+    assert patch.ReactionKind.Hooray.emoji() == "🎉" && patch.ReactionKind.Hooray.api() == "HOORAY" && patch.ReactionKind.Hooray.label() == "Hooray"
+    assert patch.ReactionKind.Confused.emoji() == "😕" && patch.ReactionKind.Confused.api() == "CONFUSED" && patch.ReactionKind.Confused.label() == "Confused"
+    assert patch.ReactionKind.Heart.emoji() == "❤️" && patch.ReactionKind.Heart.api() == "HEART" && patch.ReactionKind.Heart.label() == "Heart"
+    assert patch.ReactionKind.Rocket.emoji() == "🚀" && patch.ReactionKind.Rocket.api() == "ROCKET" && patch.ReactionKind.Rocket.label() == "Rocket"
+    assert patch.ReactionKind.Eyes.emoji() == "👀" && patch.ReactionKind.Eyes.api() == "EYES" && patch.ReactionKind.Eyes.label() == "Eyes"
+    assert patch.ReactionKind.parse("UNKNOWN") is .None
+    assert patch.CACHE_VERSION == 2
+}
+
+test "Thread, Events, and ReviewThreads parse ids, raw bodies, viewer permissions, lock state, and reactionGroups" {
+    let thread_json = "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"PullRequest\",\"id\":\"PR_123\",\"number\":7,\"title\":\"Improve parser\",\"state\":\"OPEN\",\"isDraft\":false,\"locked\":true,\"viewerCanClose\":true,\"viewerCanReopen\":false,\"viewerCanUpdate\":true,\"viewerCanReact\":true,\"viewerDidAuthor\":true,\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"https://a/1\"},\"authorAssociation\":\"OWNER\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"body\":\"**Opening** body\",\"bodyHTML\":\"<p><strong>Opening</strong> body</p>\",\"reactionGroups\":[{\"content\":\"THUMBS_UP\",\"viewerHasReacted\":true,\"reactors\":{\"totalCount\":3}},{\"content\":\"LAUGH\",\"viewerHasReacted\":false,\"reactors\":{\"totalCount\":0}},{\"content\":\"FUTURE_REACTION\",\"viewerHasReacted\":true,\"reactors\":{\"totalCount\":1}}],\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"milestone\":null,\"participants\":{\"totalCount\":1,\"nodes\":[]},\"comments\":{\"totalCount\":2},\"headRefName\":\"feat\",\"baseRefName\":\"main\",\"headRepositoryOwner\":{\"login\":\"a\"},\"additions\":1,\"deletions\":0,\"changedFiles\":1,\"commits\":{\"totalCount\":1},\"mergedAt\":null,\"mergedBy\":null,\"reviewDecision\":null,\"mergeable\":\"MERGEABLE\",\"linked\":{\"nodes\":[]},\"reviewRequests\":{\"nodes\":[]},\"latestReviews\":{\"nodes\":[]},\"last\":{\"nodes\":[]},\"events\":{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"CUR1\"},\"nodes\":[{\"__typename\":\"IssueComment\",\"id\":\"IC_1\",\"author\":{\"__typename\":\"User\",\"login\":\"octo\",\"avatarUrl\":\"\"},\"authorAssociation\":\"CONTRIBUTOR\",\"createdAt\":\"2026-01-02T00:00:00Z\",\"body\":\"Raw comment\",\"bodyHTML\":\"<p>Raw comment</p>\",\"viewerCanUpdate\":false,\"viewerCanDelete\":true,\"viewerCanReact\":true,\"viewerDidAuthor\":false,\"reactionGroups\":[{\"content\":\"HEART\",\"viewerHasReacted\":false,\"reactors\":{\"totalCount\":4}}]},{\"__typename\":\"PullRequestReview\",\"id\":\"PRR_1\",\"databaseId\":99,\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"\"},\"authorAssociation\":\"OWNER\",\"state\":\"APPROVED\",\"createdAt\":\"2026-01-02T01:00:00Z\",\"submittedAt\":\"2026-01-02T02:00:00Z\",\"body\":\"LGTM!\",\"bodyHTML\":\"<p>LGTM!</p>\",\"viewerCanUpdate\":true,\"viewerCanDelete\":false,\"viewerCanReact\":true,\"viewerDidAuthor\":true,\"reactionGroups\":[]}]}}}}}"
+
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.Answer, patch.ApiError> = provide { RecordingSend(sent, .Ok(thread_json)) } {
+        try patch.Query.Thread { repo: repo(), number: 7 }.run()
+    }
+    let queries = std.sync.Channel.into_vec(move sent)
+    assert queries.len() == 1
+    assert queries[0].contains("viewerCanClose") && queries[0].contains("viewerCanReopen") && queries[0].contains("viewerHasReacted")
+
+    let .Ok(.Thread { thread }) = got else { assert false; return }
+    assert thread.id == "PR_123" && thread.locked && thread.can_close && !thread.can_reopen
+    assert thread.opening.id == "PR_123" && thread.opening.raw == "**Opening** body"
+    assert thread.opening.can_edit && !thread.opening.can_delete && thread.opening.can_react && thread.opening.is_mine
+    assert thread.opening.reactions.len() == 2
+    assert thread.opening.reactions[0] == patch.Reaction { emoji: "👍", count: 3, kind: .Some(.ThumbsUp), viewer_reacted: true }
+    assert thread.opening.reactions[1] == patch.Reaction { emoji: "•", count: 1, kind: .None, viewer_reacted: true }
+    assert thread.events.len() == 2
+    assert thread.events[0] is .Comment { comment: c0 } && c0.id == "IC_1" && c0.raw == "Raw comment" && !c0.can_edit && c0.can_delete && c0.can_react && !c0.is_mine && c0.reactions.len() == 1 && c0.reactions[0].kind == .Some(.Heart) && !c0.reactions[0].viewer_reacted
+    assert thread.events[1] is .Review { id: 99, state: .Approved, comment: r0 } && r0.id == "PRR_1" && r0.raw == "LGTM!" && r0.can_edit && !r0.can_delete && r0.can_react && r0.is_mine
+
+    // Paginated Events
+    let events_json = "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"Issue\",\"number\":7,\"events\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"__typename\":\"IssueComment\",\"id\":\"IC_2\",\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"\"},\"authorAssociation\":\"OWNER\",\"createdAt\":\"2026-01-03T00:00:00Z\",\"body\":\"Page 2\",\"bodyHTML\":\"<p>Page 2</p>\",\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":false,\"viewerDidAuthor\":true,\"reactionGroups\":[{\"content\":\"EYES\",\"viewerHasReacted\":true,\"reactors\":{\"totalCount\":1}}]}]}}}}}"
+    let sent_ev = std.sync.Channel.new<str>(4)
+    let got_ev: Result<patch.Answer, patch.ApiError> = provide { RecordingSend(sent_ev, .Ok(events_json)) } {
+        try patch.Query.Events { repo: repo(), number: 7, after: "CUR1" }.run()
+    }
+    std.sync.Channel.release(move sent_ev)
+    let .Ok(.Events { events, more }) = got_ev else { assert false; return }
+    assert more.is_empty() && events.len() == 1
+    assert events[0] is .Comment { comment: c2 } && c2.id == "IC_2" && c2.raw == "Page 2" && c2.can_edit && c2.can_delete && !c2.can_react && c2.is_mine && c2.reactions.len() == 1 && c2.reactions[0].kind == .Some(.Eyes) && c2.reactions[0].viewer_reacted
+
+    // ReviewThreads
+    let rt_json = "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"path\":\"core/a.blood\",\"line\":12,\"originalLine\":12,\"diffSide\":\"RIGHT\",\"isResolved\":false,\"isOutdated\":false,\"comments\":{\"nodes\":[{\"id\":\"PRRC_1\",\"diffHunk\":\"@@ -10,1 +10,3 @@\\n line\",\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"\"},\"authorAssociation\":\"MEMBER\",\"createdAt\":\"2026-01-03T00:00:00Z\",\"body\":\"Nit: rename\",\"bodyHTML\":\"<p>Nit: rename</p>\",\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":true,\"viewerDidAuthor\":true,\"reactionGroups\":[{\"content\":\"HOORAY\",\"viewerHasReacted\":true,\"reactors\":{\"totalCount\":2}}],\"pullRequestReview\":{\"databaseId\":99}}]}}]}}}}}"
+    let sent_rt = std.sync.Channel.new<str>(4)
+    let got_rt: Result<patch.Answer, patch.ApiError> = provide { RecordingSend(sent_rt, .Ok(rt_json)) } {
+        try patch.Query.ReviewThreads { repo: repo(), number: 7 }.run()
+    }
+    let rt_queries = std.sync.Channel.into_vec(move sent_rt)
+    assert rt_queries[0].contains("viewerCanDelete") && rt_queries[0].contains("viewerHasReacted")
+    let .Ok(.ReviewThreads { threads }) = got_rt else { assert false; return }
+    assert threads.len() == 1 && threads[0].comments.len() == 1
+    let rc = threads[0].comments[0]
+    assert rc.id == "PRRC_1" && rc.raw == "Nit: rename" && rc.can_edit && rc.can_delete && rc.can_react && rc.is_mine
+    assert rc.reactions == [patch.Reaction { emoji: "🎉", count: 2, kind: .Some(.Hooray), viewer_reacted: true }]
+}
+
+test "add_comment posts GraphQL mutation over stdin and parses the created Comment" {
+    let body = "{\"data\":{\"addComment\":{\"commentEdge\":{\"node\":${sample_comment_json("IC_new", "Hello *world*", "<p>Hello <em>world</em></p>", true)}}}}}"
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.Comment, patch.ApiError> = provide { RecordingSend(sent, .Ok(body)) } {
+        try patch.add_comment("I_kwDO123", "Hello *world*")
+    }
+    let reqs = std.sync.Channel.into_vec(move sent)
+    assert reqs.len() == 1
+    let req = sent_json(reqs[0])
+    assert patch.text(req, "query").contains("addComment(input:{subjectId:$$subjectId,body:$$body})")
+    assert patch.text(req, "variables.subjectId") == "I_kwDO123"
+    assert patch.text(req, "variables.body") == "Hello *world*"
+    let .Ok(c) = got else { assert false; return }
+    assert c.id == "IC_new" && c.raw == "Hello *world*" && c.by.login == "mona" && c.role == "Member"
+    assert c.can_edit && c.can_delete && c.can_react && c.is_mine
+    assert c.reactions == [
+        patch.Reaction { emoji: "👍", count: 2, kind: .Some(.ThumbsUp), viewer_reacted: true },
+        patch.Reaction { emoji: "🚀", count: 1, kind: .Some(.Rocket), viewer_reacted: false },
+    ]
+}
+
+test "edit_comment dispatches to all 5 CommentTarget mutations with exact schema fields" {
+    let cases: Vec<(patch.CommentTarget, str, str, str, bool)> = [
+        (.Issue, "I_1", "updateIssue(input:{id:$$id,body:$$body})", "updateIssue.issue", false),
+        (.Pull, "PR_1", "updatePullRequest(input:{pullRequestId:$$id,body:$$body})", "updatePullRequest.pullRequest", false),
+        (.IssueComment, "IC_1", "updateIssueComment(input:{id:$$id,body:$$body})", "updateIssueComment.issueComment", true),
+        (.Review, "PRR_1", "updatePullRequestReview(input:{pullRequestReviewId:$$id,body:$$body})", "updatePullRequestReview.pullRequestReview", true),
+        (.ReviewComment, "PRRC_1", "updatePullRequestReviewComment(input:{pullRequestReviewCommentId:$$id,body:$$body})", "updatePullRequestReviewComment.pullRequestReviewComment", true),
+    ]
+    for tc in cases {
+        let (target, id, want_mut, field_path, has_del) = tc
+        let parts = field_path.split(".")
+        let sub = if target == .Review { "2026-01-05T00:00:00Z" } else { "" }
+        let node = sample_comment_json(id, "Updated text", "<p>Updated text</p>", has_del, sub)
+        let resp = "{\"data\":{\"${parts[0]}\":{\"${parts[1]}\":$node}}}"
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<patch.Comment, patch.ApiError> = provide { RecordingSend(sent, .Ok(resp)) } {
+            try patch.edit_comment(target, id, "Updated text")
+        }
+        let reqs = std.sync.Channel.into_vec(move sent)
+        assert reqs.len() == 1
+        let req = sent_json(reqs[0])
+        let q = patch.text(req, "query")
+        assert q.contains(want_mut)
+        assert q.contains("viewerCanDelete") == has_del
+        if target == .Review { assert q.contains("submittedAt") }
+        assert patch.text(req, "variables.id") == id
+        assert patch.text(req, "variables.body") == "Updated text"
+        let .Ok(c) = got else { assert false; return }
+        assert c.id == id && c.raw == "Updated text" && c.can_delete == has_del
+    }
+}
+
+test "delete_comment deletes IssueComment and ReviewComment and refuses non-deletable targets" {
+    let sent1 = std.sync.Channel.new<str>(4)
+    let got1: Result<(), patch.ApiError> = provide { RecordingSend(sent1, .Ok("{\"data\":{\"deleteIssueComment\":{\"clientMutationId\":null}}}")) } {
+        try patch.delete_comment(.IssueComment, "IC_9")
+    }
+    let reqs1 = std.sync.Channel.into_vec(move sent1)
+    assert got1 is .Ok(()) && reqs1.len() == 1
+    assert patch.text(sent_json(reqs1[0]), "query").contains("deleteIssueComment(input:{id:$$id})")
+    assert patch.text(sent_json(reqs1[0]), "variables.id") == "IC_9"
+
+    let sent2 = std.sync.Channel.new<str>(4)
+    let got2: Result<(), patch.ApiError> = provide { RecordingSend(sent2, .Ok("{\"data\":{\"deletePullRequestReviewComment\":{\"clientMutationId\":null}}}")) } {
+        try patch.delete_comment(.ReviewComment, "PRRC_9")
+    }
+    let reqs2 = std.sync.Channel.into_vec(move sent2)
+    assert got2 is .Ok(()) && reqs2.len() == 1
+    assert patch.text(sent_json(reqs2[0]), "query").contains("deletePullRequestReviewComment(input:{id:$$id})")
+
+    for bad in [patch.CommentTarget.Issue, .Pull, .Review] {
+        let sent_bad = std.sync.Channel.new<str>(4)
+        let got_bad: Result<(), patch.ApiError> = provide { RecordingSend(sent_bad, .Ok("{}")) } {
+            try patch.delete_comment(bad, "ID_1")
+        }
+        assert std.sync.Channel.into_vec(move sent_bad).len() == 0
+        assert got_bad is .Err(.Refused { .. })
+    }
+}
+
+test "close_issue, reopen_issue, close_pull, and reopen_pull send verified mutations and parse TicketState" {
+    // close_issue Completed
+    let s1 = std.sync.Channel.new<str>(4)
+    let g1: Result<patch.TicketState, patch.ApiError> = provide { RecordingSend(s1, .Ok("{\"data\":{\"closeIssue\":{\"issue\":{\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\"}}}}")) } {
+        try patch.close_issue("I_1", .Completed)
+    }
+    let r1 = sent_json(std.sync.Channel.into_vec(move s1)[0])
+    assert g1 == .Ok(.Closed) && patch.text(r1, "variables.issueId") == "I_1" && patch.text(r1, "variables.reason") == "COMPLETED"
+
+    // close_issue NotPlanned
+    let s2 = std.sync.Channel.new<str>(4)
+    let g2: Result<patch.TicketState, patch.ApiError> = provide { RecordingSend(s2, .Ok("{\"data\":{\"closeIssue\":{\"issue\":{\"state\":\"CLOSED\",\"stateReason\":\"NOT_PLANNED\"}}}}")) } {
+        try patch.close_issue("I_1", .NotPlanned)
+    }
+    let r2 = sent_json(std.sync.Channel.into_vec(move s2)[0])
+    assert g2 == .Ok(.NotPlanned) && patch.text(r2, "variables.reason") == "NOT_PLANNED"
+
+    // reopen_issue
+    let s3 = std.sync.Channel.new<str>(4)
+    let g3: Result<patch.TicketState, patch.ApiError> = provide { RecordingSend(s3, .Ok("{\"data\":{\"reopenIssue\":{\"issue\":{\"state\":\"OPEN\",\"stateReason\":\"REOPENED\"}}}}")) } {
+        try patch.reopen_issue("I_1")
+    }
+    let r3 = sent_json(std.sync.Channel.into_vec(move s3)[0])
+    assert g3 == .Ok(.Open) && patch.text(r3, "query").contains("reopenIssue(input:{issueId:$$issueId})")
+
+    // close_pull
+    let s4 = std.sync.Channel.new<str>(4)
+    let g4: Result<patch.TicketState, patch.ApiError> = provide { RecordingSend(s4, .Ok("{\"data\":{\"closePullRequest\":{\"pullRequest\":{\"state\":\"CLOSED\",\"isDraft\":false}}}}")) } {
+        try patch.close_pull("PR_1")
+    }
+    let r4 = sent_json(std.sync.Channel.into_vec(move s4)[0])
+    assert g4 == .Ok(.Closed) && patch.text(r4, "variables.pullRequestId") == "PR_1"
+
+    // reopen_pull (draft PR)
+    let s5 = std.sync.Channel.new<str>(4)
+    let g5: Result<patch.TicketState, patch.ApiError> = provide { RecordingSend(s5, .Ok("{\"data\":{\"reopenPullRequest\":{\"pullRequest\":{\"state\":\"OPEN\",\"isDraft\":true}}}}")) } {
+        try patch.reopen_pull("PR_1")
+    }
+    let r5 = sent_json(std.sync.Channel.into_vec(move s5)[0])
+    assert g5 == .Ok(.Draft) && patch.text(r5, "query").contains("reopenPullRequest(input:{pullRequestId:$$pullRequestId})")
+}
+
+test "toggle_reaction dispatches addReaction and removeReaction and returns fresh reactions" {
+    let add_resp = "{\"data\":{\"addReaction\":{\"subject\":{\"reactionGroups\":[{\"content\":\"ROCKET\",\"viewerHasReacted\":true,\"reactors\":{\"totalCount\":1}},{\"content\":\"THUMBS_UP\",\"viewerHasReacted\":false,\"reactors\":{\"totalCount\":0}}]}}}}"
+    let s1 = std.sync.Channel.new<str>(4)
+    let g1: Result<Vec<patch.Reaction>, patch.ApiError> = provide { RecordingSend(s1, .Ok(add_resp)) } {
+        try patch.toggle_reaction("IC_1", .Rocket, true)
+    }
+    let r1 = sent_json(std.sync.Channel.into_vec(move s1)[0])
+    assert patch.text(r1, "query").contains("addReaction(input:{subjectId:$$subjectId,content:$$content})")
+    assert patch.text(r1, "variables.subjectId") == "IC_1" && patch.text(r1, "variables.content") == "ROCKET"
+    assert g1 == .Ok([patch.Reaction { emoji: "🚀", count: 1, kind: .Some(.Rocket), viewer_reacted: true }])
+
+    let rem_resp = "{\"data\":{\"removeReaction\":{\"subject\":{\"reactionGroups\":[{\"content\":\"ROCKET\",\"viewerHasReacted\":false,\"reactors\":{\"totalCount\":0}}]}}}}"
+    let s2 = std.sync.Channel.new<str>(4)
+    let g2: Result<Vec<patch.Reaction>, patch.ApiError> = provide { RecordingSend(s2, .Ok(rem_resp)) } {
+        try patch.toggle_reaction("IC_1", .Rocket, false)
+    }
+    let r2 = sent_json(std.sync.Channel.into_vec(move s2)[0])
+    assert patch.text(r2, "query").contains("removeReaction(input:{subjectId:$$subjectId,content:$$content})")
+    assert g2 == .Ok([])
+}
+
+test "mutations handle GraphQL 200-OK errors, invalid payloads, and empty IDs" {
+    let err_cases: Vec<(str, patch.ApiError)> = [
+        ("{\"data\":null,\"errors\":[{\"type\":\"NOT_FOUND\",\"message\":\"Could not resolve to a node\"}]}", .NotFound),
+        ("{\"data\":null,\"errors\":[{\"type\":\"RATE_LIMITED\",\"message\":\"API rate limit exceeded\"}]}", .RateLimited),
+        ("{\"data\":null,\"errors\":[{\"type\":\"MAX_NODE_LIMIT_EXCEEDED\",\"message\":\"Too many nodes\"}]}", .RateLimited),
+        ("{\"data\":null,\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"Resource not accessible by integration\"}]}", .Refused { why: "Resource not accessible by integration" }),
+        ("{\"data\":{},\"errors\":[{\"message\":\"Subject is locked\"}]}", .Refused { why: "Subject is locked" }),
+        // A 200-OK GraphQL error mentioning timeout or eof must NOT be misclassified as Offline.
+        ("{\"data\":{},\"errors\":[{\"message\":\"Operation timed out on server\"}]}", .Refused { why: "Operation timed out on server" }),
+        ("not-json", .Refused { why: "GitHub's answer couldn't be read." }),
+        ("{\"data\":null}", .Refused { why: "GitHub didn't return data for this action." }),
+        ("{\"data\":{}}", .Refused { why: "GitHub didn't return the new comment." }),
+    ]
+    for tc in err_cases {
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<patch.Comment, patch.ApiError> = provide { RecordingSend(sent, .Ok(tc.0.clone())) } {
+            try patch.add_comment("I_1", "hi")
+        }
+        std.sync.Channel.release(move sent)
+        assert got is .Err(e) && e == tc.1
+    }
+
+    // Empty / whitespace IDs are rejected locally with zero network requests.
+    let sent = std.sync.Channel.new<str>(16)
+    provide { RecordingSend(sent, .Ok("{}")) } {
+        assert (try patch.add_comment("", "hi")) is .Err(.Refused { .. })
+        assert (try patch.add_comment("  \t ", "hi")) is .Err(.Refused { .. })
+        assert (try patch.edit_comment(.IssueComment, "", "hi")) is .Err(.Refused { .. })
+        assert (try patch.delete_comment(.IssueComment, "")) is .Err(.Refused { .. })
+        assert (try patch.close_issue("", .Completed)) is .Err(.Refused { .. })
+        assert (try patch.reopen_issue(" ")) is .Err(.Refused { .. })
+        assert (try patch.close_pull("")) is .Err(.Refused { .. })
+        assert (try patch.reopen_pull("")) is .Err(.Refused { .. })
+        assert (try patch.toggle_reaction("", .ThumbsUp, true)) is .Err(.Refused { .. })
+    }
+    assert std.sync.Channel.into_vec(move sent).len() == 0
+}
+
+test "quote_markdown handles CRLF, CR, blank lines, nested quotes, indentation, and empty input" {
+    assert patch.quote_markdown("") == ""
+    assert patch.quote_markdown("   \t\r\n  ") == ""
+    assert patch.quote_markdown("Hello") == "> Hello\n\n"
+    assert patch.quote_markdown("Hello\n") == "> Hello\n\n"
+    assert patch.quote_markdown("Line 1\r\n\r\nLine 2\r\n") == "> Line 1\n>\n> Line 2\n\n"
+    assert patch.quote_markdown("Line 1\r   \rLine 2") == "> Line 1\n>\n> Line 2\n\n"
+    assert patch.quote_markdown("> already quoted\nreply") == "> > already quoted\n> reply\n\n"
+    assert patch.quote_markdown("    indented\nnext") == ">     indented\n> next\n\n"
+}
+
+fn make_comment(id: str, raw: str) -> patch.Comment {
+    patch.Comment {
+        by: patch.Actor { login: "mona", avatar: "" },
+        role: "",
+        at: 100,
+        body: patch.Doc.from_html("<p>$raw</p>"),
+        reactions: [],
+        id: id.clone(),
+        raw: raw.clone(),
+        can_edit: true,
+        can_delete: true,
+        can_react: true,
+        is_mine: true,
+    }
+}
+
+fn make_thread(number: u64, state: patch.TicketState, comments_count: u64, move events: Vec<patch.Event>, more: str = "") -> patch.Thread {
+    patch.Thread {
+        number,
+        title: "Thread #$number",
+        state,
+        opening: make_comment("I_$number", "Opening body"),
+        labels: [],
+        assignees: [],
+        milestone: "",
+        milestone_done: 0,
+        participants: [],
+        participant_count: 1,
+        comments: comments_count,
+        linked: [],
+        pull: .None,
+        events,
+        more: more.clone(),
+        id: "I_$number",
+        locked: false,
+        can_close: state is .Open | .Draft,
+        can_reopen: state is .Closed | .NotPlanned,
+    }
+}
+
+fn make_repo_info(id: patch.RepoId) -> patch.RepoInfo {
+    patch.RepoInfo {
+        id: id.clone(), owner_avatar: "", about: "", homepage: "", is_private: false, is_archived: false, is_fork: false, is_template: false,
+        parent: "", stars: 0, forks: 0, watchers: 0, issues: 5, pulls: 2, license: "", branch: "main", topics: [], languages: [], releases: 0,
+        latest: .None, branches: 1, tags: 0, packages: 0, deployments: 0, conduct: "", security: "", contributing: "", starred: false, watching: false,
+    }
+}
+
+test "Store.invalidate_thread preserves active thread while invalidating, cancels disk saves, and scopes Repo invalidation to state_changed" {
+    let s = patch.Store.new()
+    let r = repo()
+    let other_r = repo("bb")
+    let q_repo = patch.Query.Repo { repo: r.clone() }
+    let q_thread = patch.Query.Thread { repo: r.clone(), number: 7 }
+    let q_other_thread = patch.Query.Thread { repo: r.clone(), number: 70 }
+    let q_events = patch.Query.Events { repo: r.clone(), number: 7, after: "C1" }
+    let q_rt = patch.Query.ReviewThreads { repo: r.clone(), number: 7 }
+    let q_issues = patch.Query.Tickets { repo: r.clone(), pulls: false, search: patch.OPEN, page: 1 }
+    let q_pulls = patch.Query.Tickets { repo: r.clone(), pulls: true, search: patch.OPEN, page: 1 }
+    let q_other_issues = patch.Query.Tickets { repo: other_r.clone(), pulls: false, search: patch.OPEN, page: 1 }
+
+    // Seed an unhydrated disk entry for ReviewThreads and cache everything else in memory.
+    s.seed_disk([(q_rt.key(), 9_000)], 1_000, 10_000)
+    s.sync([q_repo.clone(), q_thread.clone(), q_other_thread.clone(), q_events.clone(), q_issues.clone(), q_pulls.clone(), q_other_issues.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    let saved_t = patch.DiskSaved { file: "t.bin", size: 10, wall_ms: 10_000 }
+    let saved_e = patch.DiskSaved { file: "e.bin", size: 10, wall_ms: 10_000 }
+    s.land(patch.Landed { key: q_repo.key(), result: .Ok(.Repo { info: make_repo_info(r) }) }, 1_010)
+    s.land(patch.Landed { key: q_thread.key(), result: .Ok(.Thread { thread: make_thread(7, .Open, 1, [.Comment { comment: make_comment("IC_1", "hi") }], "C1") }), disk: .Some(saved_t.clone()) }, 1_010)
+    s.land(patch.Landed { key: q_other_thread.key(), result: .Ok(.Thread { thread: make_thread(70, .Open, 0, []) }) }, 1_010)
+    s.land(patch.Landed { key: q_events.key(), result: .Ok(.Events { events: [], more: "" }), disk: .Some(saved_e.clone()) }, 1_010)
+    s.land(patch.Landed { key: q_issues.key(), result: .Ok(.Tickets { tickets: [], total: 5, open: 5, closed: 0 }) }, 1_010)
+    s.land(patch.Landed { key: q_pulls.key(), result: .Ok(.Tickets { tickets: [], total: 2, open: 2, closed: 0 }) }, 1_010)
+    s.land(patch.Landed { key: q_other_issues.key(), result: .Ok(.Tickets { tickets: [], total: 1, open: 1, closed: 0 }) }, 1_010)
+
+    // Invalidate thread #7 with state_changed: false.
+    s.invalidate_thread(r, 7, false)
+
+    // Active thread & events stay visible on screen; ticket lists for `r` are dropped; other thread #70 and other repo untouched.
+    assert s.thread(r, 7) is .Some(_)
+    assert s.look(q_events.clone()) is .Some(_)
+    assert s.thread(r, 70) is .Some(_)
+    assert s.look(q_issues.clone()) is .None && s.look(q_pulls.clone()) is .None
+    assert s.look(q_other_issues.clone()) is .Some(_)
+    assert !s.has_disk(q_rt.key(), 1_020)
+
+    // Pending disk saves for thread #7 and its events were cancelled and queued for file deletion, and disk_deletes scheduled.
+    assert s.take_disk_saves().len() == 0
+    let del_files = s.take_disk_delete_files()
+    assert del_files.contains("t.bin") && del_files.contains("e.bin")
+    let del_keys = s.take_disk_deletes()
+    assert del_keys.contains(q_thread.key()) && del_keys.contains(q_events.key()) && del_keys.contains(q_rt.key())
+
+    // Next sync in the SAME epoch refetches Thread #7 & Events, but NOT fresh Repo (state_changed was false) and NOT Thread #70!
+    s.sync([q_repo.clone(), q_thread.clone(), q_other_thread.clone(), q_events.clone()], 1, 1_020)
+    let jobs = [q.key() for q in s.take_jobs()]
+    assert jobs.contains(q_thread.key()) && jobs.contains(q_events.key())
+    assert !jobs.contains(q_repo.key()) && !jobs.contains(q_other_thread.key())
+
+    // Now invalidate with state_changed: true while Thread #7 is in-flight!
+    s.invalidate_thread(r, 7, true)
+    // Stale in-flight Thread #7 landing is discarded (deleting its staged file) while keeping active thread visible.
+    s.land(patch.Landed { key: q_thread.key(), result: .Ok(.Thread { thread: make_thread(7, .Open, 99, []) }), disk: .Some(patch.DiskSaved { file: "stale.bin", size: 5, wall_ms: 10_050 }) }, 1_030)
+    assert s.thread(r, 7) is .Some(t) && t.comments == 1
+    assert s.take_disk_delete_files() == ["stale.bin"]
+
+    // Next sync in the SAME epoch now refetches BOTH Thread #7 AND Repo (because state_changed was true)!
+    s.sync([q_repo.clone(), q_thread.clone()], 1, 1_040)
+    let jobs2 = [q.key() for q in s.take_jobs()]
+    assert jobs2.contains(q_repo.key()) && jobs2.contains(q_thread.key())
+}
+
+test "Store.apply_reaction, apply_comment_edit, apply_comment_delete, apply_comment_add, and apply_thread_state patch cache immediately and invalidate" {
+    let s = patch.Store.new()
+    let r = repo()
+    let q_repo = patch.Query.Repo { repo: r.clone() }
+    let q_thread = patch.Query.Thread { repo: r.clone(), number: 7 }
+    let q_events = patch.Query.Events { repo: r.clone(), number: 7, after: "C1" }
+    let q_rt = patch.Query.ReviewThreads { repo: r.clone(), number: 7 }
+
+    s.sync([q_repo.clone(), q_thread.clone(), q_events.clone(), q_rt.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    let thread_val = make_thread(7, .Open, 2, [
+        .Comment { comment: make_comment("IC_1", "first") },
+        .Review { id: 10, state: .Commented, comment: make_comment("PRR_1", "review body") },
+    ], "C1")
+    let rt_val = patch.ReviewThread {
+        review: 10, path: "a.blood", line: 5, is_old: false, is_resolved: false, is_outdated: false, hunk: [],
+        comments: [make_comment("PRRC_1", "inline 1"), make_comment("PRRC_2", "inline 2")],
+    }
+    s.land(patch.Landed { key: q_repo.key(), result: .Ok(.Repo { info: make_repo_info(r) }) }, 1_010)
+    s.land(patch.Landed { key: q_thread.key(), result: .Ok(.Thread { thread: move thread_val }), disk: .Some(patch.DiskSaved { file: "th.bin", size: 10, wall_ms: 10_000 }) }, 1_010)
+    s.land(patch.Landed { key: q_events.key(), result: .Ok(.Events { events: [.Comment { comment: make_comment("IC_2", "second") }], more: "" }) }, 1_010)
+    s.land(patch.Landed { key: q_rt.key(), result: .Ok(.ReviewThreads { threads: [move rt_val] }) }, 1_010)
+
+    // Unknown/empty IDs return false and do not cancel saves.
+    assert !s.apply_reaction(r, 7, "", [])
+    assert !s.apply_reaction(r, 7, "NO_SUCH", [])
+    assert !s.apply_comment_edit(r, 7, "NO_SUCH", "x", patch.Doc.empty())
+    assert !s.apply_comment_delete(r, 7, "NO_SUCH")
+
+    // 1. apply_reaction on opening, IssueComment, Review, paginated Events, and ReviewThread comment.
+    let rx: Vec<patch.Reaction> = [patch.Reaction { emoji: "👍", count: 1, kind: .Some(.ThumbsUp), viewer_reacted: true }]
+    assert s.apply_reaction(r, 7, "I_7", rx.clone())
+    assert s.take_disk_delete_files() == ["th.bin"]
+    assert s.apply_reaction(r, 7, "IC_1", rx.clone())
+    assert s.apply_reaction(r, 7, "PRR_1", rx.clone())
+    assert s.apply_reaction(r, 7, "IC_2", rx.clone())
+    assert s.apply_reaction(r, 7, "PRRC_1", rx.clone())
+    assert s.thread(r, 7) is .Some(t) && t.opening.reactions == rx && t.events[0] is .Comment { comment: c0 } && c0.reactions == rx && t.events[1] is .Review { comment: r0, .. } && r0.reactions == rx
+    assert s.look(q_events.clone()) is .Some(.Events { events: pe, .. }) && pe[0] is .Comment { comment: pc } && pc.reactions == rx
+    assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts }) && rts[0].comments[0].reactions == rx
+
+    // 2. apply_comment_edit on opening, review, and review comment.
+    assert s.apply_comment_edit(r, 7, "I_7", "Edited opening", patch.Doc.from_html("<p>Edited opening</p>"))
+    assert s.apply_comment_edit(r, 7, "PRR_1", "Edited review", patch.Doc.from_html("<p>Edited review</p>"))
+    assert s.apply_comment_edit(r, 7, "PRRC_2", "Edited inline", patch.Doc.from_html("<p>Edited inline</p>"))
+    assert s.thread(r, 7) is .Some(t) && t.opening.raw == "Edited opening" && t.events[1] is .Review { comment: r0, .. } && r0.raw == "Edited review"
+    assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts }) && rts[0].comments[1].raw == "Edited inline"
+
+    // 3. apply_comment_add appends to the loaded tail Events page and increments comments count.
+    assert s.apply_comment_add(r, 7, make_comment("IC_3", "third"))
+    assert s.thread(r, 7) is .Some(t) && t.comments == 3
+    assert s.look(q_events.clone()) is .Some(.Events { events: pe, .. }) && pe.len() == 2 && pe[1] is .Comment { comment: c3 } && c3.id == "IC_3"
+
+    // 4. apply_comment_delete removes from Thread.events, paginated Events, and ReviewThreads, decrementing Thread.comments only for IssueComments.
+    assert s.apply_comment_delete(r, 7, "PRRC_1")
+    assert s.thread(r, 7) is .Some(t) && t.comments == 3
+    assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts }) && rts.len() == 1 && rts[0].comments.len() == 1 && rts[0].comments[0].id == "PRRC_2"
+    // Deleting the last comment in a ReviewThread removes the empty ReviewThread.
+    assert s.apply_comment_delete(r, 7, "PRRC_2")
+    assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts }) && rts.len() == 0
+
+    assert s.apply_comment_delete(r, 7, "IC_1")
+    assert s.thread(r, 7) is .Some(t) && t.comments == 2 && t.events.len() == 1
+    assert s.apply_comment_delete(r, 7, "IC_2")
+    assert s.thread(r, 7) is .Some(t) && t.comments == 1
+    assert s.look(q_events.clone()) is .Some(.Events { events: pe, .. }) && pe.len() == 1 && pe[0] is .Comment { comment: c3 } && c3.id == "IC_3"
+    assert s.apply_comment_delete(r, 7, "IC_3")
+    assert s.thread(r, 7) is .Some(t) && t.comments == 0
+
+    // 5. apply_thread_state updates state immediately, flips can_close/can_reopen, and invalidates Repo too.
+    assert s.apply_thread_state(r, 7, .NotPlanned)
+    assert s.thread(r, 7) is .Some(t) && t.state == .NotPlanned && !t.can_close && t.can_reopen
+    assert s.apply_thread_state(r, 7, .Open)
+    assert s.thread(r, 7) is .Some(t) && t.state == .Open && t.can_close && !t.can_reopen
+
+    // Next sync in the same epoch refetches Thread, Events, ReviewThreads, AND Repo.
+    s.sync([q_repo.clone(), q_thread.clone(), q_events.clone(), q_rt.clone()], 1, 1_050)
+    let jobs = [q.key() for q in s.take_jobs()]
+    assert jobs.contains(q_repo.key()) && jobs.contains(q_thread.key()) && jobs.contains(q_events.key()) && jobs.contains(q_rt.key())
+}

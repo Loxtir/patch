@@ -195,7 +195,73 @@ pub fn TicketState.word(s: TicketState) -> str {
     }
 }
 
-pub struct Reaction { pub emoji: str, pub count: u64 }
+@derive(Copy, Eq, Hash, Show)
+pub enum ReactionKind { ThumbsUp, ThumbsDown, Laugh, Hooray, Confused, Heart, Rocket, Eyes }
+
+pub fn ReactionKind.all() -> Vec<ReactionKind> {
+    [.ThumbsUp, .ThumbsDown, .Laugh, .Hooray, .Confused, .Heart, .Rocket, .Eyes]
+}
+
+pub fn ReactionKind.emoji(k: ReactionKind) -> str {
+    match k {
+        .ThumbsUp => "👍"
+        .ThumbsDown => "👎"
+        .Laugh => "😄"
+        .Hooray => "🎉"
+        .Confused => "😕"
+        .Heart => "❤️"
+        .Rocket => "🚀"
+        .Eyes => "👀"
+    }
+}
+
+pub fn ReactionKind.api(k: ReactionKind) -> str {
+    match k {
+        .ThumbsUp => "THUMBS_UP"
+        .ThumbsDown => "THUMBS_DOWN"
+        .Laugh => "LAUGH"
+        .Hooray => "HOORAY"
+        .Confused => "CONFUSED"
+        .Heart => "HEART"
+        .Rocket => "ROCKET"
+        .Eyes => "EYES"
+    }
+}
+
+pub fn ReactionKind.parse(s: str) -> Option<ReactionKind> {
+    match s {
+        "THUMBS_UP" => .Some(.ThumbsUp)
+        "THUMBS_DOWN" => .Some(.ThumbsDown)
+        "LAUGH" => .Some(.Laugh)
+        "HOORAY" => .Some(.Hooray)
+        "CONFUSED" => .Some(.Confused)
+        "HEART" => .Some(.Heart)
+        "ROCKET" => .Some(.Rocket)
+        "EYES" => .Some(.Eyes)
+        _ => .None
+    }
+}
+
+pub fn ReactionKind.label(k: ReactionKind) -> str {
+    match k {
+        .ThumbsUp => "Thumbs up"
+        .ThumbsDown => "Thumbs down"
+        .Laugh => "Laugh"
+        .Hooray => "Hooray"
+        .Confused => "Confused"
+        .Heart => "Heart"
+        .Rocket => "Rocket"
+        .Eyes => "Eyes"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Reaction {
+    pub emoji: str
+    pub count: u64
+    pub kind: Option<ReactionKind> = .None
+    pub viewer_reacted: bool = false
+}
 
 pub struct Comment {
     pub by: Actor
@@ -204,7 +270,21 @@ pub struct Comment {
     pub at: i64
     pub body: Doc
     pub reactions: Vec<Reaction>
+    /// GraphQL node ID.
+    pub id: str = ""
+    /// Raw Markdown source from GraphQL `body`.
+    pub raw: str = ""
+    pub can_edit: bool = false
+    pub can_delete: bool = false
+    pub can_react: bool = false
+    pub is_mine: bool = false
 }
+
+@derive(Copy, Eq, Show)
+pub enum CloseReason { Completed, NotPlanned }
+
+@derive(Copy, Eq, Show)
+pub enum CommentTarget { Issue, Pull, IssueComment, Review, ReviewComment }
 
 @derive(Copy, Eq, Show)
 pub enum ReviewState { Commented, Approved, ChangesRequested, Dismissed, Pending }
@@ -239,6 +319,11 @@ pub struct Thread {
     pub events: Vec<Event>
     /// Where the next page of events starts; empty at the end.
     pub more: str
+    /// GraphQL node ID of the issue or pull request.
+    pub id: str = ""
+    pub locked: bool = false
+    pub can_close: bool = false
+    pub can_reopen: bool = false
 }
 
 pub struct Linked { pub number: u64, pub title: str, pub state: TicketState, pub is_pull: bool, pub repo: str = "" }
