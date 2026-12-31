@@ -89,14 +89,14 @@ test "AllMyRepos paginates across multiple pages, deduplicates slugs, skips null
 
     let .Ok((ans, recorded)) = move res else { assert false; return }
     assert recorded.len() == 3
-    assert ans is .Repos { repos }
+    assert ans is .AllRepos { repos, is_cut } && !is_cut
         && slugs(repos) == ["smr/patch", "smr/blood", "org/tools", "alice/demo"]
         && repos[0].stars == 42 && repos[0].is_private && repos[0].language == "Blood" && repos[0].language_color == 0xFF00AA
         && repos[0].about == "desc patch" && repos[0].pushed > repos[1].pushed
 
     // Pure replay_query round-trip of multi-page recorded replies.
     let replayed = patch.replay_query(.AllMyRepos, recorded.clone())
-    assert replayed is .Some(.Repos { repos: r2 }) && slugs(r2) == ["smr/patch", "smr/blood", "org/tools", "alice/demo"]
+    assert replayed is .Some(.AllRepos { repos: r2, is_cut: cut2 }) && !cut2 && slugs(r2) == ["smr/patch", "smr/blood", "org/tools", "alice/demo"]
 
     // Truncated replies fail replay cleanly.
     assert patch.replay_query(.AllMyRepos, [ok_str(p1), ok_str(p2)]) is .None
@@ -141,28 +141,31 @@ test "AllMyRepos paginates across multiple pages, deduplicates slugs, skips null
     }
 }
 
-test "AllMyRepos terminates safely on empty cursor, duplicate cursor, and MAX_ALL_REPOS_PAGES cap" {
-    // 1. Empty / null cursor with hasNextPage: true terminates after page 1.
+test "AllMyRepos fails on missing viewer or invalid cursors and flags MAX_ALL_REPOS_PAGES truncation" {
+    // 1. Partial GraphQL response with viewer: null fails instead of caching a truncated list.
+    let p1 = repos_page([repo_node("a", "one", "2026-01-02T00:00:00Z")], true, .Some("c1"))
+    let (res_null, reqs_null) = run_all_my_repos([ok_str(p1), ok_str("{\"data\":{\"viewer\":null}}")])
+    assert reqs_null.len() == 2 && res_null is .Err(.Refused { .. })
+
+    // 2. Empty / null cursor with hasNextPage: true fails instead of marking complete.
     let empty_cur = repos_page([repo_node("a", "one", "2026-01-01T00:00:00Z")], true, .None)
     let (res1, reqs1) = run_all_my_repos([ok_str(empty_cur)])
-    assert reqs1.len() == 1
-    assert res1 is .Ok((.Repos { repos }, _)) && slugs(repos) == ["a/one"]
+    assert reqs1.len() == 1 && res1 is .Err(.Refused { .. })
 
-    // 2. Duplicate cursor stops instead of looping infinitely.
+    // 3. Duplicate cursor fails instead of looping infinitely or marking complete.
     let dup1 = repos_page([repo_node("a", "one", "2026-01-02T00:00:00Z")], true, .Some("same"))
     let dup2 = repos_page([repo_node("a", "two", "2026-01-01T00:00:00Z")], true, .Some("same"))
     let (res2, reqs2) = run_all_my_repos([ok_str(dup1), ok_str(dup2), ok_str(dup2)])
-    assert reqs2.len() == 2
-    assert res2 is .Ok((.Repos { repos }, _)) && slugs(repos) == ["a/one", "a/two"]
+    assert reqs2.len() == 2 && res2 is .Err(.Refused { .. })
 
-    // 3. MAX_ALL_REPOS_PAGES caps pagination even if server always reports hasNextPage: true.
+    // 4. MAX_ALL_REPOS_PAGES caps pagination and sets is_cut = true so UI knows results are incomplete.
     let many: Vec<patch.RecordedReply> = []
     for i in 0..(patch.MAX_ALL_REPOS_PAGES + 5) {
         many.push(ok_str(repos_page([repo_node("u", "r$i", "2026-01-01T00:00:00Z")], true, .Some("c$i"))))
     }
     let (res3, reqs3) = run_all_my_repos(many)
     assert reqs3.len() == patch.MAX_ALL_REPOS_PAGES
-    assert res3 is .Ok((.Repos { repos }, _)) && repos.len() == patch.MAX_ALL_REPOS_PAGES
+    assert res3 is .Ok((.AllRepos { repos, is_cut }, _)) && repos.len() == patch.MAX_ALL_REPOS_PAGES && is_cut
 }
 
 test "Store.my_repos falls back to MyRepos, upgrades to AllMyRepos, respects 5m staleTime, Cmd+R refreshes, and account switch clears both" {
@@ -183,8 +186,8 @@ test "Store.my_repos falls back to MyRepos, upgrades to AllMyRepos, respects 5m 
 
     // AllMyRepos lands later: Store.my_repos() seamlessly upgrades to the full list.
     let full_list: Vec<patch.RepoCard> = [card("smr", "patch", 200), card("smr", "blood", 100), card("smr", "older-repo", 50)]
-    s.land(patch.Landed { key: patch.Query.AllMyRepos.key(), result: .Ok(.Repos { repos: full_list }) }, 1_200)
-    assert s.has_all_my_repos()
+    s.land(patch.Landed { key: patch.Query.AllMyRepos.key(), result: .Ok(.AllRepos { repos: full_list, is_cut: false }) }, 1_200)
+    assert s.has_all_my_repos() && !s.all_my_repos_cut()
     assert s.my_repos() is .Some(r2) && slugs(r2) == ["smr/patch", "smr/blood", "smr/older-repo"]
 
     // Revisit 2 minutes later (< 5m ALL_REPOS_STALE_MS): AllMyRepos stays fresh (not re-fetched!), MyRepos refreshes.
@@ -192,18 +195,31 @@ test "Store.my_repos falls back to MyRepos, upgrades to AllMyRepos, respects 5m 
     let jobs_2m = [q.key() for q in s.take_jobs()]
     assert jobs_2m.contains("me") && jobs_2m.contains("my-repos") && !jobs_2m.contains("all-my-repos")
     s.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "smr", avatar: "" } }) }, 121_250)
-    s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(.Repos { repos: [card("smr", "patch", 200)] }) }, 121_250)
+    // A brand-new repo returned by fresher MyRepos surfaces immediately even while AllMyRepos is cached.
+    s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(.Repos { repos: [card("smr", "brand-new", 300), card("smr", "patch", 200)] }) }, 121_250)
+    assert s.my_repos() is .Some(r_merged) && slugs(r_merged) == ["smr/brand-new", "smr/patch", "smr/blood", "smr/older-repo"]
 
     // Explicit Cmd+R refresh force-refreshes Me, MyRepos, AND AllMyRepos even while fresh.
     s.refresh(home.wants(s), 3, 122_000)
     let jobs_refresh = [q.key() for q in s.take_jobs()]
     assert jobs_refresh == ["me", "my-repos", "all-my-repos"]
     s.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "smr", avatar: "" } }) }, 122_100)
-    s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(.Repos { repos: [card("smr", "patch", 200)] }) }, 122_100)
-    s.land(patch.Landed { key: patch.Query.AllMyRepos.key(), result: .Ok(.Repos { repos: [card("smr", "patch", 200), card("smr", "older-repo", 50)] }) }, 122_100)
+    s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(.Repos { repos: [card("smr", "brand-new", 300), card("smr", "patch", 200)] }) }, 122_100)
+    // Even if AllMyRepos refresh fails, refresh_error exposes the error and brand-new remains discoverable.
+    s.land(patch.Landed { key: patch.Query.AllMyRepos.key(), result: .Err(.Refused { why: "failed" }) }, 122_110)
+    assert s.refresh_error(.AllMyRepos) is .Some(_)
+    assert s.my_repos() is .Some(r_after_fail) && slugs(r_after_fail).contains("smr/brand-new")
+
+    // Next refresh succeeds with updated AllMyRepos and clears refresh_error.
+    s.refresh(home.wants(s), 4, 123_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "smr", avatar: "" } }) }, 123_100)
+    s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(.Repos { repos: [card("smr", "patch", 200)] }) }, 123_100)
+    s.land(patch.Landed { key: patch.Query.AllMyRepos.key(), result: .Ok(.AllRepos { repos: [card("smr", "patch", 200), card("smr", "older-repo", 50)], is_cut: true }) }, 123_100)
+    assert s.refresh_error(.AllMyRepos) is .None && s.all_my_repos_cut()
 
     // Revisit at >= 5m after last AllMyRepos fetch: AllMyRepos refreshes in the background.
-    s.sync(home.wants(s), 4, 122_100 + patch.ALL_REPOS_STALE_MS)
+    s.sync(home.wants(s), 5, 123_100 + patch.ALL_REPOS_STALE_MS)
     let jobs_5m = [q.key() for q in s.take_jobs()]
     assert jobs_5m.contains("all-my-repos")
     // Full list remains visible during SWR refresh.
@@ -214,7 +230,7 @@ test "Store.my_repos falls back to MyRepos, upgrades to AllMyRepos, respects 5m 
     s.reset_for_account_switch(.Some(.Me { me: patch.Actor { login: "other", avatar: "" } }), 500_000)
     assert s.account_gen == old_gen + 1
     assert s.my_repos() is .None && !s.has_all_my_repos()
-    s.land(patch.Landed { key: patch.Query.AllMyRepos.key(), result: .Ok(.Repos { repos: [card("smr", "leaked", 999)] }), gen: old_gen }, 500_010)
+    s.land(patch.Landed { key: patch.Query.AllMyRepos.key(), result: .Ok(.AllRepos { repos: [card("smr", "leaked", 999)], is_cut: false }), gen: old_gen }, 500_010)
     assert s.my_repos() is .None && !s.has_all_my_repos()
 }
 
@@ -346,11 +362,14 @@ test "fuzzy_filter_repos handles owner/name slash queries, cross-slug matches, c
 test "fuzzy_filter_repos is UTF-8 safe and scales cleanly to 1000 repos" {
     let utf8_repos: Vec<patch.RepoCard> = [
         card("münchen", "café-app", 300),
+        card("dev", "àĩ-other", 250),
         card("日本", "日本語ツール", 200),
         card("dev", "🚀-rocket", 100),
         card("smr", "patch", 400),
     ]
     assert slugs(patch.fuzzy_filter_repos(utf8_repos, "café")) == ["münchen/café-app"]
+    // Codepoint-level matching: é (C3 A9) must not falsely match àĩ (C3 A0 C4 A9).
+    assert slugs(patch.fuzzy_filter_repos(utf8_repos, "é")) == ["münchen/café-app"]
     assert slugs(patch.fuzzy_filter_repos(utf8_repos, "日本語")) == ["日本/日本語ツール"]
     assert slugs(patch.fuzzy_filter_repos(utf8_repos, "🚀")) == ["dev/🚀-rocket"]
     assert slugs(patch.fuzzy_filter_repos(utf8_repos, "münchen/café")) == ["münchen/café-app"]

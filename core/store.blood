@@ -1495,21 +1495,45 @@ pub fn Store.repo(s: Store, id: RepoId) -> Option<view RepoInfo> {
     if a is .Repo { info } { .Some(info) } else { .None }
 }
 
-/// All of the signed-in account's repositories once `Query.AllMyRepos` has loaded, falling back
-/// to the fast first page (`Query.MyRepos`) until then.
-pub fn Store.my_repos(s: Store) -> Option<view Vec<RepoCard>> {
-    if s.look(.AllMyRepos) is .Some(a) {
-        if a is .Repos { repos } { return .Some(repos) }
+priv fn merge_repo_lists(first: Vec<RepoCard>, rest: Vec<RepoCard>) -> Vec<RepoCard> {
+    let out: Vec<RepoCard> = []
+    let seen: Set<str> = Set.new()
+    for r in first {
+        if seen.insert(r.id.slug()) { out.push(r.clone()) }
     }
-    if s.look(.MyRepos) is .Some(a) {
-        if a is .Repos { repos } { return .Some(repos) }
+    for r in rest {
+        if seen.insert(r.id.slug()) { out.push(r.clone()) }
     }
-    .None
+    out
+}
+
+/// All of the signed-in account's repositories once `Query.AllMyRepos` has loaded, merged with
+/// `Query.MyRepos` (preferring whichever was fetched more recently) so newer repositories are
+/// never hidden by a stale or failed full refresh.
+pub fn Store.my_repos(s: Store) -> Option<Vec<RepoCard>> {
+    match (s.look(.AllMyRepos), s.look(.MyRepos)) {
+        (.Some(.AllRepos { repos: all, .. }), .Some(.Repos { repos: fast })) | (.Some(.Repos { repos: all }), .Some(.Repos { repos: fast })) => {
+            let all_at = if s.asked.lookup(Query.AllMyRepos.key()) is .Some(a) { a.fetched_at_ms } else { 0 }
+            let fast_at = if s.asked.lookup(Query.MyRepos.key()) is .Some(a) { a.fetched_at_ms } else { 0 }
+            if fast_at > all_at { .Some(merge_repo_lists(fast, all)) } else { .Some(merge_repo_lists(all, fast)) }
+        }
+        (.Some(.AllRepos { repos: all, .. }), _) | (.Some(.Repos { repos: all }), _) => .Some(all.clone())
+        (_, .Some(.Repos { repos: fast })) => .Some(fast.clone())
+        _ => .None
+    }
 }
 
 /// Whether the full paginated repository list (`Query.AllMyRepos`) is loaded in the store.
 pub fn Store.has_all_my_repos(s: Store) -> bool {
-    if s.look(.AllMyRepos) is .Some(a) { a is .Repos { .. } } else { false }
+    match s.look(.AllMyRepos) {
+        .Some(.AllRepos { .. }) | .Some(.Repos { .. }) => true
+        _ => false
+    }
+}
+
+/// Whether `Query.AllMyRepos` hit `MAX_ALL_REPOS_PAGES` before reaching the end of the account's repos.
+pub fn Store.all_my_repos_cut(s: Store) -> bool {
+    if s.look(.AllMyRepos) is .Some(.AllRepos { is_cut, .. }) { is_cut } else { false }
 }
 
 pub fn Store.dir(s: Store, repo: RepoId, rev: str, path: str) -> Option<view Vec<TreeEntry>> {

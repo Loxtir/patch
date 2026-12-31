@@ -54,6 +54,7 @@ pub enum Query {
 pub enum Answer {
     Me { me: Actor }
     Repos { repos: Vec<RepoCard> }
+    AllRepos { repos: Vec<RepoCard>, is_cut: bool = false }
     Repo { info: RepoInfo }
     People { people: Vec<Actor>, total: u64 }
     Refs { branches: Vec<str>, tags: Vec<str> }
@@ -262,13 +263,17 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             let seen_slugs: Set<str> = Set.new()
             let seen_cursors: Set<str> = Set.new()
             let after = ""
-            for _ in 0..MAX_ALL_REPOS_PAGES {
+            let is_cut = false
+            for page_i in 0..MAX_ALL_REPOS_PAGES {
                 let req: Request = if after.is_empty() {
                     .Graph { query: "$ALL_MY_REPOS_FIRST $CARD", vars: [] }
                 } else {
                     .Graph { query: "$ALL_MY_REPOS_NEXT $CARD", vars: [("cursor", after.clone())] }
                 }
                 let v = ask(req)?
+                if at(v, "data.viewer.repositories") is .None {
+                    fail .Refused { why: "GitHub returned an incomplete repository list." }
+                }
                 for r in move each(v, "data.viewer.repositories.nodes", { r => read_card(r) }) {
                     if !r.id.owner.is_empty() && !r.id.name.is_empty() && seen_slugs.insert(r.id.slug()) {
                         repos.push(move r)
@@ -276,10 +281,16 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
                 }
                 if !flag(v, "data.viewer.repositories.pageInfo.hasNextPage") { break }
                 let next = text(v, "data.viewer.repositories.pageInfo.endCursor")
-                if next.is_empty() || !seen_cursors.insert(next.clone()) { break }
+                if next.is_empty() || !seen_cursors.insert(next.clone()) {
+                    fail .Refused { why: "GitHub returned an invalid repository page cursor." }
+                }
+                if page_i + 1 == MAX_ALL_REPOS_PAGES {
+                    is_cut = true
+                    break
+                }
                 after = next
             }
-            .Repos { repos }
+            .AllRepos { repos, is_cut }
         }
         .FindRepos { text: words } => {
             let v = ask(.Graph { query: "$FIND_REPOS $CARD", vars: [("q", words.clone())] })?
