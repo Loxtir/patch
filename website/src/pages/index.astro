@@ -25,7 +25,7 @@ const winCmd = `irm https://${host}/install.ps1 | iex`
   <div id="felt" aria-hidden="true"><i></i></div>
   <canvas id="cloth" aria-hidden="true"></canvas>
   <h1>Patch. Fully native GitHub client.</h1>
-  <img class="at" id="logo" src="/icon.svg" width="90" height="90" alt="">
+  <img class="at" id="logo" src="/patch-knitted.webp" width="90" height="90" fetchpriority="high" alt="">
   <nav class="at" id="nav"><a href="https://blood-lang.org">Blood</a><a href="https://github.com/smrdotgg/patch">GitHub</a></nav>
   <p class="at name sys" id="mac">macOS</p><p class="at name sys" id="linux">Linux</p><p class="at name sys" id="windows">Windows</p>
   {version ? (
@@ -61,7 +61,7 @@ sew({
     document.querySelectorAll(".made").forEach(e => e.remove())
     const { m, inner, small, C, W } = s, u = small ? 1 : Math.max(1, Math.min(1.35, W / 1440))
     let y = small ? 6 : 4
-    // The app's icon, 9 cells square, so that the 7 of the word and the links sit on its middle
+    // The knitted logo, 9 cells square, so that the 7 of the word and the links sit on its middle
     s.place("#logo", m, y, 9); s.word("Patch", m + 12, y + 1, 1, "k"); s.right("#nav", y + 4.5 - $("#nav").offsetHeight / C / 2); y += small ? 15 : 14
     for (const [l, t] of small ? [["Fully", "r"], ["native", "r"], ["GitHub", "k"], ["client.", "k"]] : [["Fully native", "r"], ["GitHub client.", "k"]]) { s.word(l, m, y, 2, t, 1, true); y += 18 }
 
@@ -139,8 +139,8 @@ void (async () => {
 <style is:global>
 /* --u grows with the window, so nothing is small on a big screen */
 body{font-size:calc(24px*var(--u))}
-/* The app's icon, laid on the cloth. The radius is the icon's own, 232 of 1024 */
-#logo{height:auto;border-radius:22.66%;box-shadow:0 2px 3px #4a3a1e66,0 8px 16px #4a3a1e33;pointer-events:none}
+/* The logo, knitted, laid on the cloth. Its shadow follows the yarn around its edge */
+#logo{height:auto;filter:drop-shadow(0 2px 1.5px #4a3a1e66) drop-shadow(0 8px 8px #4a3a1e33);pointer-events:none}
 nav{font-size:calc(21px*var(--u));gap:calc(26px*var(--u))}
 .name{font-weight:600;font-size:calc(34px*var(--u));line-height:1.1;white-space:nowrap}.name i{font-style:normal;font-weight:500;color:#6b6256}
 .time{text-align:right}
