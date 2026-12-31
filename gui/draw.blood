@@ -17,6 +17,7 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
         v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .Select { pick: .All })
     }
     zoom_shortcuts(std.os.macos(), mut v)
+    if !a.recording { on_shortcut(mut v, a.home_keys, .GoHome) }
     if a.page is .NewIssue { repo } && a.is_form_drawn(repo) { v.key(.Enter, ui.Mods { cmd: true }, .Create) }
     if a.page is .Thread { .. } && a.focused_pad() is .Some(target) { v.key(.Enter, ui.Mods { cmd: true }, if target == .Edit { .SaveEdit } else { .Comment }) }
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
@@ -205,7 +206,7 @@ priv fn account(a: App, l: Look, bar_h: f32, mut v: ui.View<Do>) needs { Picture
     }
 }
 
-/// Who is signed in, which version this is, the choice of accounts, the zoom, what is loaded ahead of time, and updates.
+/// Who is signed in, which version this is, the choice of accounts, the zoom, the keys that go home, what is loaded ahead of time, and updates.
 /// What doesn't fit in `room` scrolls.
 priv fn app_menu(a: App, l: Look, room: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let st = menu_style(mut v, l)
@@ -233,6 +234,7 @@ priv fn app_menu(a: App, l: Look, room: f32, mut v: ui.View<Do>) needs { Picture
                 rule(mut v, "r1", l.soft)
             }
             zoom_choice(a, l, mut v)
+            home_choice(a, l, std.os.macos(), mut v)
             rule(mut v, "r2", l.soft)
             prefetch_choice(a, l, mut v)
             rule(mut v, "r3", l.soft)
@@ -312,6 +314,39 @@ priv fn zoom_button(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, on: bool
     if on { button(mut v, l, name, .Some(sign), "", .None, .Small, .Plain { act }) } else { button_face(mut v, l, name, .Some(sign), "", .None, .Small, false) }
 }
 
+/// Where the button is that shows the keys that go home.
+pub fn home_keys_id() -> ui.Id { ui.key("root").child("top").child("me").child("app_menu").child("in").child("home").child("row").child("keys") }
+
+/// The keys that go home. A click waits for others.
+priv fn home_choice(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.col("home", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
+            line(mut v, "title", "Go Home", bold(12.0), l.muted, .Fill)
+            // A press beside the button ends the waiting, which would move these from under it.
+            if !a.recording {
+                if a.home_keys == Shortcut.default() { button(mut v, l, "Turn off", .None, "Turn off", .None, .SmallGhost, .Plain { act: .SetHome { shortcut: .Off } }) }
+                else { button(mut v, l, "Reset", .None, "Reset", .None, .SmallGhost, .Plain { act: .SetHome { shortcut: Shortcut.default() } }) }
+            }
+            let words = if a.recording { "Press keys…" } else { a.home_keys.label(macos) }
+            button_face(mut v, l, "keys", .None, words, .None, .Small, true)
+            v.on_click(.RecordHome { on: !a.recording })
+            if a.recording {
+                v.on_input_masked(ui.InputMask.of(.Down).with(.Key).with(.Text).with(.Blur)) { move e =>
+                    match e.kind {
+                        .Key { key, .. } => if record_key(key, e.mods) is .Some(act) { .Send(move act) } else { .Pass }
+                        // With Alt, Linux has a character come as text.
+                        .Text { text } => if text.len() == 1 { .Send(.PressHome { key: .Char { ch: text.byte(0).to_u32() }, mods: e.mods }) } else { .Take }
+                        .Blur => .Send(.RecordHome { on: false })
+                        _ => .Pass
+                    }
+                }
+            } else { v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Pass } }
+            v.describe_click_label(if a.recording { "Press the keys that go home" } else { "Go Home: $words" })
+        }
+        if !a.record_error.is_empty() { prose(mut v, "why", a.record_error, regular(12.0), l.danger, 236.0) }
+    }
+}
+
 /// Which links are loaded before they are clicked.
 priv fn prefetch_choice(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("prefetch", ui.Box { gap: 4.0 }) { mut v =>
@@ -375,15 +410,20 @@ priv fn round_face(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, on: bool) 
     v.row(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, sign, 16.0, l.muted) }
 }
 
-/// A box to type in, with a magnifier. Enter sends it.
-pub fn search_field(mut v: ui.View<Do>, l: Look, key: str, hint: str, words: str, w: f32, field: Field) needs { Pictures, Targets } {
+/// A box to type in, with a magnifier. Enter sends it, or with `picks` opens the repository that the
+/// arrow keys went to.
+pub fn search_field(mut v: ui.View<Do>, l: Look, key: str, hint: str, words: str, w: f32, field: Field, picks: bool = false) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true })
     v.row(key, ui.Box { w: if w > 0.0 { .Fixed(w) } else { .Fill }, h: .Fixed(32.0), align: .Center, pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true }, style: st }) { mut v =>
         icon(mut v, .Search, 16.0, l.muted)
         let ink = v.style(ui.Style { font: whole_font(words, regular(14.0)), color: if words.is_empty() { .Some(l.muted) } else { .Some(l.fg) }, bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(8.0, 0.0) })
         v.field("f", hint, words, ui.FieldSpec { h: .Fixed(30.0), style: ink }) { move text => .Type { field, text } }
         on_focus(mut v)
-        v.on_key(.Enter, ui.Mods {}, .Submit { field })
+        if picks {
+            v.on_key(.Down, ui.Mods {}, .MoveRepo { down: true })
+            v.on_key(.Up, ui.Mods {}, .MoveRepo { down: false })
+        }
+        v.on_key(.Enter, ui.Mods {}, if picks { .TakeRepo } else { .Submit { field } })
     }
 }
 

@@ -357,7 +357,7 @@ pub fn code_title(mut v: ui.View<Do>, l: Look, key: str, title: str, font: ui.Fo
 }
 
 @derive(Copy, Eq)
-pub enum ButtonKind { Plain, Primary, Ghost, Small, SmallPrimary, SmallDanger }
+pub enum ButtonKind { Plain, Primary, Ghost, Small, SmallPrimary, SmallDanger, SmallGhost }
 
 pub fn button(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, label: str, tail: Option<Icon>, kind: ButtonKind, move press: Press) needs { Pictures, Targets } {
     button_face(mut v, l, key, sign, label, tail, kind, true)
@@ -367,7 +367,7 @@ pub fn button(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, label: 
 
 priv const BUTTON_GAP: f32 = 8.0
 
-priv fn ButtonKind.is_small(k: ButtonKind) -> bool { k is .Small | .SmallPrimary | .SmallDanger }
+priv fn ButtonKind.is_small(k: ButtonKind) -> bool { k is .Small | .SmallPrimary | .SmallDanger | .SmallGhost }
 
 priv fn button_font(kind: ButtonKind) -> ui.Font { medium(if kind.is_small() { 12.0 } else { 14.0 }) }
 
@@ -397,12 +397,12 @@ pub fn button_face(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, la
     let (bg, hover, ink, edge) = match kind {
         .Primary | .SmallPrimary => (l.success_fill, if l.dark { rgb(0x29903B) } else { rgb(0x1C8139) }, rgb(0xFFFFFF), tint(0x1F2328, 0.15))
         .SmallDanger => (l.danger_fill, if l.dark { rgb(0xE5534B) } else { rgb(0xA40E26) }, rgb(0xFFFFFF), tint(0x1F2328, 0.15))
-        .Ghost => (ui.Color.clear(), l.hover, l.muted, ui.Color.clear())
+        .Ghost | .SmallGhost => (ui.Color.clear(), l.hover, l.muted, ui.Color.clear())
         .Plain | .Small => (l.button, l.button_hover, l.fg, l.border)
     }
     let side = button_side(label, kind)
     let st = v.style(ui.Style {
-        bg: .Some(bg), hover_bg: .Some(if on { hover } else { bg }), opacity: if on { 1.0 } else { 0.5 }, border: .Some(edge), border_w: if kind == .Ghost { 0.0 } else { 1.0 }, radius: 6.0,
+        bg: .Some(bg), hover_bg: .Some(if on { hover } else { bg }), opacity: if on { 1.0 } else { 0.5 }, border: .Some(edge), border_w: if kind is .Ghost | .SmallGhost { 0.0 } else { 1.0 }, radius: 6.0,
         pad: ui.Insets.xy(side, 0.0),
     })
     let sign_ink = if kind is .Primary | .SmallPrimary | .SmallDanger { ink } else { l.muted }

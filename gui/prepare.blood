@@ -77,9 +77,9 @@ priv fn App.prints(a: App) -> Vec<(str, Print)> {
     let out: Vec<(str, Print)> = []
     match a.page {
         .Home { search } => {
-            let q = if search.is_empty() { patch.Query.MyRepos } else { patch.Query.FindRepos { text: search.clone() } }
-            if a.store.look(q) is .Some(.Repos { repos }) {
-                for i in 0..repos.len() { if !repos[i].about.is_empty() { out.push(("repo$i", Print { words: repos[i].about.clone(), width: std.num.min(a.full(), 900.0), size: 14.0, lead: 21.0, ink: .Muted })) } }
+            if a.listed(search) is .Some(repos) {
+                // By name, as typing moves them.
+                for r in repos { if !r.about.is_empty() { out.push(("repo/${r.id.slug()}", Print { words: r.about.clone(), width: a.about_w(search), size: 14.0, lead: 21.0, ink: .Muted })) } }
             }
         }
         .Code { repo, path, .. } => if path.is_empty() && a.store.repo(repo) is .Some(info) && !info.about.is_empty() {

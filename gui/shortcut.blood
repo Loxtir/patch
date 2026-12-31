@@ -1,0 +1,119 @@
+/// The keys that go home from anywhere, which a person can choose.
+namespace patch_gui
+
+/// Keys that do something in the whole window, or none. A letter is lowercase, as `ui` names it.
+@derive(Copy, Eq, Show)
+pub enum Shortcut { Off, Keys { key: ui.KeyIn, mods: ui.Mods } }
+
+/// Command, Shift and H on macOS, and Ctrl, Shift and H elsewhere: `ui` calls both keys `cmd`.
+pub fn Shortcut.default() -> Shortcut { .Keys { key: .Char { ch: 'h' }, mods: ui.Mods { cmd: true, shift: true } } }
+
+/// What was pressed, as it is kept: with Alt, Linux applies Shift to the letter.
+pub fn Shortcut.of(key: ui.KeyIn, mods: ui.Mods) -> Shortcut {
+    if key is .Char { ch } && ch >= 'A' && ch <= 'Z' { return .Keys { key: .Char { ch: ch + 32 }, mods } }
+    .Keys { key, mods }
+}
+
+/// Reads a shortcut as it was kept. Whatever else was kept, also keys that can't be chosen, is the default.
+pub fn Shortcut.parse(s: str, macos: bool) -> Shortcut {
+    let words = std.text.ascii_lower_str(s.trim())
+    if words == "none" { return .Off }
+    let parts = words.split("+")
+    let mods = ui.Mods {}
+    for i in 0..parts.len() - 1 {
+        match parts[i].trim() {
+            "cmd" => mods.cmd = true
+            // Elsewhere than on macOS that is the key which `ui` calls `cmd`.
+            "ctrl" => if macos { mods.ctrl = true } else { mods.cmd = true }
+            "alt" | "opt" => mods.opt = true
+            "shift" => mods.shift = true
+            _ => return Shortcut.default()
+        }
+    }
+    let .Some(key) = key_of(parts[parts.len() - 1].trim()) else { return Shortcut.default() }
+    let out = Shortcut.Keys { key, mods }
+    if out.problem(macos).is_empty() { out } else { Shortcut.default() }
+}
+
+/// The key of a name: one character, or `f1` to `f12`.
+priv fn key_of(name: str) -> Option<ui.KeyIn> {
+    if name.len() == 1 { return .Some(.Char { ch: name.byte(0).to_u32() }) }
+    if !name.starts_with("f") { return .None }
+    let n = std.num.parse_u64(name[1..name.len()].clone()) ?? 0
+    if n >= 1 && n <= 12 { .Some(.F { n: n.to_u8() }) } else { .None }
+}
+
+/// A key's name, or nothing for one that no shortcut can have.
+priv fn key_name(key: ui.KeyIn) -> str {
+    match key {
+        .Char { ch } => if ch > ' ' && ch < 127 && ch != '+' { std.text.from_scalar(ch) } else { "" }
+        .F { n } => "f$n"
+        _ => ""
+    }
+}
+
+/// The names of what is held and of the key, one after the other.
+priv fn Shortcut.names(s: Shortcut, cmd: str, ctrl: str, opt: str, shift: str) -> Vec<str> {
+    let .Keys { key, mods } = s else { return [] }
+    let out: Vec<str> = []
+    if mods.cmd { out.push(cmd.clone()) }
+    if mods.ctrl { out.push(ctrl.clone()) }
+    if mods.opt { out.push(opt.clone()) }
+    if mods.shift { out.push(shift.clone()) }
+    out.push(key_name(key))
+    out
+}
+
+/// As it is kept: `cmd+shift+h`, `ctrl+alt+g`, or `none`.
+pub fn Shortcut.text(s: Shortcut, macos: bool) -> str {
+    if s == .Off { return "none" }
+    let names = if macos { s.names("cmd", "ctrl", "opt", "shift") } else { s.names("ctrl", "super", "alt", "shift") }
+    std.text.join(names, "+")
+}
+
+/// As a person reads it: `⌘⇧H` on macOS and `Ctrl+Shift+H` elsewhere.
+pub fn Shortcut.label(s: Shortcut, macos: bool) -> str {
+    if s == .Off { return "Off" }
+    let names = if macos { s.names("⌘", "⌃", "⌥", "⇧") } else { s.names("Ctrl", "Super", "Alt", "Shift") }
+    let last = names.len() - 1
+    names[last] = std.text.ascii_upper_str(names[last])
+    std.text.join(names, if macos { "" } else { "+" })
+}
+
+/// Why it can't be chosen, or nothing if it can.
+pub fn Shortcut.problem(s: Shortcut, macos: bool) -> str {
+    let .Keys { key, mods } = s else { return "" }
+    if !mods.cmd && !mods.opt && !(macos && mods.ctrl) { return if macos { "Hold ⌘, ⌃ or ⌥ as well" } else { "Hold Ctrl or Alt as well" } }
+    if key_name(key).is_empty() { return "Use a letter, a number or F1 to F12" }
+    if s.is_taken(macos) { "${s.label(macos)} is taken" } else { "" }
+}
+
+/// Whether the system, the window or whatever is written in has these keys already. ⌘K is for later.
+priv fn Shortcut.is_taken(s: Shortcut, macos: bool) -> bool {
+    let .Keys { key, mods } = s else { return false }
+    // The Windows key is the system's.
+    if !macos && mods.ctrl { return true }
+    if ui.edit_key_on(key, mods, macos) != .Pass { return true }
+    for k in zoom_keys(macos) { if k.0 == key && k.1 == mods { return true } }
+    let .Char { ch } = key else { return false }
+    // Linux quits also with Shift or Alt.
+    if mods.cmd && ch == 'q' { return true }
+    // macOS hides, minimizes, closes and fills the screen with these.
+    if macos && mods.cmd && !mods.shift && (ch == 'h' || ch == 'm' || ch == 'w' || ch == ',' || ch == 'f' && mods.ctrl) { return true }
+    mods == ui.Mods { cmd: true } && (ch == 'k' || ch == 'r' || ch == '[' || ch == ']')
+}
+
+/// Listens for a shortcut, whatever has the keyboard.
+pub fn on_shortcut(mut v: ui.View<Do>, s: Shortcut, move act: Do) {
+    let .Keys { key, mods } = s else { return }
+    // As in `Shortcut.of`.
+    if key is .Char { ch } && mods.shift && ch >= 'a' && ch <= 'z' { v.key(.Char { ch: ch - 32 }, mods, act.clone()) }
+    v.key(key, mods, move act)
+}
+
+/// What a key does while the next shortcut is waited for. Tab goes on to the next control, which ends that.
+pub fn record_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Do> {
+    if key is .Escape && mods == (ui.Mods {}) { return .Some(.RecordHome { on: false }) }
+    if key is .Tab { return .None }
+    .Some(.PressHome { key, mods })
+}

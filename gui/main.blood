@@ -71,6 +71,14 @@ priv fn kept_scale() -> Scale needs { std.sys.Env, std.sys.Fs } {
     Scale.parse(words ?? "")
 }
 
+/// Where the keys that go home are remembered.
+priv fn home_file() -> str needs { std.sys.Env } { std.path.join(std.path.join(std.sys.config_dir() ?? std.sys.temp_dir(), "patch"), "home_shortcut") }
+
+priv fn kept_home() -> Shortcut needs { std.sys.Env, std.sys.Fs } {
+    let words: Option<str> = try std.sys.Fs.read_text(home_file())
+    Shortcut.parse(words ?? "", std.os.macos())
+}
+
 /// Where the account that was chosen in Patch is remembered: its name, and nothing to sign in with.
 priv fn account_file() -> str needs { std.sys.Env } { std.path.join(std.path.join(std.sys.config_dir() ?? std.sys.temp_dir(), "patch"), "account") }
 
@@ -286,6 +294,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     a.wear(flags.theme)
     a.prefetch_mode = prefetch
     a.scale = flags.scale
+    a.home_keys = kept_home()
     a.w = flags.w
     a.h = flags.h
     a.split = flags.split
@@ -350,6 +359,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 else { provide { Pictures.Loaded(s.pictures, wishes, ruler.scripts), Targets.Noted(s.page, s.visit, links) } { draw(s, mut v) } }
             },
             { mut s, move act, mut c => s.now = now(); s.now_ms = now_ms(); s.step(move act, mut c) })
+        // What starts with the keyboard doesn't wait for something to happen.
+        if !named && going { let _ = r.send(mut a, ui.app.MAIN, .Tick) { mut s, move act, mut c => s.step(move act, mut c) } }
         point(mut r, mut a)
         a.now = now()
         a.now_ms = now_ms()
@@ -455,6 +466,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 .KeepPrefetch { mode } => keep(prefetch_file(), mode.name())
                 // Not when the window couldn't, or was asked for yet another.
                 .KeepScale { scale } => if scale == a.scale { keep(scale_file(), "${scale.pct}") }
+                .KeepHome { shortcut } => keep(home_file(), shortcut.text(std.os.macos()))
                 .CheckUpdate => { let _ = ask_update.try_send(()) }
                 // A second click may be waiting too, and one new copy is enough.
                 .Restart => if going {

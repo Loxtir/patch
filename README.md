@@ -49,6 +49,14 @@ menu has the buttons under Zoom, Patch remembers the choice, and `--zoom 125` pi
 | Zoom out | `⌘ -` or `⌃ -` | `Ctrl -` |
 | Back to 100% | `⌘ 0` or `⌃ 0` | `Ctrl 0` |
 
+Patch opens ready to type. On the start page every key press filters your repositories, `↓` and `↑` choose one, and `Enter`
+opens it. With none chosen, `Enter` searches GitHub, or opens what is typed as `owner/name`. The list comes from the disk
+cache at once, and is refreshed in the background.
+
+`⌘ ⇧ H` on macOS, and `Ctrl Shift H` on Windows and Linux, goes back there from any page. The account's menu has the shortcut
+under Go Home: click it and press other keys, or turn it off. Patch remembers it in `patch/home_shortcut` in the config
+folder, as `cmd+shift+h`, `alt+g` or `none`.
+
 When the GitHub CLI has more than one account, or `GH_TOKEN` or `GITHUB_TOKEN` is set, the account's menu lists them under
 Account. The choice is Patch's own: it never runs `gh auth switch` or writes to `gh`'s files, so terminals keep the account
 they use. Patch remembers the name in `patch/account` in the config folder, and reads the token from `gh` each time it starts.

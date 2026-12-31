@@ -1,0 +1,497 @@
+/// The start page: typing finds your repositories, arrow keys choose one, and a shortcut leads back.
+namespace patch_gui.home_tests
+
+const NOW: i64 = 1_800_000_000
+
+layer NoPictures: patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
+
+fn person(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+fn start() -> patch.Page { .Home { search: "" } }
+fn repo(name: str) -> patch.RepoId { patch.RepoId { owner: "mona", name: name.clone() } }
+fn front(name: str) -> patch.Page { .Code { repo: repo(name), rev: "", path: "" } }
+fn talk() -> patch.Page { .Thread { repo: repo("b"), number: 7, tab: .Talk } }
+
+fn card(name: str, about: str = "") -> patch.RepoCard {
+    patch.RepoCard { id: repo(name), about: about.clone(), language: "", language_color: 0, stars: 0, forks: 0, is_private: false, is_fork: false, is_archived: false, pushed: NOW - 60 }
+}
+
+/// What the first question brings: 60 repositories, pushed to last.
+fn first() -> Vec<patch.RepoCard> {
+    let out = [card("patch", "A client"), card("patchwork"), card("dotfiles")]
+    for i in 3..60 { out.push(card("thing$i")) }
+    out
+}
+
+/// All of them: another one is on top by now, and more come after the first 60.
+fn all() -> Vec<patch.RepoCard> {
+    let out = [card("newest")]
+    for r in first() { out.push(r.clone()) }
+    for i in 60..150 { out.push(card("thing$i")) }
+    out.push(card("zebra-patches"))
+    out.push(card("quokka"))
+    out
+}
+
+/// The whole app in a window that isn't there.
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, t: u64 }
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
+
+fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
+
+/// Nothing has happened in it yet, and nothing has loaded.
+fn closed_at(page: patch.Page) -> Desk {
+    let a = patch_gui.App.new(page, true, NOW)
+    a.w = 1280.0
+    a.h = 900.0
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(16384, 1280.0, 900.0), sh: ui.FakeShell {}, t: 1 }
+    d.w.prefer(.Instant)
+    d
+}
+
+fn open_at(page: patch.Page) -> Desk {
+    let d = closed_at(page)
+    d.show()
+    d.does(.Tick)
+    d
+}
+
+/// The start page with the first repositories, and the others on their way.
+fn at_home() -> Desk {
+    let d = open_at(start())
+    d.gets(.Me, .Me { me: person("mona") })
+    d.gets(.MyRepos, .Repos { repos: first() })
+    d
+}
+
+fn Desk.gets(mut d: Desk, q: patch.Query, move x: patch.Answer) {
+    let _ = d.a.store.take_jobs()
+    d.a.land(patch.Landed { key: q.key(), result: .Ok(move x) })
+    d.show()
+}
+
+fn Desk.show(mut d: Desk) {
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+}
+
+/// As a message from the main loop.
+fn Desk.does(mut d: Desk, move act: patch_gui.Do) {
+    ui.dispatch_with(mut d.w, mut d.a, move act, draw, step)
+    d.show()
+}
+
+fn Desk.put(mut d: Desk, ev: ui.Input, scalar: u32 = 0, mods: ui.Mods = ui.Mods {}) {
+    d.t += 1_000_000
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button: .Left, time_ns: d.t, mods, text_scalar: scalar, from_text: scalar != 0 })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(d.a, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut d.w)
+                ui.dispatch_enqueue(mut d.w, step(mut d.a, move msg, move sink))
+                pump = drv.after_on(mut d.w)
+            }
+        }
+    }
+    d.show()
+}
+
+fn Desk.key(mut d: Desk, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { d.put(.Key { key, mods }, 0, mods) }
+fn Desk.ch(mut d: Desk, ch: u8, mods: ui.Mods) { d.key(.Char { ch: ch.to_u32() }, mods) }
+fn Desk.type_in(mut d: Desk, words: str) { for i in 0..words.len() { d.put(.Commit { text: words[i..i + 1].clone() }) } }
+
+fn Desk.click(mut d: Desk, path: str) needs { std.r#test.Asserts } {
+    let at = d.w.rect_of(d.id(path))
+    assert at is .Some(_)
+    let r = at ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    d.put(.Move { x, y })
+    d.put(.Down { x, y })
+    d.put(.Up { x, y })
+}
+
+fn Desk.id(d: Desk, path: str) -> ui.Id {
+    let id = ui.key("root")
+    for n in path.split("/") { id = if n == "page" { id.child("page${d.a.visit}").child("in") } else { id.child(n) } }
+    id
+}
+
+fn Desk.has(d: Desk, path: str) -> bool { d.w.rect_of(d.id(path)) is .Some(_) }
+
+const FIELD: str = "page/home/find/q/f"
+const MENU: str = "top/me/app_menu/in"
+const KEYS: str = "top/me/app_menu/in/home/row/keys"
+
+fn Desk.is_ready(d: Desk) -> bool { d.has(FIELD) && d.w.eph.focus == d.id(FIELD) }
+fn Desk.names(d: Desk) -> Vec<str> { [r.id.name.clone() for r in d.a.repos] }
+
+fn cmd(shift: bool = false) -> ui.Mods { ui.Mods { cmd: true, shift } }
+
+test "Patch opens ready to type a repository's name" {
+    let d = open_at(start())
+    assert d.is_ready()
+    // Also before the first frame, and nothing that loads takes it away.
+    let d = closed_at(start())
+    d.does(.Window { w: 1280.0, h: 900.0, focused: true })
+    assert d.is_ready()
+    d.gets(.Me, .Me { me: person("mona") })
+    d.gets(.MyRepos, .Repos { repos: first() })
+    d.gets(.AllMyRepos, .Repos { repos: all() })
+    assert d.is_ready()
+    d.type_in("patch")
+    assert d.a.search_words == "patch" && d.is_ready()
+}
+
+test "a real window opens ready to type too" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let a = patch_gui.App.new(start(), true, NOW)
+        for i in 0..3 {
+            let _ = r.next(mut a,
+                { s, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, s.w, s.h, true, s.scale)) },
+                { _, s, mut v => draw(s, mut v) },
+                { mut s, move act, mut c => s.step(move act, mut c) })
+            if !r.is_open(ui.app.MAIN) { assert r.has_open_error(ui.app.MAIN); return }
+            if i == 0 { assert r.send(mut a, ui.app.MAIN, .Tick) { mut s, move act, mut c => s.step(move act, mut c) } }
+        }
+        let on = ui.Id.none()
+        if r.find_slot(ui.app.MAIN) is .Some(ix) && move (r.take_slot(ix)) is .Some(lw) { on = lw.session.scene.focused(); r.restore_slot(ix, move lw) }
+        assert on == a.home_id().child("find").child("q").child("f")
+    }
+}
+
+test "a page that was asked for, a search, and an open menu keep the keyboard" {
+    for page in [front("b"), talk(), patch.Page.Home { search: "blood" }] {
+        let d = open_at(page)
+        assert d.w.eph.focus.is_none() && d.a.focus == .None
+    }
+    let d = closed_at(start())
+    d.a.act(.Pop { menu: .App })
+    d.show()
+    d.does(.Tick)
+    assert !d.is_ready() && d.a.menu == .App
+}
+
+test "another account's start page is ready to type in" {
+    let d = at_home()
+    d.type_in("patch")
+    d.a.reset_for_account_switch(.None)
+    assert d.a.repos.len() == 0
+    d.show()
+    d.does(.Tick)
+    assert d.is_ready()
+}
+
+test "every key press filters, and all repositories take the place of the first" {
+    let d = at_home()
+    assert d.a.repos.len() == 60 && !d.has("page/home/title/rest")
+    d.type_in("p")
+    d.type_in("atch")
+    assert d.names() == ["patch", "patchwork"] && d.a.page == start() && d.has("page/home/title/rest")
+    let list = d.w.rect_of(d.id("page/home/list"))
+    d.gets(.AllMyRepos, .Repos { repos: all() })
+    assert d.names() == ["patch", "patchwork", "zebra-patches"] && !d.has("page/home/title/rest")
+    // The list didn't move for it.
+    assert d.w.rect_of(d.id("page/home/list")) is .Some(now) && list is .Some(was) && now.y == was.y
+    for _ in 0..5 { d.key(.Backspace) }
+    assert d.a.search_words == "" && d.names()[0] == "newest"
+    d.type_in("quok")
+    assert d.names() == ["quokka"]
+    d.key(.Enter)
+    assert d.a.page == patch.Page.Home { search: "quok" }
+}
+
+test "without a match the field stays, and says what Enter does" {
+    let d = at_home()
+    d.type_in("xyzzy")
+    assert d.a.repos.len() == 0 && d.has("page/home/nothing") && !d.has("page/home/list") && !d.has("page/home/none") && d.is_ready()
+    d.key(.Down)
+    assert d.a.repo_at == .None
+    d.key(.Enter)
+    assert d.a.page == patch.Page.Home { search: "xyzzy" }
+    // Without any repositories there is nothing to find.
+    let d = open_at(start())
+    d.gets(.MyRepos, .Repos { repos: [] })
+    assert d.has("page/home/none") && !d.has("page/home/nothing")
+}
+
+test "a list that couldn't be completed says so" {
+    let d = at_home()
+    d.type_in("patch")
+    for _ in 0..8 {
+        d.a.now_ms += 100_000
+        d.a.store.tick(d.a.now_ms)
+        let _ = d.a.store.take_jobs()
+        d.a.land(patch.Landed { key: patch.Query.AllMyRepos.key(), result: .Err(.NotFound) })
+    }
+    d.show()
+    assert d.a.store.error(.AllMyRepos) is .Some(_) && d.has("page/home/title/rest") && d.names() == ["patch", "patchwork"]
+}
+
+test "only so many are drawn at once, and typing finds the rest" {
+    let d = at_home()
+    d.gets(.AllMyRepos, .Repos { repos: all() })
+    assert d.a.repos.len() == patch_gui.HOME_ROWS && d.a.repos_found == all().len() && d.has("page/home/more")
+    d.type_in("thing149")
+    assert d.names() == ["thing149"] && !d.has("page/home/more")
+}
+
+test "the arrow keys choose a repository and Enter opens it" {
+    let d = at_home()
+    d.type_in("patch")
+    assert d.a.repo_at == .None
+    d.key(.Up)
+    assert d.a.repo_at == .None
+    d.key(.Down)
+    assert d.a.repo_at == .Some(0)
+    d.key(.Down)
+    d.key(.Down)
+    // It stops at the last one.
+    assert d.a.repo_at == .Some(1) && d.a.search_words == "patch" && d.is_ready()
+    d.key(.Up)
+    d.key(.Up)
+    assert d.a.repo_at == .None
+    d.key(.Down)
+    d.key(.Down)
+    d.key(.Enter)
+    assert d.a.page == front("patchwork") && d.a.back == [start()]
+    // Typing starts over.
+    let d = at_home()
+    d.key(.Down)
+    assert d.a.repo_at == .Some(0)
+    d.type_in("dot")
+    assert d.a.repo_at == .None
+    d.key(.Down)
+    d.key(.Enter)
+    assert d.a.page == front("dotfiles")
+}
+
+test "what was chosen stays chosen when all repositories arrive" {
+    let d = at_home()
+    d.key(.Down)
+    d.key(.Down)
+    assert d.a.repo_at == .Some(1)
+    d.gets(.AllMyRepos, .Repos { repos: all() })
+    assert d.a.repo_at == .Some(2)
+    d.key(.Enter)
+    assert d.a.page == front("patchwork")
+}
+
+test "the page follows the arrow keys" {
+    let d = at_home()
+    d.a.chores.clear()
+    d.key(.Down)
+    assert d.a.chores.len() == 1 && d.a.chores[0] is .Top { offset } && offset == 0.0
+    d.key(.Down)
+    assert d.a.chores.len() == 2 && d.a.chores[1] is .Reveal { id } && d.w.rect_of(id) is .Some(r) && r.h > 40.0
+    // What is typed next is matched on top.
+    d.a.chores.clear()
+    d.a.scrolled = 900.0
+    d.type_in("p")
+    assert d.a.chores.len() == 1 && d.a.chores[0] is .Top { .. }
+}
+
+test "Enter alone, and the button, go on to GitHub" {
+    let d = at_home()
+    d.type_in("patch")
+    d.key(.Enter)
+    assert d.a.page == patch.Page.Home { search: "patch" }
+    let d = at_home()
+    d.type_in("cli/cli")
+    d.key(.Enter)
+    assert d.a.page == patch.Page.Code { repo: patch.RepoId { owner: "cli", name: "cli" }, rev: "", path: "" }
+    let d = at_home()
+    d.type_in("patch")
+    d.key(.Down)
+    d.click("page/home/find/Search")
+    assert d.a.page == patch.Page.Home { search: "patch" }
+}
+
+test "a search on GitHub shows what GitHub found" {
+    let d = at_home()
+    d.type_in("patch")
+    d.key(.Enter)
+    assert !d.has("page/home/list")
+    d.gets(.FindRepos { text: "patch" }, .Repos { repos: [card("other"), card("patch")] })
+    assert d.has("page/home/list") && d.a.repos.len() == 0
+    assert d.w.rect_of(d.a.home_id().child("list").index(1)) is .Some(_) && d.w.rect_of(d.a.home_id().child("list").index(2)) is .None
+    // What is typed there waits for Enter, and there is nothing to choose with the arrow keys.
+    d.click(FIELD)
+    d.key(.Down)
+    d.type_in("x")
+    assert d.a.repo_at == .None && d.has("page/home/list")
+}
+
+test "the shortcut goes home from any page, ready to type" {
+    for page in [front("b"), talk(), patch.Page.Home { search: "blood" }] {
+        let d = open_at(page)
+        d.gets(.Me, .Me { me: person("mona") })
+        d.ch('k', cmd())
+        d.ch('h', cmd())
+        d.ch('h', ui.Mods { shift: true })
+        assert d.a.page == page
+        d.ch('h', cmd(true))
+        assert d.a.page == start() && d.a.back == [page.clone()] && d.a.search_words == "" && d.is_ready()
+    }
+}
+
+test "at home already, the shortcut cleans up and closes menus" {
+    let d = at_home()
+    d.type_in("patch")
+    d.key(.Down)
+    d.does(.Pop { menu: .App })
+    d.ch('h', cmd(true))
+    assert d.a.menu == .None && d.a.search_words == "" && d.a.repo_at == .None && d.a.repos.len() == 60 && d.a.back.len() == 0 && d.is_ready()
+}
+
+test "another shortcut takes the place of the first, also with Shift applied to its letter" {
+    let d = open_at(front("b"))
+    let opt = ui.Mods { opt: true, shift: true }
+    d.a.home_keys = patch_gui.Shortcut.of(.Char { ch: 'G' }, opt)
+    d.show()
+    d.ch('h', cmd(true))
+    assert d.a.page == front("b")
+    // As Linux says it, and as macOS does.
+    for ch in std.bytes.of_str("Gg") {
+        d.ch(ch, opt)
+        assert d.a.page == start()
+        d.does(.Back)
+        assert d.a.page == front("b")
+    }
+    d.a.home_keys = .Off
+    d.show()
+    d.ch('G', opt)
+    d.ch('h', cmd(true))
+    assert d.a.page == front("b")
+}
+
+fn keys(ch: u8, mods: ui.Mods) -> patch_gui.Shortcut { .Keys { key: .Char { ch: ch.to_u32() }, mods } }
+
+test "a shortcut is read as it is kept, and the default stands for anything else" {
+    let default = patch_gui.Shortcut.default()
+    assert default == keys('h', cmd(true))
+    for macos in [true, false] {
+        let f5 = patch_gui.Shortcut.Keys { key: .F { n: 5 }, mods: ui.Mods { opt: true } }
+        for s in [default, .Off, keys('h', ui.Mods { opt: true }), keys('g', ui.Mods { cmd: true, opt: true, shift: true }), keys('/', cmd()), f5] {
+            assert patch_gui.Shortcut.parse(s.text(macos), macos) == s && patch_gui.Shortcut.parse(" ${std.text.ascii_upper_str(s.text(macos))}\n", macos) == s
+        }
+        assert patch_gui.Shortcut.parse("cmd+shift+h", macos) == default && patch_gui.Shortcut.parse("none", macos) == .Off
+        for name in ["opt+h", "alt+h"] { assert patch_gui.Shortcut.parse(name, macos) == keys('h', ui.Mods { opt: true }) }
+        for s in ["", " \n", "h", "shift+h", "cmd", "cmd+", "+", "cmd++", "hyper+h", "cmd+shift+hh", "cmd+k", "cmd+c", "cmd+f13", "opt+f0", "opt+é", "false"] { assert patch_gui.Shortcut.parse(s, macos) == default }
+    }
+    assert default.text(true) == "cmd+shift+h" && default.text(false) == "ctrl+shift+h" && patch_gui.Shortcut.Off.text(true) == "none"
+    // Ctrl is a key of its own on macOS, and the one `ui` calls `cmd` elsewhere.
+    assert patch_gui.Shortcut.parse("ctrl+shift+g", false) == keys('g', cmd(true)) && patch_gui.Shortcut.parse("ctrl+shift+g", true) == keys('g', ui.Mods { ctrl: true, shift: true })
+    assert default.label(true) == "⌘⇧H" && default.label(false) == "Ctrl+Shift+H" && patch_gui.Shortcut.Off.label(false) == "Off"
+}
+
+test "keys that are for something else can't be chosen" {
+    for macos in [true, false] {
+        for ch in std.bytes.of_str("acvxzqrk[]=-0") { assert keys(ch, cmd()).problem(macos).ends_with("is taken") }
+        assert keys('z', cmd(true)).problem(macos).ends_with("is taken")
+        for m in [ui.Mods {}, ui.Mods { shift: true }] { assert keys('g', m).problem(macos).starts_with("Hold") }
+        assert patch_gui.Shortcut.of(.Enter, cmd()).problem(macos).starts_with("Use") && patch_gui.Shortcut.of(.Left, ui.Mods { opt: true }).problem(macos).starts_with("Use")
+        for s in [keys('g', cmd()), keys('k', cmd(true)), keys('g', ui.Mods { opt: true }), patch_gui.Shortcut.default()] { assert s.problem(macos).is_empty() }
+    }
+    // Hiding and minimizing the window is macOS's, and the Windows key is the system's elsewhere.
+    for ch in std.bytes.of_str("hmw") { assert !keys(ch, cmd()).problem(true).is_empty() && keys(ch, cmd()).problem(false).is_empty() }
+    assert keys('g', ui.Mods { ctrl: true }).problem(true).is_empty() && !keys('g', ui.Mods { ctrl: true }).problem(false).is_empty()
+}
+
+/// The account's menu, waiting for keys.
+fn recording() -> Desk needs { std.r#test.Asserts } {
+    let d = open_at(front("b"))
+    d.gets(.Me, .Me { me: person("mona") })
+    d.click("top/me/open")
+    d.click(KEYS)
+    assert d.a.recording && d.a.menu == .App && d.w.eph.focus == d.id(KEYS) && patch_gui.home_keys_id() == d.id(KEYS)
+    d.a.chores.clear()
+    d
+}
+
+test "another shortcut is chosen by pressing it, and remembered" {
+    let d = recording()
+    d.ch('g', cmd(true))
+    assert !d.a.recording && d.a.home_keys == keys('g', cmd(true)) && d.a.menu == .App && d.a.page == front("b")
+    assert d.a.chores.len() == 1 && d.a.chores[0] is .KeepHome { shortcut } && shortcut == keys('g', cmd(true))
+    // Now it is the one that goes home.
+    d.ch('h', cmd(true))
+    assert d.a.page == front("b")
+    d.ch('g', cmd(true))
+    assert d.a.page == start() && d.is_ready()
+    // Linux says Alt and a letter as text.
+    let d = recording()
+    let mods = ui.Mods { opt: true, shift: true }
+    d.put(.Key { key: .Char { ch: 'J' }, mods }, 'J', mods)
+    assert !d.a.recording && d.a.home_keys == keys('j', mods)
+}
+
+test "the shortcut there is can be pressed again without going home" {
+    let d = recording()
+    d.ch('h', cmd(true))
+    assert !d.a.recording && d.a.page == front("b") && d.a.home_keys == patch_gui.Shortcut.default() && d.a.chores.len() == 0
+}
+
+test "Escape, a click beside it and closing the menu end the waiting" {
+    let d = recording()
+    d.key(.Escape)
+    assert !d.a.recording && d.a.menu == .App && d.a.home_keys == patch_gui.Shortcut.default() && d.a.chores.len() == 0
+    d.key(.Escape)
+    assert d.a.menu == .None
+    let d = recording()
+    d.click(KEYS)
+    assert !d.a.recording && d.a.menu == .App
+    let d = recording()
+    d.click("$MENU/zoom/Zoom in")
+    assert !d.a.recording && d.a.menu == .App
+    let d = recording()
+    d.put(.Move { x: 400.0, y: 880.0 })
+    d.put(.Down { x: 400.0, y: 880.0 })
+    d.put(.Up { x: 400.0, y: 880.0 })
+    assert !d.a.recording && d.a.menu == .None && d.a.home_keys == patch_gui.Shortcut.default()
+}
+
+test "keys that won't do say why, and the waiting goes on" {
+    let d = recording()
+    let bad: Vec<(u8, ui.Mods)> = [('g', ui.Mods {}), ('c', cmd()), ('k', cmd()), ('r', cmd())]
+    for x in bad {
+        d.ch(x.0, x.1)
+        assert d.a.recording && !d.a.record_error.is_empty() && d.has("$MENU/home/why") && d.a.home_keys == patch_gui.Shortcut.default() && d.a.chores.len() == 0
+    }
+    d.key(.Enter)
+    assert d.a.recording && !d.a.record_error.is_empty()
+    d.ch('g', cmd(true))
+    assert !d.a.recording && d.a.record_error.is_empty() && !d.has("$MENU/home/why")
+}
+
+test "the shortcut can be reset and turned off" {
+    let d = recording()
+    d.ch('g', cmd(true))
+    d.a.chores.clear()
+    d.click("$MENU/home/row/Reset")
+    assert d.a.home_keys == patch_gui.Shortcut.default() && d.a.chores.len() == 1 && d.a.chores[0] is .KeepHome { .. } && !d.has("$MENU/home/row/Reset")
+    d.click("$MENU/home/row/Turn off")
+    assert d.a.home_keys == .Off && d.a.menu == .App
+    d.key(.Escape)
+    d.ch('h', cmd(true))
+    assert d.a.page == front("b")
+    d.click("top/me/open")
+    d.click("$MENU/home/row/Reset")
+    assert d.a.home_keys == patch_gui.Shortcut.default()
+}
+
+test "the row fits the menu with the longest shortcut" {
+    let d = recording()
+    d.a.act(.SetHome { shortcut: keys('w', ui.Mods { cmd: true, opt: true, shift: true }) })
+    d.show()
+    let (row, reset, button) = (d.w.rect_of(d.id("$MENU/home/row")), d.w.rect_of(d.id("$MENU/home/row/Reset")), d.w.rect_of(d.id(KEYS)))
+    assert row is .Some(r) && reset is .Some(x) && button is .Some(b) && x.x >= r.x + 50.0 && x.x + x.w <= b.x && b.x + b.w <= r.x + r.w + 0.5
+}

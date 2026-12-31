@@ -101,6 +101,18 @@ pub enum Do {
     MarkAllNotificationsRead
     /// Take away what went wrong with a notification.
     CloseInboxError
+    /// Open the start page, ready to type a repository's name.
+    GoHome
+    /// Go up or down your repositories on the start page.
+    MoveRepo { down: bool }
+    /// Open the one that was gone to, or else search for what is typed.
+    TakeRepo
+    /// Wait for the keys that are to go home from now on, or stop that.
+    RecordHome { on: bool }
+    /// These were pressed meanwhile.
+    PressHome { key: ui.KeyIn, mods: ui.Mods }
+    /// Choose the keys that go home, and remember them.
+    SetHome { shortcut: Shortcut }
 }
 
 @derive(Copy, Eq)
@@ -110,7 +122,7 @@ pub enum Menu { None, Refs, Clone, State, App, Theme, Assignees, Labels, CloseRe
 pub enum Field { GoTo, Ref, File, Search, Title, Pick }
 
 /// Something only the main loop can do.
-pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
+pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, KeepHome { shortcut: Shortcut }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
 
 /// Where each line of a long text starts, in rows, when lines wrap at `cols` columns. One more
 /// entry than there are lines: the last is the total.
@@ -233,10 +245,20 @@ pub struct App {
     pub pad_room: Option<(f32, f32)>
     /// The text that is selected, outside the pads and fields.
     pub selection: Selection
+    /// Your repositories as the start page lists them: those that match what is typed, up to `HOME_ROWS`.
+    pub repos: Vec<patch.RepoCard>
+    /// How many match.
+    pub repos_found: u64
+    /// Which of them the arrow keys went to.
+    pub repo_at: Option<u64>
+    /// The keys that go home, whether others are waited for, and why the last ones won't do.
+    pub home_keys: Shortcut
+    pub recording: bool
+    pub record_error: str
 }
 
 @derive(Copy, Eq)
-pub enum Focus { None, Title, Pad { target: PadTarget } }
+pub enum Focus { None, Title, Pad { target: PadTarget }, HomeSearch, HomeKeys }
 
 /// Long texts are drawn this far beyond the window, and again after this much scrolling.
 pub const STRIDE: f32 = 600.0
@@ -262,10 +284,13 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
         compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, inbox: Inbox {}, pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {},
+        repos: [], repos_found: 0, repo_at: .None, home_keys: Shortcut.default(), recording: false, record_error: "",
     }
     if disk_entries.len() > 0 { a.store.seed_disk(disk_entries, now_ms, wall_now_ms) }
     a.start_draft()
     a.start_thread()
+    // Whoever opens Patch without saying where to can type at once.
+    if a.is_home() { a.focus = .HomeSearch }
     a.ask()
     a
 }
@@ -303,7 +328,8 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.long_top = 0.0
     if a.page is .NewIssue { repo } { let repo = repo.clone(); a.new_draft(repo) }
     a.start_thread()
-    a.focus = .None
+    // The search field on the start page is a new one, too.
+    a.focus = if a.is_home() && a.go_words.is_empty() { .HomeSearch } else { .None }
     a.ask()
 }
 
@@ -371,6 +397,8 @@ pub fn App.is_floating(a: App) -> bool { a.menu_visible() || a.is_finding() || a
 /// Asks for whatever the page still needs.
 pub fn App.ask(mut a: App) {
     a.store.sync(a.page_wants(), a.visit_epoch, a.now_ms)
+    // Every answer comes by here, and so does every page.
+    a.list_repos()
 }
 
 /// What to ask GitHub for as a branch's name is typed: nothing while the first 100 are all there are.
@@ -399,7 +427,7 @@ pub fn App.go(mut a: App, move page: patch.Page) {
 
 /// Opens a menu, or none. The account's menu has shown why a switch failed once it closes.
 pub fn App.set_menu(mut a: App, menu: Menu) {
-    if a.menu == .App && menu != .App { a.auth_error = "" }
+    if a.menu == .App && menu != .App { a.auth_error = ""; a.record(false) }
     a.menu = menu
     // A text behind it that is no longer drawn can't let go of the selection itself.
     if menu != .None { a.unselect() }
@@ -441,6 +469,9 @@ pub fn App.step(mut a: App, move act: Do, mut c: ui.Cmds<Do>) {
             a.write(target, .Focus { on: true })
             c.focus(a.pad_id(target))
         }
+        // Not from a menu that is open.
+        .HomeSearch => if a.is_home() && !a.is_signed_out() && !a.menu_visible() { a.unselect(); c.focus(a.home_id().child("find").child("q").child("f")) }
+        .HomeKeys => if a.recording { c.focus(home_keys_id()) }
     }
     a.drop_hidden_focus()
 }
@@ -485,7 +516,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.draft.find = ""
             a.ask()
         }
-        .Shut => { if a.dismiss_mention() { return }; if a.selection.is_on() && !a.is_floating() { a.unselect(); return }; a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.ask() }
+        .Shut => { if a.dismiss_mention() { return }; if a.selection.is_on() && !a.is_floating() { a.unselect(); return }; a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.repo_at = .None; a.ask() }
         .Dismiss => {
             if a.dismiss_mention() { return }
             // What is typed under "Go to file" is all that keeps its results open.
@@ -511,7 +542,7 @@ pub fn App.act(mut a: App, move act: Do) {
                 a.file_words = text
                 a.ask()
             }
-            .Search => a.search_words = text
+            .Search => { a.search_words = text; a.typed_repo() }
             .Title => if !a.draft.sending { a.draft.title = text }
             .Pick => a.draft.find = text
         } }
@@ -590,7 +621,27 @@ pub fn App.act(mut a: App, move act: Do) {
         .Notice { act, id } => a.act_on_notification(act, id)
         .MarkAllNotificationsRead => a.mark_all_notifications_read()
         .CloseInboxError => a.inbox.forget_error()
+        .GoHome => a.go_home()
+        .MoveRepo { down } => a.move_repo(down)
+        .TakeRepo => if a.repo_at is .Some(i) && i < a.repos.len() { a.go(.Code { repo: a.repos[i].id.clone(), rev: "", path: "" }) } else { a.submit(.Search) }
+        .RecordHome { on } => a.record(on)
+        .PressHome { key, mods } => if a.recording {
+            let s = Shortcut.of(key, mods)
+            a.record_error = s.problem(std.os.macos())
+            if a.record_error.is_empty() { a.act(.SetHome { shortcut: s }) }
+        }
+        .SetHome { shortcut } => {
+            a.record(false)
+            if shortcut != a.home_keys { a.home_keys = shortcut; a.chores.push(.KeepHome { shortcut }) }
+        }
     }
+}
+
+/// Starts or stops waiting for the keys that go home.
+priv fn App.record(mut a: App, on: bool) {
+    a.recording = on
+    a.record_error = ""
+    if on { a.focus = .HomeKeys }
 }
 
 /// The menu stays open, to zoom further. Text is measured again, as it isn't exactly as wide.
