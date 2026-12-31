@@ -30,7 +30,7 @@ let C, off, D, ctx, jobs = [], squares = [], mine = new Map, stamps = {}, fresh 
 
 // Everything sewn, again, on the cloth as it is laid out. The squares go first, all together: that is much faster to draw
 function stitch() {
-  fresh.clear(); ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
+  fresh.clear(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height); ctx.setTransform(D, 0, 0, D, 0, 0)
   const own = [...mine.values()]; if (look.fill) for (const q of [...squares, ...own]) square(...q)
   jobs.forEach(j => j()); for (const q of own) cross(...q)
 }

@@ -21,7 +21,8 @@ if (panel) {
   // A press here must not reach the cloth, which sews where it is dragged on
   panel.addEventListener("pointerdown", e => e.stopPropagation())
 
-  const asked = Math.round(parseFloat(new URLSearchParams(location.search).get("density")))
+  const raw = new URLSearchParams(location.search).get("density")?.trim() ?? ""
+  const asked = /^\d+(?:\.\d+)?$/.test(raw) ? Math.round(Number(raw)) : NaN
   set(Number.isNaN(asked) ? 50 : Math.min(100, Math.max(0, asked)))
   open(!matchMedia("(max-width:760px)").matches)
 }
