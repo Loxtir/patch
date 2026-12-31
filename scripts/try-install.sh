@@ -165,6 +165,10 @@ check_linux_desktop() { # bin_dir data_dir
   expected_exec="${expected_exec//\$/\\\\\$}"
   expected_exec="${expected_exec//\`/\\\\\`}"
   expected_exec="${expected_exec//%/%%}/patch-gui"
+  local expected_exec_line="\"$expected_exec\""
+  case "$check_bin/patch-gui" in
+    *%*|*=*) expected_exec_line="/usr/bin/env \"$expected_exec\"" ;;
+  esac
   local expected_icon="${icon//\\/\\\\}"
 
   [ -r "$icon" ] && [ -s "$icon" ] || { echo "::error::installed icon missing or unreadable at $icon"; return 1; }
@@ -174,10 +178,19 @@ check_linux_desktop() { # bin_dir data_dir
     return 1
   fi
   grep -qxF "Icon=$expected_icon" "$desktop" || { echo "::error::$desktop missing expected Icon=$expected_icon"; cat "$desktop"; return 1; }
-  grep -qxF "Exec=\"$expected_exec\"" "$desktop" || { echo "::error::$desktop missing expected Exec=\"$expected_exec\""; cat "$desktop"; return 1; }
+  grep -qxF "Exec=$expected_exec_line" "$desktop" || { echo "::error::$desktop missing expected Exec=$expected_exec_line"; cat "$desktop"; return 1; }
   grep -qxF 'StartupWMClass=patch-gui' "$desktop" || { echo "::error::$desktop missing StartupWMClass=patch-gui"; cat "$desktop"; return 1; }
   if command -v desktop-file-validate > /dev/null 2>&1; then
     desktop-file-validate "$desktop" || { echo "::error::$desktop failed desktop-file-validate"; cat "$desktop"; return 1; }
+  fi
+  if command -v python3 > /dev/null 2>&1 && python3 -c "import gi; gi.require_version('Gio', '2.0')" > /dev/null 2>&1; then
+    python3 - "$desktop" "$check_bin/patch-gui" <<'PY' || { echo "::error::$desktop failed GLib DesktopAppInfo check"; cat "$desktop"; return 1; }
+import sys, gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio
+info = Gio.DesktopAppInfo.new_from_filename(sys.argv[1])
+assert info is not None, "DesktopAppInfo.new_from_filename returned None"
+PY
   fi
 }
 

@@ -63,17 +63,17 @@ desktop_exec_esc() {
 
 refresh_desktop() {
   if [ -d "$data/icons/hicolor" ]; then
-    touch "$data/icons/hicolor" 2>/dev/null || true
+    touch "$data/icons/hicolor" >/dev/null 2>&1 || true
     if [ -f "$data/icons/hicolor/icon-theme.cache" ]; then
       if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-        gtk-update-icon-cache -f -t -q "$data/icons/hicolor" 2>/dev/null || true
+        gtk-update-icon-cache -f -t -q "$data/icons/hicolor" >/dev/null 2>&1 || true
       elif command -v gtk4-update-icon-cache >/dev/null 2>&1; then
-        gtk4-update-icon-cache -f -t -q "$data/icons/hicolor" 2>/dev/null || true
+        gtk4-update-icon-cache -f -t -q "$data/icons/hicolor" >/dev/null 2>&1 || true
       fi
     fi
   fi
   if [ -d "$data/applications" ] && command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database -q "$data/applications" 2>/dev/null || true
+    update-desktop-database -q "$data/applications" >/dev/null 2>&1 || true
   fi
   if command -v kbuildsycoca6 >/dev/null 2>&1; then
     kbuildsycoca6 >/dev/null 2>&1 || true
@@ -113,7 +113,10 @@ main() {
   esac
 
   bin="$HOME/.local/bin"
-  data="${XDG_DATA_HOME:-$HOME/.local/share}"
+  case "${XDG_DATA_HOME:-}" in
+    /*) data="$XDG_DATA_HOME" ;;
+    *) data="$HOME/.local/share" ;;
+  esac
   case "$(uname -s)/$(uname -m)" in
     Darwin/arm64) kind=macos-arm64 ;;
     # A shell under Rosetta says x86_64 on Apple silicon too.
@@ -146,7 +149,9 @@ main() {
   esac
 
   tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' EXIT
+  icon_tmp=""
+  desktop_tmp=""
+  trap 'rm -rf "$tmp" ${icon_tmp:+"$icon_tmp"} ${desktop_tmp:+"$desktop_tmp"}' EXIT INT TERM
   file="patch-$kind.tar.gz"
   curl -fsSL "$site/release/desktop/$channel.json" -o "$tmp/manifest.json" || fail "can't reach $site."
   parsed="$(LC_ALL=C awk -v target="$kind" '
@@ -303,29 +308,35 @@ EOF
       apps_dir="$data/applications"
       icon_dir="$data/icons/hicolor/scalable/apps"
       icon_file="$icon_dir/patch-gui.svg"
+      desktop_file="$apps_dir/patch-gui.desktop"
       mkdir -p "$apps_dir" "$icon_dir"
-      icon_tmp="$icon_dir/.patch-gui.svg.$$.new"
-      if ! cp "$tmp/new/patch.svg" "$icon_tmp" || ! chmod 644 "$icon_tmp" || ! mv -f "$icon_tmp" "$icon_file"; then
-        rm -f "$icon_tmp"
-        exit 1
-      fi
+      [ ! -d "$icon_file" ] || fail "$icon_file is a directory."
+      [ ! -d "$desktop_file" ] || fail "$desktop_file is a directory."
+      icon_tmp="$(mktemp "$icon_dir/.patch-gui.svg.XXXXXX")"
+      cp "$tmp/new/patch.svg" "$icon_tmp"
+      chmod 644 "$icon_tmp"
+      mv -f "$icon_tmp" "$icon_file"
+      icon_tmp=""
       exec_bin="$(desktop_exec_esc "$bin/patch-gui")"
+      case "$bin/patch-gui" in
+        *%*|*=*) exec_line="/usr/bin/env \"$exec_bin\"" ;;
+        *) exec_line="\"$exec_bin\"" ;;
+      esac
       icon_path="$(desktop_icon_esc "$icon_file")"
-      desktop_tmp="$apps_dir/.patch-gui.desktop.$$.new"
-      cat > "$desktop_tmp" <<DESKTOP || { rm -f "$desktop_tmp"; exit 1; }
+      desktop_tmp="$(mktemp "$apps_dir/.patch-gui.desktop.XXXXXX")"
+      cat > "$desktop_tmp" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Patch
 Comment=A GitHub client
-Exec="$exec_bin"
+Exec=$exec_line
 Icon=$icon_path
 StartupWMClass=patch-gui
 Categories=Development;
 DESKTOP
-      if ! chmod 644 "$desktop_tmp" || ! mv -f "$desktop_tmp" "$apps_dir/patch-gui.desktop"; then
-        rm -f "$desktop_tmp"
-        exit 1
-      fi
+      chmod 644 "$desktop_tmp"
+      mv -f "$desktop_tmp" "$desktop_file"
+      desktop_tmp=""
       refresh_desktop
       ;;
   esac
