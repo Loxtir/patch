@@ -1,0 +1,182 @@
+/// Buttons keep their words on one line, and what a menu hangs from stays as wide as its button.
+namespace patch_gui.button_tests
+
+const TOOLS: str = "page/front/cols/main/tools"
+
+/// How wide each letter is where nothing measures: what is drawn then agrees with what was measured.
+const MEASURED: f32 = 7.8
+
+fn is_close(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.05 }
+
+fn right(r: ui.Rect) -> f32 { r.x + r.w }
+
+struct Sample { sign: Option<patch_gui.Icon>, label: str, tail: Option<patch_gui.Icon>, kind: patch_gui.ButtonKind }
+
+fn samples() -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    for kind in [patch_gui.ButtonKind.Plain, .Primary, .Ghost, .Small, .SmallPrimary] {
+        for label in ["", "Code", "New pull request"] {
+            out.push(Sample { sign: .Some(.Code), label: label.clone(), tail: .None, kind })
+            if label.is_empty() { continue }
+            out.push(Sample { sign: .None, label: label.clone(), tail: .None, kind })
+            out.push(Sample { sign: .None, label: label.clone(), tail: .Some(.TriangleDown), kind })
+            out.push(Sample { sign: .Some(.Code), label: label.clone(), tail: .Some(.TriangleDown), kind })
+        }
+    }
+    out
+}
+
+/// Every sample in a row with all the room it wants, over a box as wide as `button_w` says.
+fn draw_samples(all: Vec<Sample>, mut v: ui.View<patch_gui.Do>) {
+    provide { patch_gui.menu_tests.NoPictures, patch_gui.NoTargets } {
+        let l = patch_gui.App.new(.Home { search: "" }, true, 0).look()
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in 0..all.len() {
+                let s = all[i]
+                v.row("at$i", ui.Box {}) { mut v => patch_gui.button_face(mut v, l, "b", s.sign, s.label, s.tail, s.kind, true) }
+                let w = patch_gui.button_w(mut v, s.sign, s.label, s.tail, s.kind)
+                v.spacer("w$i", .Fixed(w), .Fixed(1.0))
+            }
+        }
+    }
+}
+
+test "a button is as wide as it was measured to be" {
+    let all = samples()
+    let scene = ui.Scene.new<patch_gui.Do>(1000.0, 4000.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(all, mut sh, ui.OutlineText { advance: MEASURED }, draw_samples)
+    let root = ui.key("root")
+    for i in 0..all.len() {
+        let b = scene.rect_of(root.child("at$i").child("b"))
+        let w = scene.rect_of(root.child("w$i"))
+        assert b is .Some(_) && w is .Some(_)
+        assert is_close((b ?? ui.Rect { x: 0.0, y: 0.0, w: -1.0, h: 0.0 }).w, (w ?? ui.Rect { x: 0.0, y: 0.0, w: -2.0, h: 0.0 }).w)
+    }
+}
+
+/// Draws the app again with letters `advance` wide.
+fn show(mut d: patch_gui.menu_tests.Desk, advance: f32) {
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText { advance }, patch_gui.menu_tests.draw)
+}
+
+fn opened(w: f32, branch: str) -> patch_gui.menu_tests.Desk {
+    let d = patch_gui.menu_tests.open_at(patch_gui.menu_tests.front(), w, 900.0)
+    if !branch.is_empty() {
+        d.a.act(.Go { page: .Code { repo: patch_gui.menu_tests.repo(), rev: branch.clone(), path: "" } })
+        d.load()
+    }
+    show(mut d, MEASURED)
+    d
+}
+
+/// What stands in the toolbar, from left to right.
+fn row(d: patch_gui.menu_tests.Desk) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    for name in ["ref", "ref/Switch branches or tags", "Branches", "Tags", "find", "clone", "clone/Code"] {
+        if d.find("$TOOLS/$name") is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+/// Narrow windows, which only zoomed ones are, the least one, and one on each side of every step.
+fn widths() -> Vec<f32> { [400.0, 500.0, 639.0, 640.0, 747.0, 748.0, 979.0, 980.0, 1280.0] }
+
+test "a menu in the toolbar hangs from its button and moves nothing" {
+    for w in widths() {
+        for branch in ["", "a-branch-with-a-name-that-is-far-too-long-for-the-toolbar-of-any-window-that-is-this-narrow-or-even-for-a-wide-one"] {
+            let d = opened(w, branch)
+            let before = row(d)
+            assert before.len() == (if w < patch_gui.MIN_W { 5 } else { 7 })
+            for menu in [patch_gui.Menu.Clone, .Refs] {
+                d.a.act(.Pop { menu })
+                show(mut d, MEASURED)
+                let after = row(d)
+                assert after.len() == before.len()
+                for i in 0..after.len() { assert is_close(after[i].x, before[i].x) && is_close(after[i].w, before[i].w) && after[i].y == before[i].y && after[i].h == before[i].h }
+                if menu == .Clone {
+                    let (code, list) = (d.box("$TOOLS/clone/Code"), d.box("$TOOLS/clone/menu"))
+                    assert is_close(right(list), right(code)) && list.y == code.y + code.h && list.x >= 0.0
+                } else {
+                    let (open, list) = (d.box("$TOOLS/ref/Switch branches or tags"), d.box("$TOOLS/ref/menu"))
+                    assert list.x == open.x && list.y == open.y + open.h && list.w == 320.0 && right(list) <= w
+                }
+                d.a.act(.Dismiss)
+                show(mut d, MEASURED)
+            }
+        }
+    }
+}
+
+test "the toolbar and the files that were found fit at every width" {
+    for w in widths() {
+        let d = opened(w, "")
+        d.a.act(.Type { field: .File, text: "x" })
+        show(mut d, MEASURED)
+        let (all, find, clone, found) = (d.box(TOOLS), d.box("$TOOLS/find"), d.box("$TOOLS/clone"), d.box("$TOOLS/find/found"))
+        assert is_close(right(clone), right(all)) && is_close(right(find) + 8.0, clone.x) && find.w >= 100.0
+        assert found.x >= all.x - 0.05 && right(found) <= w && found.y == find.y + find.h
+        // In a narrow window the list has all the room up to the button.
+        if w < patch_gui.MIN_W { assert is_close(found.x, all.x) && is_close(right(found), right(find)) }
+    }
+}
+
+/// The words in a button: whether they have the room they take on one line, and only one line.
+fn is_whole(scene: ui.Scene<patch_gui.Do>, button: ui.Id) -> bool {
+    let .Some(at) = scene.slab.v.decl.find(button.child("label")) else { return false }
+    let .Some(r) = scene.rect_of(button.child("label")) else { return false }
+    // Text is cut from a point too wide on.
+    scene.slab.laid.line[at.to_u64()] <= r.w + 0.5 && r.h == patch_gui.line_box(patch_gui.medium(14.0))
+}
+
+test "words that were measured too narrow stay on one line in the middle of their button" {
+    for advance in [7.0f32, MEASURED, 9.0, 14.0] {
+        for w in widths() {
+            let d = opened(w, "")
+            show(mut d, advance)
+            for path in ["$TOOLS/clone/Code", "$TOOLS/ref/Switch branches or tags"] {
+                let button = d.box(path)
+                let label = d.box("$path/label")
+                assert button.h == 32.0 && label.h == patch_gui.line_box(patch_gui.medium(14.0))
+                assert is_close(label.y + label.h / 2.0, button.y + 16.0)
+            }
+            if advance <= MEASURED { assert is_whole(d.w, d.id("$TOOLS/clone/Code")) }
+        }
+    }
+}
+
+/// Whether `Code` is whole in a real window, in a box no wider than its button needs.
+fn is_real_code_whole(mut d: patch_gui.scale_tests.Desk) -> bool {
+    let id = ui.key("root")
+    for n in ["page${d.a.visit}", "in", "front", "cols", "main", "tools", "clone"] { id = id.child(n) }
+    let .Some(ix) = d.r.find_slot(ui.app.MAIN) else { return false }
+    let good = false
+    if move (d.r.take_slot(ix)) is .Some(lw) {
+        let button = id.child("Code")
+        let whole = is_whole(lw.session.scene, button)
+        if lw.session.scene.rect_of(id) is .Some(b) && lw.session.scene.rect_of(button) is .Some(f) {
+            good = whole && f.w <= b.w + 0.05 && b.w - f.w < 1.05 && is_close(right(f), right(b))
+        }
+        d.r.restore_slot(ix, move lw)
+    }
+    good
+}
+
+test "Code fits its button in this system's own font at every zoom" {
+    provide { ui.WindowHost } {
+        for size in [[1280.0f32, 860.0], [640.0, 400.0]] {
+            // None where no window can open at all.
+            let .Some(d) = patch_gui.scale_tests.desk(size[0], size[1], patch_gui.Scale.default(), false) else { return }
+            d.start()
+            d.a.act(.Go { page: patch_gui.menu_tests.front() })
+            for _ in 0..4 { for q in d.a.store.take_jobs() { if patch_gui.menu_tests.answer(q) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } } }
+            for pct in patch_gui.ZOOM_STEPS {
+                d.a.act(.SetScale { scale: patch_gui.Scale { pct } })
+                for _ in 0..3 { d.r.invalidate(ui.app.MAIN); d.turn() }
+                assert d.z.applied.pct == pct && is_real_code_whole(mut d)
+            }
+            d.r.close()
+        }
+    }
+}
