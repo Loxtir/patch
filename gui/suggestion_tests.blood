@@ -19,7 +19,7 @@ fn row(kind: str, numbers: Vec<u64>, code: str) -> str {
 fn suggest(rows: Vec<str>) -> str { "<div class=\"js-suggested-changes-blob\"><div>Suggested change</div><table><tbody>${std.text.join(rows, "")}</tbody></table></div>" }
 
 /// The suggestion of the pull request that this was made for.
-fn friend() -> str { suggest([row("deletion", [2], "    label = name.strip()"), row("addition", [2], "    label = name.strip()<span class=\"x x-first x-last\"> or \"friend\"</span>")]) }
+pub fn friend() -> str { suggest([row("deletion", [2], "    label = name.strip()"), row("addition", [2], "    label = name.strip()<span class=\"x x-first x-last\"> or \"friend\"</span>")]) }
 
 /// A document laid out and drawn, with the width of a character of code.
 struct Sheet { laid: patch_gui.Laid, adv: f32 }

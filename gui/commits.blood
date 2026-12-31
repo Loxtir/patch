@@ -96,8 +96,8 @@ pub fn commit(a: App, l: Look, repo: patch.RepoId, sha: str, mut v: ui.View<Do>)
         }
         v.col("about", ui.Box { style: frame(mut v, l) }) { mut v =>
             v.col("words", ui.Box { gap: 8.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-                prose_in(mut v, "title", c.title, bold(18.0), l.fg, a.full() - 34.0)
-                if !c.body.is_empty() { prose(mut v, "body", c.body, mono(12.0), l.muted, a.full() - 34.0) }
+                if !printed(a, l, mut v, "title", "commit-title") { prose_in(mut v, "title", c.title, bold(18.0), l.fg, a.full() - 34.0) }
+                if !c.body.is_empty() && !printed(a, l, mut v, "body", "commit-body") { prose(mut v, "body", c.body, mono(12.0), l.muted, a.full() - 34.0) }
             }
             rule(mut v, "r", l.border)
             v.row("by", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
@@ -151,7 +151,8 @@ priv fn release(a: App, l: Look, repo: patch.RepoId, i: u64, r: patch.Release, i
         v.col("box", ui.Box { w: .Fixed(a.release_w()), style: frame(mut v, l) }) { mut v =>
             v.col("in", ui.Box { gap: 12.0, pad: ui.Insets.all(24.0) }) { mut v =>
                 v.row("name", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    link(mut v, "n", r.name, bold(24.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${repo.slug()}/releases/tag/${patch.encoded(r.tag)}" })
+                    let url = "https://github.com/${repo.slug()}/releases/tag/${patch.encoded(r.tag)}"
+                    if !printed(a, l, mut v, "n", "release-name$i", url) { link(mut v, "n", r.name, bold(24.0), l.fg, l.accent, .Hug, .Web { url }) }
                     if is_latest { outline_pill(mut v, "latest", "Latest", l.success, l.success) }
                     if r.is_pre { outline_pill(mut v, "pre", "Pre-release", l.warn, l.warn) }
                     if r.is_draft { outline_pill(mut v, "draft", "Draft", l.muted, l.border) }

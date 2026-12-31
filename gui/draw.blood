@@ -12,6 +12,9 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.key(.Left, ui.Mods { opt: true }, .Back)
     v.key(.Right, ui.Mods { opt: true }, .Forward)
     v.key(.Escape, ui.Mods {}, .Shut)
+    // Whatever is written in has these keys to itself while it has the keyboard.
+    if a.selection.is_on() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Select { pick: .Copy }) }
+    if a.selection.area != .None { v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .Select { pick: .All }) }
     zoom_shortcuts(std.os.macos(), mut v)
     if a.page is .NewIssue { repo } && a.is_form_drawn(repo) { v.key(.Enter, ui.Mods { cmd: true }, .Create) }
     if a.page is .Thread { .. } && a.focused_pad() is .Some(target) { v.key(.Enter, ui.Mods { cmd: true }, if target == .Edit { .SaveEdit } else { .Comment }) }
@@ -358,6 +361,7 @@ pub fn search_field(mut v: ui.View<Do>, l: Look, key: str, hint: str, words: str
         icon(mut v, .Search, 16.0, l.muted)
         let ink = v.style(ui.Style { font: whole_font(words, regular(14.0)), color: if words.is_empty() { .Some(l.muted) } else { .Some(l.fg) }, bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(8.0, 0.0) })
         v.field("f", hint, words, ui.FieldSpec { h: .Fixed(30.0), style: ink }) { move text => .Type { field, text } }
+        on_focus(mut v)
         v.on_key(.Enter, ui.Mods {}, .Submit { field })
     }
 }
@@ -408,7 +412,9 @@ pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, n: u64, chosen: b
 pub fn waiting(a: App, l: Look, mut v: ui.View<Do>, q: patch.Query, lines: u64) needs { Pictures, Targets } {
     if a.store.error(q) is .Some(e) {
         let sign: Icon = if e is .NotFound { .NoEntry } else { .Alert }
-        blank(mut v, l, "failed", sign, if e is .NotFound { "Not found" } else { "Couldn't load this" }, e.message())
+        blank_with(mut v, l, "failed", sign, if e is .NotFound { "Not found" } else { "Couldn't load this" }) { mut v =>
+            if !printed(a, l, mut v, "why", "error/${q.key()}") { say(mut v, e.message(), regular(14.0), l.muted) }
+        }
     } else { bones(mut v, l, "bones", lines) }
 }
 
@@ -444,7 +450,23 @@ priv fn ink_color(l: Look, i: Ink) -> ui.Color {
 /// Draws a document that has been laid out, or bones until it is.
 pub fn paper(a: App, l: Look, mut v: ui.View<Do>, key: str) needs { Pictures, Targets } {
     let .Some(d) = a.laid.get_view(key) else { bones(mut v, l, key, 6); return }
-    v.stack(key, ui.Box { w: .Fixed(d.w), h: .Fixed(d.h) }) { mut v =>
+    sheet(a, l, mut v, key, key, d, "")
+}
+
+/// Draws one of `App.prints` as `at`. False, with nothing drawn, until it has been laid out. With a
+/// `url` all of it is a link there.
+pub fn printed(a: App, l: Look, mut v: ui.View<Do>, at: str, key: str, url: str = "") -> bool needs { Pictures, Targets } {
+    let .Some(d) = a.laid.get_view(key) else { return false }
+    sheet(a, l, mut v, at, key, d, url)
+    v.describe_label(d.words)
+    true
+}
+
+priv fn sheet(a: App, l: Look, mut v: ui.View<Do>, at: str, key: str, d: Laid, url: str) needs { Pictures, Targets } {
+    let id = v.scope_id().child(at)
+    let hold = a.hold(.Laid { key: key.clone() }, 0.0, 0.0, is_over(mut v, id))
+    let lit = !url.is_empty() && v.is_hovered(id)
+    v.stack(at, ui.Box { w: .Fixed(d.w), h: .Fixed(d.h) }) { mut v =>
         for m in d.marks {
             match m {
                 .Slab { x, y, w, h, fill, edge, radius } => {
@@ -459,9 +481,10 @@ pub fn paper(a: App, l: Look, mut v: ui.View<Do>, key: str) needs { Pictures, Ta
                 _ => {}
             }
         }
+        if hold.on { for at in a.selection.boxes { let _ = v.paint_rect(ui.PaintRect { at, fill: picked(l) }) } }
         for m in d.marks {
             match m {
-                .Words { x, y, w, text, font, ink } => { let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y, w: w + 4.0, h: word_box(font) }, color: ink_color(l, ink), font }) }
+                .Words { x, y, w, text, font, ink } => { let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y, w: w + 4.0, h: word_box(font) }, color: if lit { l.accent } else { ink_color(l, ink) }, font }) }
                 .Chip { x, y, w, name, color } => {
                     let (_, ink, _) = label_colors(l, color)
                     paint_words(mut v, name, ui.Rect { x: x + 8.0, y: y + 2.0, w, h: 18.0 }, ink, medium(12.0))
@@ -482,20 +505,21 @@ pub fn paper(a: App, l: Look, mut v: ui.View<Do>, key: str) needs { Pictures, Ta
                     place(mut v, i * 2, x, y) { mut v =>
                         let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.accent.with_alpha(0.1)), radius: 3.0 })
                         v.rect("a", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
-                        on_link(mut v, .Both { act: .Follow { href: to.clone() }, url: a.page.resolve_url(to) })
+                        on_link(mut v, .Both { act: .Follow { href: to.clone() }, url: a.page.resolve_url(to) }, .Some(hold.inside(x, y)))
                     }
                 }
                 .Video { x, y, w, h, url, poster, title } => place(mut v, i * 2, x, y) { mut v => video(mut v, l, w, h, url, poster, title) }
                 .Fold { x, y, w, h, key: fold } => {
                     place(mut v, i * 2, x, y) { mut v =>
                         v.rect("f", ui.Box { w: .Fixed(w), h: .Fixed(h) })
-                        on_act(mut v, .Flip { key: fold.clone() })
+                        on_text_link(mut v, hold.inside(x, y), .Flip { key: fold.clone() }, "")
                     }
                 }
                 _ => {}
             }
         }
     }
+    if url.is_empty() { on_text(mut v, hold) } else { on_text_link(mut v, hold, .Browse { url: url.clone() }, url) }
 }
 
 /// A video in a document: its poster under a play button. It opens in the browser, with its sound.

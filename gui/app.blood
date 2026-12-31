@@ -92,6 +92,8 @@ pub enum Do {
     PickMention { target: PadTarget, login: str }
     /// Go on writing in a pad.
     Resume { target: PadTarget }
+    /// Select text, copy it, or let go of it.
+    Select { pick: Pick }
 }
 
 @derive(Copy, Eq)
@@ -219,6 +221,8 @@ pub struct App {
     pub mention: MentionState
     /// How far the pad with the keyboard is from the top of the page's window, and how far its top is from the bottom.
     pub pad_room: Option<(f32, f32)>
+    /// The text that is selected, outside the pads and fields.
+    pub selection: Selection
 }
 
 @derive(Copy, Eq)
@@ -247,7 +251,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
-        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, pad_seq: 0, mention: MentionState {}, pad_room: .None,
+        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {},
     }
     if disk_entries.len() > 0 { a.store.seed_disk(disk_entries, now_ms, wall_now_ms) }
     a.start_draft()
@@ -271,6 +275,7 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.edits.clear()
     a.turns.clear()
     a.trouble = Trouble {}
+    a.unselect()
     a.auth_token_refused = false
     a.prefetcher = Prefetcher.new()
     // These two are about the app.
@@ -387,6 +392,7 @@ pub fn App.set_menu(mut a: App, menu: Menu) {
 /// Between the tabs of one pull request, the views of one file: nothing else changes.
 pub fn App.arrive(mut a: App) {
     a.set_menu(.None)
+    a.unselect()
     a.mention = MentionState {}
     a.visit += 1
     a.visit_epoch += 1
@@ -413,7 +419,7 @@ pub fn App.step(mut a: App, move act: Do, mut c: ui.Cmds<Do>) {
     a.act(move act)
     match std.mem.replace(mut a.focus, .None) {
         .None => {}
-        .Title => c.focus(a.in_form("Title"))
+        .Title => { a.unselect(); c.focus(a.in_form("Title")) }
         .Pad { target } => if a.is_pad_drawn(target) {
             // The window doesn't tell a pad that it only draws after this.
             a.write(target, .Focus { on: true })
@@ -424,6 +430,8 @@ pub fn App.step(mut a: App, move act: Do, mut c: ui.Cmds<Do>) {
 }
 
 pub fn App.act(mut a: App, move act: Do) {
+    // The press on a control in a text ended with what it does.
+    if act is .Follow { .. } | .Flip { .. } | .Browse { .. } | .Go { .. } { a.selection.pressed = false }
     match move act {
         .Go { page } => a.go(move page)
         .Back => {
@@ -461,7 +469,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.draft.find = ""
             a.ask()
         }
-        .Shut => { if a.dismiss_mention() { return }; a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.ask() }
+        .Shut => { if a.dismiss_mention() { return }; if a.selection.is_on() && !a.is_floating() { a.unselect(); return }; a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.ask() }
         .Dismiss => {
             if a.dismiss_mention() { return }
             // What is typed under "Go to file" is all that keeps its results open.
@@ -480,7 +488,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.ask()
         }
         .Jump { path } => { if a.file_top(path) is .Some(y) { a.chores.push(.Top { offset: y }) } }
-        .Type { field, text } => match field {
+        .Type { field, text } => { a.unselect(); match field {
             .GoTo => a.go_words = text
             .Ref => { a.ref_words = text; a.ask() }
             .File => {
@@ -490,7 +498,7 @@ pub fn App.act(mut a: App, move act: Do) {
             .Search => a.search_words = text
             .Title => if !a.draft.sending { a.draft.title = text }
             .Pick => a.draft.find = text
-        }
+        } }
         .Submit { field } => a.submit(field)
         .Tags { on } => { a.tags = on; a.ref_words = ""; a.ask() }
         .SetTheme { mode } => { a.wear(mode); a.menu = .None; a.chores.push(.KeepTheme { mode }) }
@@ -513,8 +521,8 @@ pub fn App.act(mut a: App, move act: Do) {
             if !a.auth_pinned.is_empty() && a.auth_token_refused { a.chores.push(.RefreshAuth) }
         }
         .Copy { text } => { a.copied = text.clone(); a.chores.push(.Copy { text }) }
-        .Split { on } => { a.split = on; a.rows.clear() }
-        .Raw { on } => a.raw = on
+        .Split { on } => { a.split = on; a.rows.clear(); a.unselect() }
+        .Raw { on } => { a.raw = on; a.unselect() }
         .Redraw { url } => {
             if a.is_broken(url) {
                 let _ = a.pictures.remove(url)
@@ -561,6 +569,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .TakeMention => a.take_mention()
         .PickMention { target, login } => a.pick_mention(target, login)
         .Resume { target } => a.focus = .Pad { target }
+        .Select { pick } => a.pick(move pick)
     }
 }
 

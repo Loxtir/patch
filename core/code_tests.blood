@@ -1,0 +1,53 @@
+/// Where the characters of a line of code are once it is wrapped.
+namespace patch.code_tests
+
+const LINES: [str; 8] = ["", "let x = 1", "exactly ten", "中文字符中文字符", "a中b文c字d符", "cafe\u{301} ok e\u{301}e\u{301}e\u{301}e\u{301}", "👩‍👩‍👧👍🏽🚀 emoji 👩‍👩‍👧", "नमस्ते दुनिया שלום"]
+
+test "the rows of a line are the ones it is drawn in" {
+    for s in LINES {
+        for cols in 4..=24u64 {
+            let rows = patch.code_rows(s, cols)
+            assert rows.len() == patch.rows_for(s, cols) || !patch.is_ascii(s)
+            let at: u64 = 0
+            // A wide character may stick out of a row by half.
+            for r in rows { assert r.lo == at && s.is_char_boundary(r.hi) && r.col + r.cells <= cols + 1; at = r.hi }
+            assert at == s.len()
+            // What is painted starts in the same row and column.
+            let from: u64 = 0
+            patch.each_run(s, [], cols, { (col: u64, row: u64, part: str, _t: syntax.Tone) -> () =>
+                let r = rows[row]
+                assert from >= r.lo && from + part.len() <= r.hi
+                assert patch.column_of(s, from) - patch.column_of(s, r.lo) + r.col == col
+                from += part.len()
+            })
+        }
+    }
+}
+
+test "every point is nearest to a place between whole characters" {
+    for s in LINES {
+        let whole: Set<u64> = Set.new()
+        let i: u64 = 0
+        let _ = whole.insert(0)
+        while i < s.len() { i = std.text.next_grapheme(s, i); let _ = whole.insert(i) }
+        for cols in [7u64, 80] {
+            for row in 0..5u64 {
+                for x in 0..60 {
+                    let (at, under) = patch.code_at(s, cols, row, x.to_f32() / 3.0 - 1.0)
+                    assert at <= s.len() && under <= at && s.is_char_boundary(at) && s.is_char_boundary(under)
+                    // One that is wider than the rest of a row can be cut there.
+                    if cols == 80 { assert whole.contains(at) && whole.contains(under) }
+                }
+            }
+        }
+    }
+}
+
+test "a point is in the character under it" {
+    assert patch.code_at("abc", 80, 0, 0.4) == (0, 0) && patch.code_at("abc", 80, 0, 0.6) == (1, 0) && patch.code_at("abc", 80, 0, 9.0) == (3, 2)
+    // A Chinese character is two columns wide.
+    assert patch.code_at("a中b", 80, 0, 1.9) == (1, 1) && patch.code_at("a中b", 80, 0, 2.1) == (4, 1) && patch.code_at("a中b", 80, 0, 3.2) == (4, 4)
+    // The second row of ten columns, and one that isn't there.
+    assert patch.code_at("0123456789abcdef", 10, 1, 2.1) == (12, 12) && patch.code_at("0123456789abcdef", 10, 7, 0.0) == (16, 15)
+    assert patch.code_at("", 80, 0, 5.0) == (0, 0)
+}

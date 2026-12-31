@@ -345,7 +345,7 @@ priv fn sidebar(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) needs
     v.col("about", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 24.0, specified: true } }) { mut v =>
         say(mut v, "About", bold(16.0), l.fg)
         if info.about.is_empty() { say(mut v, "No description, website, or topics provided.", regular(14.0), l.muted) }
-        else { prose_in(mut v, "text", info.about, regular(16.0), l.fg, if a.is_wide() { SIDE } else { a.full() }) }
+        else if !printed(a, l, mut v, "text", "about") { prose_in(mut v, "text", info.about, regular(16.0), l.fg, if a.is_wide() { SIDE } else { a.full() }) }
         if !info.homepage.is_empty() {
             v.row("site", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 icon(mut v, .Link, 16.0, l.fg)
