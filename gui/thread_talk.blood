@@ -325,8 +325,18 @@ pub fn has_box(c: patch.Comment) -> bool { !c.body.is_empty() }
 /// on the timeline.
 pub fn is_in_review(t: patch.ReviewThread, review: u64) -> bool { t.review == review }
 
-/// Every comment that `timeline` draws on this page and where it is, by the same rules.
+/// What the comment at a spot is laid out as, and its box is called.
+priv fn Spot.key(s: Spot) -> str {
+    match s { .None => "", .Opening => "c0", .Event { i } => "e$i", .Inner { k, i } => "t$k/$i" }
+}
+
+/// Every comment that `timeline` draws more than the head of on this page and where it is, by the same
+/// rules. What is done with a comment is out of reach while it is tucked away.
 pub fn App.each_drawn(a: App, f: (Spot, patch.Comment) -> () from { f }) {
+    a.each_placed { s, c => if !a.is_tucked(c, s.key()) { f(s, c) } }
+}
+
+priv fn App.each_placed(a: App, f: (Spot, patch.Comment) -> () from { f }) {
     let .Some(at) = a.here() else { return }
     let .Some(t) = a.store.thread(at.repo, at.number) else { return }
     f(.Opening, t.opening)
@@ -394,13 +404,13 @@ pub fn App.thread_menu_visible(a: App) -> bool {
     let menu = a.menu
     let shows = false
     a.each_drawn { s, c =>
-        let (key, target): (str, patch.CommentTarget) = match s {
-            .None => ("", .Issue)
-            .Opening => ("c0", if is_pull { .Pull } else { .Issue })
-            .Event { i } => ("e$i", .IssueComment)
-            .Inner { k, i } => ("t$k/$i", .ReviewComment)
+        let target: patch.CommentTarget = match s {
+            .None => .Issue
+            .Opening => if is_pull { .Pull } else { .Issue }
+            .Event { .. } => .IssueComment
+            .Inner { .. } => .ReviewComment
         }
-        if mark_of(c, key) == a.menu_on {
+        if mark_of(c, s.key()) == a.menu_on {
             let (quote, edit, delete) = comment_actions(c, target, quotes)
             shows = if menu == .React { can_react(c) } else { (quote || edit || delete) && !a.deleting.contains(c.id) }
         }

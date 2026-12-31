@@ -113,12 +113,12 @@ pub fn thread_line(mut v: ui.View<Do>, l: Look, key: str, h: f32) needs { Pictur
 
 priv fn timeline(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let quotes = a.compose_state(repo, t.number) == .Open
-    comment_box(a, l, "c0", t.opening, if t.pull is .Some(_) { .Pull } else { .Issue }, quotes, "commented", mut v)
+    comment_box(a, l, "c0", t.opening, if t.pull is .Some(_) { .Pull } else { .Issue }, quotes, "commented", false, mut v)
     let last: u64 = 0
     a.store.each_event(repo, t.number) { i, e =>
         thread_line(mut v, l, "l$i", if e is .Comment { .. } { 16.0 } else { 8.0 })
         match e {
-            .Comment { comment } => comment_box(a, l, "e$i", comment, .IssueComment, quotes, "commented", mut v)
+            .Comment { comment } => comment_box(a, l, "e$i", comment, .IssueComment, quotes, "commented", false, mut v)
             .Review { id, state, comment } => review(a, l, repo, t.number, i, id, state, comment, quotes, mut v)
             .Commit { commit: c } => commit_event(l, repo, i, c, mut v)
             .Note { sign, .. } => {
@@ -171,19 +171,27 @@ priv fn note_sign(l: Look, s: patch.Sign) -> (Icon, ui.Color, ui.Color) {
 }
 
 /// Someone's comment: their picture on the left, and the box.
-priv fn comment_box(a: App, l: Look, key: str, c: patch.Comment, target: patch.CommentTarget, quotes: bool, verb: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn comment_box(a: App, l: Look, key: str, c: patch.Comment, target: patch.CommentTarget, quotes: bool, verb: str, pending: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let tight = is_tight(a.comment_w())
+    let tucked = a.is_tucked(c, key)
+    let has_line = c.is_minimized && tight
+    let pad = ui.Insets { left: 16.0, right: 8.0, top: 0.0, bottom: 0.0, specified: true }
     v.row("row-$key", ui.Box { gap: 16.0, align: .Start }) { mut v =>
-        avatar(mut v, l, "p", c.by, 40.0)
+        writer(l, c, 40.0, tucked, mut v)
         v.col("box", ui.Box { pad: ui.Insets.all(1.0), style: loose_frame(mut v, l) }) { mut v =>
-            v.row("head", ui.Box { h: .Fixed(38.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 16.0, right: 8.0, top: 0.0, bottom: 0.0, specified: true }, style: v.style(ui.Style { bg: .Some(l.subtle), radii: .Some(FRAME_TOP) }) }) { mut v =>
-                // What doesn't fit gives way to the role and the menu.
-                v.row("who", ui.Box { gap: 6.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                    link(mut v, "n", c.by.login, bold(14.0), l.fg, l.accent, .Hug, .Web { url: "https://github.com/${c.by.login}" })
-                    line(mut v, "at", "$verb ${patch.when(c.at, l.now)}", regular(14.0), l.muted, .Fill)
-                }
-                if !c.role.is_empty() { outline_pill(mut v, "role", c.role, l.muted, l.border) }
-                comment_menu(a, l, key, c, target, quotes, mut v)
+            // The head is all there is of a comment that is tucked away, so it has the corners below too.
+            let top = if tucked && !has_line { ui.CornerRadii.new(5.0, 5.0, 5.0, 5.0) } else { FRAME_TOP }
+            v.row("head", ui.Box { h: .Fixed(38.0), gap: 6.0, align: .Center, pad, style: v.style(ui.Style { bg: .Some(l.subtle), radii: .Some(top) }) }) { mut v =>
+                byline(l, c, "$verb ${patch.when(c.at, l.now)}", 6.0, pending, tight, tucked, mut v)
+                role_pill(l, c, pending, tight, mut v)
+                if c.is_minimized && !tight { hidden_toggle(l, c, key, tucked, mut v) }
+                if !tucked { comment_menu(a, l, key, c, target, quotes, mut v) }
             }
+            if has_line {
+                let end = if tucked { ui.CornerRadii.new(0.0, 0.0, 5.0, 5.0) } else { ui.CornerRadii.new(0.0, 0.0, 0.0, 0.0) }
+                hidden_line(l, c, key, tucked, pad, v.style(ui.Style { bg: .Some(l.subtle), radii: .Some(end) }), mut v)
+            }
+            if tucked { return }
             rule(mut v, "r", l.border)
             v.col("body", ui.Box { gap: 16.0, pad: ui.Insets.all(16.0) }) { mut v =>
                 comment_body(a, l, key, c, mut v)
@@ -202,16 +210,22 @@ priv fn review(a: App, l: Look, repo: patch.RepoId, number: u64, i: u64, id: u64
         .Pending => (.Eye, l.muted, gray, "started a review")
         .Commented => (.Eye, l.muted, gray, "reviewed")
     }
-    event_row(mut v, l, "n$i", sign, ink, fill, 32.0) { mut v =>
+    let is_pending = state == .Pending || c.is_pending
+    let said = "$words ${patch.when(c.at, l.now)}"
+    // Where there is little room, what a pending review says of itself goes under its mark.
+    let has_two = is_pending && a.is_narrow()
+    event_row(mut v, l, "n$i", sign, ink, fill, if has_two { 54.0 } else { 32.0 }) { mut v =>
         v.row("w", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             avatar(mut v, l, "p", c.by, 20.0)
+            if is_pending { byline(l, c, if has_two { "" } else { said }, 6.0, true, true, false, mut v); return }
             say(mut v, c.by.login, bold(14.0), l.fg)
-            say(mut v, "$words ${patch.when(c.at, l.now)}", regular(14.0), l.muted)
+            say(mut v, said, regular(14.0), l.muted)
         }
+        if has_two { v.row("w2", ui.Box { pad: ui.Insets { left: 26.0, right: 0.0, top: 2.0, bottom: 0.0, specified: true } }) { mut v => line(mut v, "at", said, regular(14.0), l.muted, .Fill) } }
     }
     if has_box(c) {
         thread_line(mut v, l, "m$i", 8.0)
-        comment_box(a, l, "e$i", c, .Review, quotes, "left a comment", mut v)
+        comment_box(a, l, "e$i", c, .Review, quotes, "left a comment", is_pending, mut v)
     }
     let .Some(answer) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return }
     let .ReviewThreads { threads } = answer else { return }
@@ -251,10 +265,8 @@ priv fn quoted_talk(a: App, l: Look, k: u64, t: patch.ReviewThread, quotes: bool
         }
         for i in 0..t.comments.len() {
             let c = t.comments[i]
-            v.row("h$i", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 16.0, right: 8.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-                who_said(l, c, mut v)
-                comment_menu(a, l, "t$k/$i", c, .ReviewComment, quotes, mut v)
-            }
+            who_said(a, l, i, c, "t$k/$i", w, 8.0, mut v) { mut v => comment_menu(a, l, "t$k/$i", c, .ReviewComment, quotes, mut v) }
+            if a.is_tucked(c, "t$k/$i") { continue }
             v.col("b$i", ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 16.0, specified: true } }) { mut v =>
                 comment_body(a, l, "t$k/$i", c, mut v)
             }
